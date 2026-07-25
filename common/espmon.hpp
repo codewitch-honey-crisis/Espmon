@@ -40,21 +40,32 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
     gfx::vector_pixel m_color;
     uix::uix_pixel m_background_color;
     void build_label_path_untransformed() {
-        const float target_width = this->dimensions().height * .7f;
+        const float target_width = this->dimensions().height;
         float fsize = this->dimensions().width;
         if (m_label_text_path.initialized()) {
             m_label_text_path.clear();
         } else {
             m_label_text_path.initialize();
         }
-        do {
-            m_label_text_path.clear();
-            m_label_text.font_size = fsize;
-            m_label_text_path.text({0.f, 0.f}, m_label_text);
-            m_label_text_bounds = m_label_text_path.bounds(false);
-            --fsize;
-
-        } while (fsize > 0.f && m_label_text_bounds.width() >= target_width);
+        m_label_text_path.clear();
+        m_label_text.font_size = fsize;
+        m_label_text_path.text({0.f, 0.f}, m_label_text);
+        m_label_text_bounds = m_label_text_path.bounds(false);
+        float scale = 1.0f;
+        float tw = target_width*.8f;
+        while(true) {
+            gfx::rectf ro=m_label_text_bounds;
+            if(scale>0.f && ((int)((ro.x2-ro.x1+1.f)*scale))>=tw) {
+                scale-=0.01;
+            } else  {
+                fsize*=scale;
+                m_label_text_path.clear();
+                m_label_text.font_size = fsize;
+                m_label_text_path.text({0.f, 0.f}, m_label_text);
+                m_label_text_bounds = m_label_text_path.bounds(false);
+                break;
+            }
+        } //while (fsize*scale > 0.f && m_label_text_bounds.width() >= target_width);
     }
 
    public:
