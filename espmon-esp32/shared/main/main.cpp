@@ -72,7 +72,14 @@ static const char* TAG = "app";
 #endif
 
 using uix_color_t = color<uix_pixel>;
-static espmon<bitmap<PIXEL>,LCD_X_ALIGN,LCD_Y_ALIGN> app;
+static void* spiram_malloc(size_t size) {
+    void* result = heap_caps_malloc(size,MALLOC_CAP_SPIRAM);
+    if(result == nullptr) {
+        ESP_LOGE(TAG,"OUT OF MEMORY ALLOCATING SPIRAM LINES BUFFER");
+    }
+    return result;
+}
+static espmon<bitmap<PIXEL>,LCD_X_ALIGN,LCD_Y_ALIGN> app(spiram_malloc,::free);
 static TickType_t disconnect_ts = xTaskGetTickCount();
 static uint8_t mac_address[6] = {0};
 static float dpi = 0.0f;
@@ -409,9 +416,16 @@ static void get_pixel_metrics(uint16_t res_x, uint16_t res_y, float diagonal_mm,
 }
 #ifdef LOG_HEAP
 static void log_heap(const char* tag) {
-    size_t free = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-    size_t free_max_alloc = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
-    printf("%s: Free heap: %0.2fKB, Max Heap Alloc: %0.2fKB   \r\n",tag,((float)free)/1024.f,((float)free_max_alloc)/1024.f);
+    size_t free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t free_max_alloc = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    printf("%s: Free heap: %0.2fKB, Max heap alloc: %0.2fKB   \r\n",tag,((float)free)/1024.f,((float)free_max_alloc)/1024.f);
+    size_t pfree = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    if(pfree!=0) {
+        size_t pfree_max_alloc = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+        printf("%s: Free SPIRAM heap: %0.2fKB, Max SPIRAM heap alloc: %0.2fKB   \r\n",tag,((float)pfree)/1024.f,((float)pfree_max_alloc)/1024.f);
+    
+    }
+    
 }
 #else
 static void log_heap(const char* tag) {

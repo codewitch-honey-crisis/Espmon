@@ -52,20 +52,20 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
         m_label_text_path.text({0.f, 0.f}, m_label_text);
         m_label_text_bounds = m_label_text_path.bounds(false);
         float scale = 1.0f;
-        float tw = target_width*.8f;
-        while(true) {
-            gfx::rectf ro=m_label_text_bounds;
-            if(scale>0.f && ((int)((ro.x2-ro.x1+1.f)*scale))>=tw) {
-                scale-=0.01;
-            } else  {
-                fsize*=scale;
+        float tw = target_width * .8f;
+        while (true) {
+            gfx::rectf ro = m_label_text_bounds;
+            if (scale > 0.f && ((int)((ro.x2 - ro.x1 + 1.f) * scale)) >= tw) {
+                scale -= 0.01;
+            } else {
+                fsize *= scale;
                 m_label_text_path.clear();
                 m_label_text.font_size = fsize;
                 m_label_text_path.text({0.f, 0.f}, m_label_text);
                 m_label_text_bounds = m_label_text_path.bounds(false);
                 break;
             }
-        } //while (fsize*scale > 0.f && m_label_text_bounds.width() >= target_width);
+        }  // while (fsize*scale > 0.f && m_label_text_bounds.width() >= target_width);
     }
 
    public:
@@ -108,7 +108,7 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
         m_background_color = value;
         this->invalidate();
     }
-
+    
    protected:
     virtual void on_before_paint() override {
         if (m_label_text_dirty) {
@@ -149,8 +149,10 @@ class graph : public uix::control<ControlSurfaceType> {
    public:
     using type = graph;
     using control_surface_type = ControlSurfaceType;
-    using buffer_type = data::circular_buffer<uint8_t, 100>;
-
+    using buffer_type = data::circular_buffer<uint8_t, 101>;
+    using lines_bitmap_type = gfx::bitmap<gfx::rgba_pixel<32>>;
+    typedef void* (*allocator_type)(size_t);
+    typedef void  (*deallocator_type)(void*);
    private:
     struct data_line {
         uix::uix_pixel color;
@@ -160,6 +162,11 @@ class graph : public uix::control<ControlSurfaceType> {
     gfx::mask_draw_cache* m_draw_cache;
     gfx::spoint16* m_point_buffer;
     data_line* m_first;
+    lines_bitmap_type m_lines_bmp;
+    bool m_backing_dirty;
+    size_t m_new_samples;
+    allocator_type m_allocator;
+    deallocator_type m_deallocator;
     void clear_lines() {
         data_line* entry = m_first;
         while (entry != nullptr) {
@@ -168,13 +175,22 @@ class graph : public uix::control<ControlSurfaceType> {
             entry = n;
         }
         m_first = nullptr;
+        if (m_lines_bmp.begin()) {
+            m_lines_bmp.clear(m_lines_bmp.bounds());
+        }
+        m_backing_dirty = true;
     }
-
    public:
-    graph() : base_type(), m_draw_cache(nullptr), m_point_buffer(nullptr), m_first(nullptr) {
+    graph(allocator_type allocator=::malloc,deallocator_type deallocator=::free) : base_type(), m_draw_cache(nullptr), m_point_buffer(nullptr), m_first(nullptr), m_backing_dirty(true), m_new_samples(0),m_allocator(allocator),m_deallocator(deallocator) {
     }
     virtual ~graph() {
         clear_lines();
+        if (m_lines_bmp.begin()) {
+            m_deallocator(m_lines_bmp.begin());
+        }
+    }
+    bool fast_path_available() const {
+        return m_lines_bmp.begin()!=nullptr;   
     }
     void remove_lines() {
         clear_lines();
@@ -214,6 +230,7 @@ class graph : public uix::control<ControlSurfaceType> {
             entry = n;
             ++result;
         }
+        m_backing_dirty = true;
         this->invalidate();
         return result + 1;
     }
@@ -242,10 +259,14 @@ class graph : public uix::control<ControlSurfaceType> {
             }
         }
         entry->color = color;
+        m_backing_dirty = true;
         this->invalidate();
         return true;
     }
     bool add_data(size_t line_index, float value) {
+        if (line_index == 0 && m_new_samples < (size_t)buffer_type::capacity) {
+            ++m_new_samples;
+        }
         uint8_t v = gfx::math::clamp(0.f, value, 1.f) * 255;
         size_t i = 0;
         for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
@@ -266,6 +287,7 @@ class graph : public uix::control<ControlSurfaceType> {
         for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
             entry->buffer->clear();
         }
+        m_backing_dirty = true;
         this->invalidate();
     }
     const buffer_type* buffer(size_t index) const {
@@ -292,6 +314,9 @@ class graph : public uix::control<ControlSurfaceType> {
     }
 
    private:  // draw helpers
+    int16_t line_width() const {
+        return (this->dimensions().height + 29) / 30;
+    }
     // round-to-nearest of span*k/10 (span, k >= 0)
     static int grid_offset(int span, int k) {
         return (span * k + 5) / 10;
@@ -318,13 +343,193 @@ class graph : public uix::control<ControlSurfaceType> {
     static int value_y_round(uint8_t v, int ah) {
         return ((255 - (int)v) * (ah - 1) + 127) / 255;
     }
+    template <typename Destination>
+    void render_line_smooth(Destination& destination, data_line* entry,
+                            int ax1, int ay1, int ax2, int ay2,
+                            int aw, int ah, int cap,
+                            size_t j_start, const gfx::srect16& clip) {
+        const size_t n = entry->buffer->size();
+        if (n < 2 || j_start >= n) return;
 
-   protected:
-    void on_paint(control_surface_type& destination, const gfx::srect16& clip) {
-        using pixel_type = typename control_surface_type::pixel_type;
+        const int bx2 = (int)destination.bounds().x2;
+        const int by2 = (int)destination.bounds().y2;
+        const bool origin = (j_start == 0);
+
+        uint8_t pv = *entry->buffer->peek(j_start);
+        int mx0 = ax1 + (origin ? sample_x_floor((int)j_start, aw, cap)
+                                : sample_x_ceil((int)j_start, aw, cap));
+        if (mx0 < ax1) mx0 = ax1;
+        if (mx0 > ax2) mx0 = ax2;
+        int my0 = ay1 + (origin ? value_y_floor(pv, ah) : value_y_ceil(pv, ah));
+        m_point_buffer[0] = gfx::spoint16(gfx::math::clamp(mx0, 0, bx2),
+                                          gfx::math::clamp(my0, 0, by2));
+        size_t k = 1;
+
+        for (size_t j = j_start + 1; j < n; ++j) {
+            uint8_t cv = *entry->buffer->peek(j);
+            int mx1 = ax1 + sample_x_ceil((int)j, aw, cap);
+            if (mx1 > ax2) mx1 = ax2;
+            int my1 = ay1 + value_y_ceil(cv, ah);
+            const gfx::spoint16 p(gfx::math::clamp(mx1, 0, bx2),
+                                  gfx::math::clamp(my1, 0, by2));
+            if (p.x == m_point_buffer[k - 1].x && p.y == m_point_buffer[k - 1].y) continue;
+            if (k >= 2 && m_point_buffer[k - 1].y == p.y && m_point_buffer[k - 2].y == p.y) {
+                m_point_buffer[k - 1] = p;
+            } else {
+                m_point_buffer[k++] = p;
+            }
+        }
+        if (k < 2) return;
+        gfx::spath16 path(k, m_point_buffer);
+        gfx::draw::aa_polyline(destination, path, entry->color.opacity8(192),
+                               (int16_t)line_width(),
+                               gfx::line_cap::butt, gfx::line_join::bevel,
+                               4, m_draw_cache, &clip);
+    }
+    void scroll_backing_left(int cols) {
+        if (cols <= 0) return;
+        const int W = (int)m_lines_bmp.dimensions().width;
+        const int H = (int)m_lines_bmp.dimensions().height;
+        if (cols >= W) {
+            m_lines_bmp.clear(m_lines_bmp.bounds());
+            return;
+        }
+        const size_t bpp = (lines_bitmap_type::pixel_type::bit_depth + 7) / 8;  // 4 for rgba<32>
+        uint8_t* base = (uint8_t*)m_lines_bmp.begin();
+        const size_t stride = (size_t)W * bpp;
+        const size_t move = (size_t)(W - cols) * bpp;
+        const size_t off = (size_t)cols * bpp;
+        for (int r = 0; r < H; ++r) {
+            uint8_t* row = base + (size_t)r * stride;
+            memmove(row, row + off, move);  // dst < src, overlapping: memmove is correct
+        }
+    }
+    void update_backing(int ax1, int ay1, int ax2, int ay2, int aw, int ah) {
+        // Already current? (steady state between samples, or extra repaints.)
+        if (!m_backing_dirty && m_new_samples == 0) return;
+
+        const int cap = (int)buffer_type::capacity;
+        const bool smooth = (m_point_buffer != nullptr);
+        const bool full_buffer = (m_first != nullptr &&
+                                  m_first->buffer->size() == (size_t)cap);
+        const bool integer_step = (cap > 1) && (((aw - 1) % (cap - 1)) == 0);
+        const int S = (cap > 1) ? (aw - 1) / (cap - 1) : 0;
+        const int pad = line_width() / 2 + 1;
+
+        if (smooth && !m_backing_dirty && m_new_samples > 0 &&
+            full_buffer && integer_step && S >= 1) {
+            const int N = m_new_samples;
+            const int strip_w = N * S + pad;
+            if (strip_w < aw) {
+                // --- incremental: shift, clear the tail strip, redraw the tail ---
+                scroll_backing_left(N * S);
+
+                int strip_left = ax2 - strip_w;  // = ax2 - (N*S + pad)
+                if (strip_left < ax1) strip_left = ax1;
+
+                const int16_t bx2 = m_lines_bmp.bounds().x2;
+                const int16_t by2 = m_lines_bmp.bounds().y2;
+
+                // clear the strip to transparent (full bitmap height)
+                m_lines_bmp.clear(gfx::rect16((uint16_t)strip_left, (uint16_t)0,
+                                              (uint16_t)bx2, (uint16_t)by2));
+
+                const gfx::srect16 sclip((int16_t)strip_left, (int16_t)0, bx2, by2);
+
+                for (data_line* e = m_first; e != nullptr; e = e->next) {
+                    const size_t n = e->buffer->size();
+                    if (n < 2) continue;
+                    // include pad + a little context so the entering join is real
+                    int js = (strip_left - pad - 2 * S - ax1) / S;
+                    if (js < 1) js = 1;
+                    if ((size_t)js > n - 1) continue;
+                    render_line_smooth(m_lines_bmp, e, ax1, ay1, ax2, ay2,
+                                       aw, ah, cap, (size_t)js, sclip);
+                }
+                m_new_samples = 0;
+                return;
+            }
+            // strip too wide (paints stalled badly) -> fall through to full rebuild
+        }
+
+        // --- full rebuild: fill phase, blocky mode, non-integer width,
+        //     dirty geometry, or catch-up too large ---
+        m_lines_bmp.clear(m_lines_bmp.bounds());
+        draw(m_lines_bmp, gfx::srect16((int16_t)0, (int16_t)0,
+                                       m_lines_bmp.bounds().x2, m_lines_bmp.bounds().y2));
+        m_new_samples = 0;
+        m_backing_dirty = false;
+    }
+    template <typename Destination>
+    void draw(Destination& destination, const gfx::srect16& clip) {
         gfx::srect16 b = (gfx::srect16)destination.bounds();
-        auto px = gfx::color<pixel_type>::gray;
+        const gfx::srect16 area(b.x1 + 1, b.y1 + 1, b.x2 - 1, b.y2 - 1);
+        const int ax1 = area.x1, ay1 = area.y1, ax2 = area.x2, ay2 = area.y2;
+        const int aw = ax2 - ax1 + 1;
+        const int ah = ay2 - ay1 + 1;
+        const int cap = (int)buffer_type::capacity;
 
+        for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
+            const size_t n = entry->buffer->size();
+            if (!n) continue;
+
+            if (m_point_buffer == nullptr) {
+                if (n == 1) {
+                    int yi = ay1 + value_y_round(*entry->buffer->peek(0), ah);
+                    gfx::draw::filled_rectangle(destination,
+                                                gfx::srect16(ax1, yi, ax1, yi), entry->color, &clip);
+                    continue;
+                }
+                for (size_t j = 1; j < n; ++j) {
+                    uint8_t pv = *entry->buffer->peek(j - 1);
+                    uint8_t cv = *entry->buffer->peek(j);
+                    int mx0 = ax1 + sample_x_floor((int)(j - 1), aw, cap);
+                    if (mx0 < ax1) mx0 = ax1;
+                    int my0 = ay1 + value_y_floor(pv, ah);
+                    int mx1 = ax1 + sample_x_ceil((int)j, aw, cap);
+                    if (mx1 > ax2) mx1 = ax2;
+                    int my1 = ay1 + value_y_ceil(cv, ah);
+                    gfx::draw::filled_rectangle(destination,
+                                                gfx::srect16(mx0, my0, mx1, my1), entry->color, &clip);
+                    int ox0 = mx0 + 1;
+                    if (ox0 > ax2) ox0 = ax2;
+                    int oy0 = my0 + 1;
+                    if (oy0 > ay2) oy0 = ay2;
+                    int ox1 = mx1 + 1;
+                    if (ox1 > ax2) ox1 = ax2;
+                    int oy1 = my1 + 1;
+                    if (oy1 > ay2) oy1 = ay2;
+                    gfx::draw::filled_rectangle(destination,
+                                                gfx::srect16(ox0, oy0, ox1, oy1), entry->color, &clip);
+                }
+            } else {
+                render_line_smooth(destination, entry, ax1, ay1, ax2, ay2,
+                                   aw, ah, cap, /*j_start=*/0, clip);
+            }
+        }
+    }
+    static bool fast_path_ok(int aw, int cap) {
+        return cap > 1 && aw > 1 && ((aw - 1) % (cap - 1) == 0) && ((aw - 1) / (cap - 1) >= 1);
+    }
+    
+   protected:
+    void on_after_resize() override {
+        if (m_lines_bmp.begin()) {
+            m_deallocator(m_lines_bmp.begin());
+            m_lines_bmp = lines_bitmap_type();
+        }
+        const int aw = (int)this->dimensions().width - 2;  // inset both sides
+        const int cap = (int)buffer_type::capacity;
+        if (fast_path_ok(aw, cap)) {
+            m_lines_bmp = gfx::create_bitmap<gfx::rgba_pixel<32>>((gfx::size16)this->dimensions(),m_allocator);
+            if (m_lines_bmp.begin()) m_lines_bmp.clear(m_lines_bmp.bounds());
+        }
+        // else: leave m_lines_bmp null -> on_paint takes the direct-draw path
+        m_backing_dirty = true;
+    }
+    void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
+        gfx::srect16 b = (gfx::srect16)destination.bounds();
+        auto px = gfx::color<typename control_surface_type::pixel_type>::gray;
         gfx::draw::rectangle(destination, b, px);
 
         const gfx::srect16 area(b.x1 + 1, b.y1 + 1, b.x2 - 1, b.y2 - 1);
@@ -342,93 +547,12 @@ class graph : public uix::control<ControlSurfaceType> {
             gfx::draw::line(destination, gfx::srect16(ax1, y, ax2, y), px);
         }
 
-        // Fixed step so a full buffer spans ax1..ax2 with the last sample on ax2.
-        const int cap = (int)buffer_type::capacity;
-
-        for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
-            const size_t n = entry->buffer->size();
-            if (!n) continue;
-
-            // peek(0) = oldest at ax1; index grows rightward. When size == capacity
-            // the newest (peek(n-1)) lands on ax2. x offset for sample j is
-            // j*(aw-1)/(cap-1); y offset for value v is (255-v)*(ah-1)/255.
-            // blocky lines
-            if (m_point_buffer == nullptr) {
-                if (n == 1) {
-                    int yi = ay1 + value_y_round(*entry->buffer->peek(0), ah);
-                    gfx::draw::filled_rectangle(destination,
-                                                gfx::srect16(ax1, yi, ax1, yi), entry->color);
-                    continue;
-                }
-
-                for (size_t j = 1; j < n; ++j) {
-                    uint8_t pv = *entry->buffer->peek(j - 1);
-                    uint8_t cv = *entry->buffer->peek(j);
-
-                    // Main rect: floor left corner, ceil right (point -> next), so a
-                    // small diagonal is still a whole rect. Clamp into the area.
-                    int mx0 = ax1 + sample_x_floor((int)(j - 1), aw, cap);
-                    if (mx0 < ax1) mx0 = ax1;
-                    int my0 = ay1 + value_y_floor(pv, ah);
-                    int mx1 = ax1 + sample_x_ceil((int)j, aw, cap);
-                    if (mx1 > ax2) mx1 = ax2;
-                    int my1 = ay1 + value_y_ceil(cv, ah);
-                    gfx::draw::filled_rectangle(destination,
-                                                gfx::srect16(mx0, my0, mx1, my1), entry->color);
-
-                    // (1,1) offset copy so a flat run is 2px; clamped off the border.
-                    int ox0 = mx0 + 1;
-                    if (ox0 > ax2) ox0 = ax2;
-                    int oy0 = my0 + 1;
-                    if (oy0 > ay2) oy0 = ay2;
-                    int ox1 = mx1 + 1;
-                    if (ox1 > ax2) ox1 = ax2;
-                    int oy1 = my1 + 1;
-                    if (oy1 > ay2) oy1 = ay2;
-                    gfx::draw::filled_rectangle(destination,
-                                                gfx::srect16(ox0, oy0, ox1, oy1), entry->color);
-                }
-            } else {
-                // smooth lines
-                if (n < 2) continue;
-
-                const int bx2 = (int)destination.bounds().x2;
-                const int by2 = (int)destination.bounds().y2;
-
-                uint8_t pv = *entry->buffer->peek(0);
-                int mx0 = ax1 + sample_x_floor(0, aw, cap);
-                if (mx0 < ax1) mx0 = ax1;
-                int my0 = ay1 + value_y_floor(pv, ah);
-                m_point_buffer[0] = gfx::spoint16(gfx::math::clamp(mx0, 0, bx2),
-                                                  gfx::math::clamp(my0, 0, by2));
-                size_t k = 1;  // number of points kept
-
-                for (size_t j = 1; j < n; ++j) {
-                    uint8_t cv = *entry->buffer->peek(j);
-                    int mx1 = ax1 + sample_x_ceil((int)j, aw, cap);
-                    if (mx1 > ax2) mx1 = ax2;
-                    int my1 = ay1 + value_y_ceil(cv, ah);
-                    const gfx::spoint16 p(gfx::math::clamp(mx1, 0, bx2),
-                                          gfx::math::clamp(my1, 0, by2));
-
-                    // exact duplicate (can happen when aw < cap): drop it
-                    if (p.x == m_point_buffer[k - 1].x && p.y == m_point_buffer[k - 1].y) continue;
-
-                    // interior of a horizontal run: extend the run rather than adding a vertex
-                    if (k >= 2 && m_point_buffer[k - 1].y == p.y && m_point_buffer[k - 2].y == p.y) {
-                        m_point_buffer[k - 1] = p;
-                    } else {
-                        m_point_buffer[k++] = p;
-                    }
-                }
-
-                if (k < 2) continue;
-                gfx::spath16 path(k, m_point_buffer);
-                gfx::draw::aa_polyline(destination, path, entry->color.opacity8(192),
-                                       this->dimensions().height / 30,
-                                       gfx::line_cap::round, gfx::line_join::round,
-                                       4, m_draw_cache);
-            }
+        if (m_lines_bmp.begin() != nullptr) {
+            update_backing(ax1, ay1, ax2, ay2, aw, ah);  // once per frame
+            gfx::draw::bitmap(destination, destination.bounds(),
+                              m_lines_bmp, m_lines_bmp.bounds());
+        } else {
+            draw(destination, clip);  // memory fallback
         }
     }
 };
@@ -447,13 +571,13 @@ class bar : public uix::control<ControlSurfaceType> {
     uix::uix_pixel m_back_color;
     bool m_is_gradient;
     float m_value;
-    const data::circular_buffer<uint8_t, 100>* m_buffer;
+    const data::circular_buffer<uint8_t, 101>* m_buffer;
     bool m_dark_mode;
     gfx::mask_draw_cache* m_draw_cache;
     gfx::spoint16* m_point_buffer;
-    
+
    public:
-    bar() : base_type(), m_is_gradient(false), m_value(0), m_buffer(nullptr), m_dark_mode(true), m_draw_cache(nullptr),m_point_buffer(nullptr) {
+    bar() : base_type(), m_is_gradient(false), m_value(0), m_buffer(nullptr), m_dark_mode(true), m_draw_cache(nullptr), m_point_buffer(nullptr) {
         static constexpr const gfx::rgb_pixel<24> px(0, 255, 0);
         static constexpr const gfx::rgb_pixel<24> black(0, 0, 0);
         convert(px, &m_color);
@@ -499,10 +623,10 @@ class bar : public uix::control<ControlSurfaceType> {
             this->invalidate();
         }
     }
-    const data::circular_buffer<uint8_t, 100>* graph_buffer() const {
+    const data::circular_buffer<uint8_t, 101>* graph_buffer() const {
         return m_buffer;
     }
-    void graph_buffer(const data::circular_buffer<uint8_t, 100>* value) {
+    void graph_buffer(const data::circular_buffer<uint8_t, 101>* value) {
         if (m_buffer != value) {
             m_buffer = value;
             this->invalidate();
@@ -557,7 +681,7 @@ class bar : public uix::control<ControlSurfaceType> {
     void render_spark(control_surface_type& destination, int x_from, int x_to, int y_end, uix::uix_pixel color, float thickness) {
         if (m_buffer == nullptr || m_point_buffer == nullptr) return;
         if (x_to <= x_from) return;
-        using buffer_t = data::circular_buffer<uint8_t, 100>;
+        using buffer_t = data::circular_buffer<uint8_t, 101>;
         const int cap = (int)buffer_t::capacity;
         const int w = (int)destination.dimensions().width;
         const int bx2 = (int)destination.bounds().x2;
@@ -695,15 +819,15 @@ class bar : public uix::control<ControlSurfaceType> {
             gfx::draw::filled_rectangle(destination, gfx::srect16(0, 0, destination.dimensions().width - 1, y_end), m_back_color);
         }
         if (m_buffer != nullptr) {
-            if(m_point_buffer==nullptr) {
+            if (m_point_buffer == nullptr) {
                 if (m_buffer->size() > 0) {
-                    float x_step = (destination.dimensions().width - 1) / (float)(data::circular_buffer<uint8_t, 100>::capacity - 1);
+                    float x_step = (destination.dimensions().width - 1) / (float)(data::circular_buffer<uint8_t, 101>::capacity - 1);
                     float x = x_step;
                     uint8_t initial = 255 - *m_buffer->peek(0);
                     gfx::point16 opt(0, initial * (y_end) / 255);
                     size_t i = 1;
                     auto px = (m_value == 0) ? m_color : m_dark_mode ? uix_color_t::black
-                                                                    : uix_color_t::white;
+                                                                     : uix_color_t::white;
                     while (i < m_buffer->size()) {
                         uint8_t v = 255 - *m_buffer->peek(i);
                         gfx::point16 pt(x, v * (y_end) / 255);
@@ -758,6 +882,8 @@ class espmon {
     using label_t = uix::vlabel<typename screen_t::control_surface_type>;
     using graph_t = graph<typename screen_t::control_surface_type>;
     using graph_buffer_t = typename graph_t::buffer_type;
+    typedef void* (*allocator_type)(size_t);
+    typedef void  (*deallocator_type)(void*);
     static constexpr const size_t hit_boxes_size = ((size_t)espmon_hit::graph) + 1;
     gfx::srect16 m_hit_boxes[hit_boxes_size];
     uix::display m_display;
@@ -771,6 +897,7 @@ class espmon {
     screen_t m_disconnected_screen;
     typedef struct {
         char value_buffer[16];
+        float old_value;
         char suffix_buffer[12];
         bar_t bar;
         size_t index;
@@ -792,7 +919,8 @@ class espmon {
     gfx::spoint16 m_points[graph_buffer_t::capacity];
     gfx::mask_draw_cache m_draw_cache;
     graph_t m_graph;
-
+    allocator_type m_allocator;
+    deallocator_type m_deallocator;
     void refresh_display(bool full = true) {
         while (m_display.dirty()) {
             m_display.update();
@@ -812,13 +940,31 @@ class espmon {
         m_disconnected_screen.register_control(m_disconnected_label);
     }
     void init_screen() {
+        m_top.value1.old_value = -1;
+        m_top.value2.old_value = -1;
+        m_bottom.value1.old_value = -1;
+        m_bottom.value2.old_value = -1;
         m_screen.unregister_controls();
         int section_height_divisor = m_has_graph ? 4 : 2;
         m_screen.background_color(color_t::black);
         if (m_has_graph) {
             uix::srect16 b = m_screen.bounds();
+            const auto S = (b.x2 - 2) / 100;  // integer floor
+            if (S >= 1) {
+                const auto W_fast = 100 * S + 3;  // nearest conforming width <= W_avail
+                if(W_fast-b.width()<=(m_screen.dimensions().width/4)) {
+                    const auto X1_fast = (m_screen.dimensions().width - W_fast)/2;
+                    b.x1 = X1_fast;
+                    b.x2 = W_fast-1+X1_fast;
+                }
+            }
             b.y1 = m_screen.dimensions().height / 2 + 1;
             m_graph.bounds(b);
+            if(!m_graph.fast_path_available()) {
+                b = m_screen.bounds();
+                b.y1 = m_screen.dimensions().height / 2 + 1;
+                m_graph.bounds(b);
+            }
             m_graph.point_buffer(m_points);
             m_graph.draw_cache(&m_draw_cache);
             m_hit_boxes[(size_t)espmon_hit::graph] = m_graph.bounds();
@@ -969,7 +1115,7 @@ class espmon {
         b.x2 = m_screen.dimensions().width - 1;
         b.y2 -= 2;
         m_bottom.value1.bar.bounds(b);
-        
+
         m_hit_boxes[(size_t)espmon_hit::bottom_value1_bar] = m_bottom.value1.bar.bounds();
         if (!m_has_graph) {
             m_bottom.value1.bar.graph_buffer(&m_buffers[2]);
@@ -986,18 +1132,17 @@ class espmon {
         b.y2 -= 2;
         m_bottom.value2.bar.bounds(b);
         bar_t bb;
-        
-        if(!m_has_graph) {
+
+        if (!m_has_graph) {
             m_bottom.value2.bar.graph_buffer(&m_buffers[3]);
             m_bottom.value2.bar.point_buffer(m_points);
             m_bottom.value2.bar.draw_cache(&m_draw_cache);
         }
-        
+
         m_hit_boxes[(size_t)espmon_hit::bottom_value2_bar] = m_bottom.value2.bar.bounds();
         px = uix_color_t::white;
         m_bottom.value2.bar.back_color(uix_color_t::black);
         if (!m_has_graph) {
-            
         }
         m_bottom.value2.bar.color(m_has_graph ? m_graph.get_line(3) : uix_color_t::purple);
         m_bottom.value2.bar.is_gradient(true);
@@ -1056,7 +1201,7 @@ class espmon {
         entry.index = index;
         entry.bar.value(0);
         entry.label.text("---");
-        strncpy(entry.suffix_buffer, rentry.suffix, sizeof(entry.suffix_buffer) - 1);
+        strncpy(entry.suffix_buffer, rentry.suffix, sizeof(entry.suffix_buffer));
         if (vert) {
             gfx::srect16 b = entry.label.bounds();
             gfx::srect16 bv = entry.vsuffix.bounds();
@@ -1101,11 +1246,13 @@ class espmon {
     }
 
    public:
-    espmon() {
+    espmon(allocator_type allocator = ::malloc,deallocator_type deallocator = ::free) : m_graph(allocator,deallocator) {
         m_has_graph = true;
         m_is_monochrome = false;
         m_is_screen_populated = false;
         m_screen_index = -1;
+        m_allocator = allocator;
+        m_deallocator = deallocator;
     }
     // application defined use
     void* user_ctx;
@@ -1185,9 +1332,13 @@ class espmon {
     }
     void clear_data() {
         m_graph.clear_data();
+        m_top.value1.old_value = -1;
         m_top.value1.bar.clear();
+        m_top.value2.old_value = -1;
         m_top.value2.bar.clear();
+        m_bottom.value1.old_value = -1;
         m_bottom.value1.bar.clear();
+        m_bottom.value2.old_value = -1;
         m_bottom.value2.bar.clear();
     }
     void accept_packet(command_t cmd, const response_t& resp, bool refresh = true) {
@@ -1252,12 +1403,15 @@ class espmon {
             if (m_has_graph) {
                 m_graph.add_data(0, v);
             }
-            format_float(data.top.value1.value, m_top.value1.value_buffer, sizeof(m_top.value1.value_buffer));
-            if (!m_top.value1.vsuffix.visible()) {
-                size_t len = strlen(m_top.value1.value_buffer);
-                strncpy(m_top.value1.value_buffer + len, m_top.value1.suffix_buffer, sizeof(m_top.value1.value_buffer) - len);
+            if (roundf(data.top.value1.value * 1000) != roundf(m_top.value1.old_value * 1000)) {
+                format_float(data.top.value1.value, m_top.value1.value_buffer, sizeof(m_top.value1.value_buffer));
+                if (!m_top.value1.vsuffix.visible()) {
+                    size_t len = strlen(m_top.value1.value_buffer);
+                    strncpy(m_top.value1.value_buffer + len, m_top.value1.suffix_buffer, sizeof(m_top.value1.value_buffer) - len);
+                }
+                m_top.value1.label.text(m_top.value1.value_buffer);
             }
-            m_top.value1.label.text(m_top.value1.value_buffer);
+            m_top.value1.old_value = data.top.value1.value;
             m_top.value1.bar.value(v);
             m_top.value1.bar.invalidate();
             v = data.top.value2.scaled;
@@ -1267,12 +1421,15 @@ class espmon {
             if (m_has_graph) {
                 m_graph.add_data(1, v);
             }
-            format_float(data.top.value2.value, m_top.value2.value_buffer, sizeof(m_top.value2.value_buffer));
-            if (!m_top.value2.vsuffix.visible()) {
-                size_t len = strlen(m_top.value2.value_buffer);
-                strncpy(m_top.value2.value_buffer + len, m_top.value2.suffix_buffer, sizeof(m_top.value2.value_buffer) - len);
+            if (roundf(data.top.value2.value * 1000) != roundf(m_top.value2.old_value * 1000)) {
+                format_float(data.top.value2.value, m_top.value2.value_buffer, sizeof(m_top.value2.value_buffer));
+                if (!m_top.value2.vsuffix.visible()) {
+                    size_t len = strlen(m_top.value2.value_buffer);
+                    strncpy(m_top.value2.value_buffer + len, m_top.value2.suffix_buffer, sizeof(m_top.value2.value_buffer) - len);
+                }
+                m_top.value2.label.text(m_top.value2.value_buffer);
             }
-            m_top.value2.label.text(m_top.value2.value_buffer);
+            m_top.value2.old_value = data.top.value2.value;
             m_top.value2.bar.value(v);
             m_top.value2.bar.invalidate();
             v = data.bottom.value1.scaled;
@@ -1282,12 +1439,15 @@ class espmon {
             if (m_has_graph) {
                 m_graph.add_data(2, v);
             }
-            format_float(data.bottom.value1.value, m_bottom.value1.value_buffer, sizeof(m_bottom.value1.value_buffer));
-            if (!m_bottom.value1.vsuffix.visible()) {
-                size_t len = strlen(m_bottom.value1.value_buffer);
-                strncpy(m_bottom.value1.value_buffer + len, m_bottom.value1.suffix_buffer, sizeof(m_bottom.value1.value_buffer) - len);
+            if (roundf(data.bottom.value1.value * 1000) != roundf(m_bottom.value1.old_value * 1000)) {
+                format_float(data.bottom.value1.value, m_bottom.value1.value_buffer, sizeof(m_bottom.value1.value_buffer));
+                if (!m_bottom.value1.vsuffix.visible()) {
+                    size_t len = strlen(m_bottom.value1.value_buffer);
+                    strncpy(m_bottom.value1.value_buffer + len, m_bottom.value1.suffix_buffer, sizeof(m_bottom.value1.value_buffer) - len);
+                }
+                m_bottom.value1.label.text(m_bottom.value1.value_buffer);
             }
-            m_bottom.value1.label.text(m_bottom.value1.value_buffer);
+            m_bottom.value1.old_value = data.bottom.value1.value;
             m_bottom.value1.bar.value(v);
             m_bottom.value1.bar.invalidate();
             v = data.bottom.value2.scaled;
@@ -1297,12 +1457,15 @@ class espmon {
             if (m_has_graph) {
                 m_graph.add_data(3, v);
             }
-            format_float(data.bottom.value2.value, m_bottom.value2.value_buffer, sizeof(m_bottom.value2.value_buffer));
-            if (!m_bottom.value2.vsuffix.visible()) {
-                size_t len = strlen(m_bottom.value2.value_buffer);
-                strncpy(m_bottom.value2.value_buffer + len, m_bottom.value2.suffix_buffer, sizeof(m_bottom.value2.value_buffer) - len);
+            if (roundf(data.bottom.value2.value * 1000) != roundf(m_bottom.value2.old_value * 1000)) {
+                format_float(data.bottom.value2.value, m_bottom.value2.value_buffer, sizeof(m_bottom.value2.value_buffer));
+                if (!m_bottom.value2.vsuffix.visible()) {
+                    size_t len = strlen(m_bottom.value2.value_buffer);
+                    strncpy(m_bottom.value2.value_buffer + len, m_bottom.value2.suffix_buffer, sizeof(m_bottom.value2.value_buffer) - len);
+                }
+                m_bottom.value2.label.text(m_bottom.value2.value_buffer);
             }
-            m_bottom.value2.label.text(m_bottom.value2.value_buffer);
+            m_bottom.value2.old_value = data.bottom.value2.value;
             m_bottom.value2.bar.value(v);
             m_bottom.value2.bar.invalidate();
             if (refresh) {
