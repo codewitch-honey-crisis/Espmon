@@ -46,7 +46,7 @@ namespace HWKit
                     Publish($"/gpu/{i}/temperature", "°", () => _started ? accessor.Temperature : float.NaN);
                     Publish($"/gpu/{i}/load", "%", () => _started ? accessor.Load : float.NaN);
                     Publish($"/gpu/{i}/clock", "MHz", () => _started ? accessor.Frequency : float.NaN);
-                    Publish($"/gpu/{i}/vram/load/", "%", () => _started ? accessor.VramLoad : float.NaN);
+                    Publish($"/gpu/{i}/vram/load", "%", () => _started ? accessor.VramLoad : float.NaN);
                     Publish($"/gpu/{i}/vram/clock", "MHz", () => _started ? accessor.VramFrequency : float.NaN);
                     Publish($"/gpu/{i}/sm/clock", "MHz", () => _started ? accessor.SMFrequency : float.NaN);
                     Publish($"/gpu/{i}/fan/load", "%", () => _started ? accessor.FanLoad : float.NaN);

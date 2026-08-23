@@ -5,6 +5,7 @@ using Microsoft.Diagnostics.Tracing.Session;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace HWKit
 {
@@ -53,6 +54,18 @@ namespace HWKit
         readonly ConcurrentDictionary<int, int> _flipRecent = new();  // VidPnSourceId -> recent PMO count
         // How often to re-evaluate which swap chain is the "primary" one.
         Timer? _primarySelectionTimer;
+
+        // When true (interactive app / normal desktop session) we read refresh from GDI and never
+        // touch the DxgKrnl kernel provider, so the process never needs elevation. When false
+        // (Session-0 service, where GDI display queries return nothing usable) we keep the original
+        // ETW/DxgKrnl vsync-interval path. Decided once at start from the window station.
+        bool _interactive;
+
+        // Small cache for the GDI refresh reader so polling /refreshrate doesn't hammer
+        // Process.GetProcessById + the user32 calls on every read. Refresh rate almost never changes,
+        // so a sub-second TTL is plenty. Benign races on these fields (worst case: one redundant query).
+        long _gdiNextQueryTick;   // Environment.TickCount64 gate
+        float _gdiCachedHz;
 
         /// <summary>
         /// Tracks frame timing for a single (process, swap chain) pair.
@@ -276,11 +289,16 @@ namespace HWKit
         {
             return _processing ? HardwareInfoProviderStatus.Started : HardwareInfoProviderStatus.Stopped;
         }
-        
+
         protected override void OnStart()
         {
             if (_processing) return;
             _processing = true;
+
+            // Interactive app vs. Session-0 service. On .NET 8 / Windows this checks the process window
+            // station's WSF_VISIBLE flag, so it's false for a service and true for a normal desktop app.
+            // Interactive => GDI refresh, no kernel provider, no elevation required.
+            _interactive = Environment.UserInteractive;
 
             // Re-evaluate the primary swap chain every 2 seconds.
             _primarySelectionTimer = new Timer(SelectPrimarySwapChain, null, 2000, 2000);
@@ -292,22 +310,29 @@ namespace HWKit
             // fine through the dynamic path (Source.AllEvents). Enabling these BEFORE the event-ID-filtered
             // DxgKrnl provider is deliberate: perfview issue #864 shows a session whose FIRST EnableProvider
             // call uses EventIDsToEnable can receive zero events. Keeping DxgKrnl second avoids that.
+            // These are the ONLY providers we enable in interactive mode — they give us framerate.
             _etwSession.EnableProvider(DXGI_provider);
             _etwSession.EnableProvider(D3D9_provider);
 
-            // DxgKrnl, narrowed kernel-side to just the three events we need. Without this filter the
-            // provider is a firehose (scheduler/DMA/paging churn ≈ 98% of the stream); the event-ID filter
-            // drops all of that before it reaches our buffers.
-            var dxgKrnlOptions = new TraceEventProviderOptions
+            // DxgKrnl is the piece that needs elevation and was failing unelevated on some machines.
+            // Only touch it in service mode, where GDI can't read the display and this is the sole
+            // refresh-rate source. In interactive mode we skip it entirely and use GDI instead.
+            if (!_interactive)
             {
-                EventIDsToEnable = new List<int>
+                // DxgKrnl, narrowed kernel-side to just the three events we need. Without this filter the
+                // provider is a firehose (scheduler/DMA/paging churn ≈ 98% of the stream); the event-ID filter
+                // drops all of that before it reaches our buffers.
+                var dxgKrnlOptions = new TraceEventProviderOptions
                 {
-                    EventID_VSyncDPC,
-                    EventID_VSyncDPCMultiPlane,
-                    EventID_PresentMultiPlaneOverlay,
-                }
-            };
-            _etwSession.EnableProvider(DxgKrnl_provider, TraceEventLevel.Verbose,long.MaxValue, dxgKrnlOptions);
+                    EventIDsToEnable = new List<int>
+                    {
+                        EventID_VSyncDPC,
+                        EventID_VSyncDPCMultiPlane,
+                        EventID_PresentMultiPlaneOverlay,
+                    }
+                };
+                _etwSession.EnableProvider(DxgKrnl_provider, TraceEventLevel.Verbose, long.MaxValue, dxgKrnlOptions);
+            }
 
             // DXGI / D3D9 present events: handled via the dynamic AllEvents path (their payloads resolve there).
             _etwSession.Source.AllEvents += OnEtwEvent;
@@ -315,13 +340,23 @@ namespace HWKit
             // DxgKrnl events: their payloads DO NOT resolve through AllEvents — they only decode via the
             // registered (TDH) parser, which reads the OS-registered manifest. So VSyncDPC / PMO get their
             // own handler off RegisteredTraceEventParser. Each handler ignores the other's providers, so
-            // there's no double-counting.
-            var registered = new RegisteredTraceEventParser(_etwSession.Source);
-            registered.All += OnDxgKrnlEvent;
+            // there's no double-counting. Only wire this up in service mode; in interactive mode the
+            // provider isn't enabled, so there are no DxgKrnl events to decode anyway.
+            if (!_interactive)
+            {
+                var registered = new RegisteredTraceEventParser(_etwSession.Source);
+                registered.All += OnDxgKrnlEvent;
+            }
 
             // Publish metrics — they read from the active tracker / refresh mapping.
             Publish("/framerate", "FPS", () => _activeTracker?.AverageFps ?? 0f);
-            Publish("/refreshrate", "Hz", GetActiveRefreshRate);
+            // Refresh: GDI (interactive) or ETW vsync intervals (service). Both keyed off the same
+            // _activePid the framerate selection already maintains. Kept as two calls so each passes a
+            // bare method group (a ternary of two method groups has no common type and won't compile).
+            if (_interactive)
+                Publish("/refreshrate", "Hz", GetActiveRefreshRateGdi);
+            else
+                Publish("/refreshrate", "Hz", GetActiveRefreshRate);
             Publish("/1pctlows", "FPS", () => _activeTracker?.OnePercentLowFps ?? 0f);
             Publish("/maxrender", "MS", () => _activeTracker?.MaxFrameTimeMs ?? 0f);
             Publish("/minrender", "MS", () => _activeTracker?.MinFrameTimeMs ?? 0f);
@@ -396,7 +431,7 @@ namespace HWKit
         private void OnDxgKrnlEvent(TraceEvent data)
         {
             if (data.ProviderGuid != DxgKrnl_provider) return;
-            
+
             int id = (int)data.ID;
             //if (id == EventID_PresentMultiPlaneOverlay)
             //{
@@ -467,6 +502,149 @@ namespace HWKit
             // 3. Nothing resolvable yet.
             return _lastRefreshHz;
         }
+
+        /// <summary>
+        /// Interactive-mode refresh: ask GDI for the current mode of the monitor the active game's
+        /// window sits on. Falls back to the primary display when the active PID has no resolvable
+        /// window (e.g. it exited, or has no main window yet). Result is cached briefly so polling
+        /// this metric doesn't re-run the process lookup + user32 calls on every read.
+        ///
+        /// Note: GDI reports an INTEGER Hz (dmDisplayFrequency), so a 59.94/143.9 panel reads as
+        /// 60/144 — coarser than the ETW vsync-interval median used in service mode, but it needs no
+        /// elevation and no kernel provider.
+        /// </summary>
+        private float GetActiveRefreshRateGdi()
+        {
+            long now = Environment.TickCount64;
+            if (now < _gdiNextQueryTick && _gdiCachedHz > 0f)
+                return _gdiCachedHz;
+
+            _gdiNextQueryTick = now + 500;   // re-query at most ~twice a second
+
+            float hz = QueryGdiRefreshHz(_activePid);
+            if (hz > 0f)
+            {
+                _gdiCachedHz = hz;
+                _lastRefreshHz = hz;
+                return hz;
+            }
+
+            // Couldn't read a valid mode this time — hold the last good value rather than report 0.
+            return _gdiCachedHz > 0f ? _gdiCachedHz : _lastRefreshHz;
+        }
+
+        /// <summary>
+        /// Resolve the refresh rate (Hz) of the monitor under <paramref name="pid"/>'s main window via
+        /// GDI. Returns 0 if nothing usable could be read (caller decides how to fall back).
+        /// </summary>
+        private static float QueryGdiRefreshHz(int pid)
+        {
+            // Find the game's top-level window, if we can.
+            IntPtr hwnd = IntPtr.Zero;
+            if (pid != 0)
+            {
+                try
+                {
+                    using var p = Process.GetProcessById(pid);
+                    hwnd = p.MainWindowHandle;
+                }
+                catch
+                {
+                    hwnd = IntPtr.Zero; // process gone / inaccessible — fall through to primary display
+                }
+            }
+
+            // Map the window to its monitor's device name. If we have no window, leave device null so
+            // EnumDisplaySettings reads the primary display.
+            string? device = null;
+            if (hwnd != IntPtr.Zero)
+            {
+                IntPtr hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (hmon != IntPtr.Zero)
+                {
+                    var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+                    if (GetMonitorInfo(hmon, ref mi))
+                        device = mi.szDevice;
+                }
+            }
+
+            var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
+            if (EnumDisplaySettings(device, ENUM_CURRENT_SETTINGS, ref dm))
+            {
+                // 0 or 1 is the documented "hardware default" sentinel — not a real reading.
+                if (dm.dmDisplayFrequency > 1)
+                    return dm.dmDisplayFrequency;
+            }
+            return 0f;
+        }
+
+        // --- GDI / user32 interop for the interactive refresh path ------------------------------
+
+        private const int ENUM_CURRENT_SETTINGS = -1;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumDisplaySettings(string? lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int left, top, right, bottom; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct MONITORINFOEX
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string szDevice;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
+
         /// <summary>
         /// Picks the "primary" swap chain as the busiest presenter across ALL processes — the game
         /// out-presents overlays by a wide margin, so this reliably lands on it. Also prunes trackers
@@ -547,6 +725,9 @@ namespace HWKit
             _lastRefreshHz = 0f;
             _flipRecent.Clear();
             _activeSource = -1;
+
+            _gdiCachedHz = 0f;
+            _gdiNextQueryTick = 0;
         }
 
         protected override string GetIdentifier()
