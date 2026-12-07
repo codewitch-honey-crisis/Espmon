@@ -168,10 +168,23 @@ public sealed partial class MainWindow : Window
     }
 
     // Moving focus first makes a half-typed rename commit before the selection changes.
+    // Presses on a row's buttons (export, delete) are left alone: pressing a button
+    // focuses it, and taking focus away mid-press cancels the click, which is why those
+    // buttons did nothing. The button taking focus already commits a rename.
     private void CommitFocusBeforeSelect(object sender, PointerRoutedEventArgs e)
     {
+        if (IsInsideButton(e.OriginalSource as DependencyObject)) return;
         var focused = FocusManager.GetFocusedElement(screenItemList.XamlRoot) as FrameworkElement;
         if (focused is not null && focused != screenItemList) screenItemList.Focus(FocusState.Pointer);
+    }
+
+    private bool IsInsideButton(DependencyObject? element)
+    {
+        for (; element != null && element != screenItemList; element = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(element))
+        {
+            if (element is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase) return true;
+        }
+        return false;
     }
 
     private async void screenNewButton_Click(object sender, RoutedEventArgs e) => await ViewModel.NewScreenAsync();

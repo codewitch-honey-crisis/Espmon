@@ -543,6 +543,7 @@ public sealed class PortController : IDisposable
         {
             _timerIteration = 0;
             RefreshSessions();
+            RetryProviders();
         }
     }
 
@@ -552,6 +553,17 @@ public sealed class PortController : IDisposable
         {
             var screenInterval = session.Device != null && session.ScreenIndex > -1 && session.Screen != null ? session.Screen.Interval : 0;
             if (screenInterval == interval) session.Refresh();
+        }
+    }
+
+    // A provider can be switched on while what it reads isn't there yet (Core Temp not
+    // running when the service starts, say). Keep trying, so its paths appear once it is.
+    void RetryProviders()
+    {
+        foreach (var provider in _providers)
+        {
+            if (!provider.IsStarted || provider.Provider.Status == HardwareInfoProviderStatus.Started) continue;
+            try { provider.Provider.Start(); } catch { /* try again next time */ }
         }
     }
 

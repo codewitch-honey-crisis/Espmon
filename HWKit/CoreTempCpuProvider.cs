@@ -87,13 +87,7 @@ namespace HWKit
             {
                 get
                 {
-                    if (_provider.Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                    try
-                    {
-                        _provider.EnsureFileMapping();
-                    }
-                    catch { return float.NaN; }
-                    var data = _provider.ReadData();
+                    if (!_provider.TryRead(out var data)) return float.NaN;
                     return data.uiLoad[_index];
                 }
             }
@@ -113,13 +107,7 @@ namespace HWKit
             {
                 get
                 {
-                    if (_provider.Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                    try
-                    {
-                        _provider.EnsureFileMapping();
-                    }
-                    catch { return float.NaN; }
-                    var data = _provider.ReadData();
+                    if (!_provider.TryRead(out var data)) return float.NaN;
                     float val = data.fTemp[_index];
                     if (0 == data.ucDeltaToTjMax)
                     {
@@ -151,13 +139,7 @@ namespace HWKit
             {
                 get
                 {
-                    if (_provider.Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                    try
-                    {
-                        _provider.EnsureFileMapping();
-                    }
-                    catch { return float.NaN; }
-                    var data = _provider.ReadData();
+                    if (!_provider.TryRead(out var data)) return float.NaN;
                     if (data.ucFahrenheit > 0)
                     {
                         return (float)((data.uiTjMax[_index] - 32) / 1.8);
@@ -179,13 +161,7 @@ namespace HWKit
             {
                 get
                 {
-                    if (_provider.Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                    try
-                    {
-                        _provider.EnsureFileMapping();
-                    }
-                    catch { return float.NaN; }
-                    var data = _provider.ReadData();
+                    if (!_provider.TryRead(out var data)) return float.NaN;
                     return data.fMultipliers[_index] * data.fFSBSpeed;
                 }
             }
@@ -203,29 +179,103 @@ namespace HWKit
             {
                 get
                 {
-                    if (_provider.Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                    try
-                    {
-                        _provider.EnsureFileMapping();
-                    }
-                    catch { return float.NaN; }
-                    var data = _provider.ReadData();
+                    if (!_provider.TryRead(out var data)) return float.NaN;
                     return data.fMultipliers[_index];
                 }
             }
         }
-        bool _started = false;
         IntPtr _sharedHandle = IntPtr.Zero;
         IntPtr _sharedPtr = IntPtr.Zero;
         List<IAccessor> accessors = new List<IAccessor>();
+        // Guards the mapping: it can be released (stale data) and reopened (Start).
+        readonly object _mapLock = new();
+
+        // ---- Stale detection ---------------------------------------------------
+        // Core Temp's shared memory has no heartbeat, and we keep it alive by holding a
+        // handle, so when Core Temp exits its last readings would stay frozen forever.
+        // The data counts as stale only when BOTH hold:
+        //   * the whole block hasn't changed at all for StaleAfterMs (comparing everything,
+        //     including package power and bus speed, which jitter; not just load or temps),
+        //   * no Core Temp process is running.
+        // A CPU pegged at a steady clock and temperature can't trip it while Core Temp runs,
+        // and a renamed Core Temp exe still counts as live while its data changes. Stale data
+        // releases the mapping and the provider reports Stopped; Start() reconnects when Core
+        // Temp is back (Espmon.Service retries every few seconds).
+        const int StaleCheckIntervalMs = 1000;
+        const int StaleAfterMs = 10000;
+        const string CoreTempProcessName = "Core Temp";
+        byte[]? _snapshot;
+        long _liveCheckedAt;
+        long _lastChangeAt;
 
         private unsafe CoreTempSharedDataEx ReadData()
         {
             return Unsafe.Read<CoreTempSharedDataEx>((void*)_sharedPtr);
         }
 
+        // Reads the shared data if Core Temp is connected and its data is live.
+        private bool TryRead(out CoreTempSharedDataEx data)
+        {
+            lock (_mapLock)
+            {
+                if (_sharedPtr == IntPtr.Zero || !CheckLive())
+                {
+                    data = default;
+                    return false;
+                }
+                data = ReadData();
+                return true;
+            }
+        }
+
+        // Call with _mapLock held and the mapping open.
+        private unsafe bool CheckLive()
+        {
+            long now = Environment.TickCount64;
+            if (_snapshot != null && now - _liveCheckedAt < StaleCheckIntervalMs) return true;
+            _liveCheckedAt = now;
+            var current = new ReadOnlySpan<byte>((void*)_sharedPtr, Unsafe.SizeOf<CoreTempSharedDataEx>());
+            if (_snapshot == null || !current.SequenceEqual(_snapshot))
+            {
+                _snapshot ??= new byte[current.Length];
+                current.CopyTo(_snapshot);
+                _lastChangeAt = now;
+                return true;
+            }
+            if (now - _lastChangeAt < StaleAfterMs || IsCoreTempRunning()) return true;
+            CloseMapping();
+            return false;
+        }
+
+        private static bool IsCoreTempRunning()
+        {
+            try
+            {
+                var processes = System.Diagnostics.Process.GetProcessesByName(CoreTempProcessName);
+                foreach (var process in processes) process.Dispose();
+                return processes.Length > 0;
+            }
+            catch
+            {
+                return true; // can't tell, so don't call it stale
+            }
+        }
+
+        // Call with _mapLock held.
+        private void CloseMapping()
+        {
+            accessors.Clear();
+            if (_sharedPtr != IntPtr.Zero) UnmapViewOfFile(_sharedPtr);
+            _sharedPtr = IntPtr.Zero;
+            if (_sharedHandle != IntPtr.Zero) CloseHandle(_sharedHandle);
+            _sharedHandle = IntPtr.Zero;
+            _snapshot = null;
+        }
+
         protected override HardwareInfoProviderStatus GetState()
         {
+            // Read without the lock: a stale check may close the mapping on another thread,
+            // and then the next read returns NaN, which is what a stopped provider gives.
             return _sharedHandle != IntPtr.Zero ? HardwareInfoProviderStatus.Started : HardwareInfoProviderStatus.Stopped;
         }
         protected override string GetDisplayName()
@@ -237,6 +287,11 @@ namespace HWKit
             return "coretemp";
         }
         internal void EnsureFileMapping()
+        {
+            lock (_mapLock) EnsureFileMappingLocked();
+        }
+
+        private void EnsureFileMappingLocked()
         {
             if (_sharedHandle != IntPtr.Zero)
             {
@@ -264,18 +319,15 @@ namespace HWKit
             }
             var data = ReadData();
             Publish($"/cpu/clock", "MHz", new Func<float>(() => {
-                if (Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                var data = ReadData();
+                if (!TryRead(out var data)) return float.NaN;
                 return data.fCPUSpeed;
             }));
             Publish($"/bus/clock", "MHz", new Func<float>(() => {
-                if (Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                var data = ReadData();
+                if (!TryRead(out var data)) return float.NaN;
                 return data.fFSBSpeed;
             }));
             Publish($"/cpu/multiplier", "x", new Func<float>(() => {
-                if (Status != HardwareInfoProviderStatus.Started) return float.NaN;
-                var data = ReadData();
+                if (!TryRead(out var data)) return float.NaN;
                 return data.fMultiplier;
             }));
 
@@ -310,26 +362,19 @@ namespace HWKit
         }
         protected override void OnStart()
         {
-            if (_started) return;
-            _started = true;
+            // Core Temp may not be running yet. If the mapping can't be opened the provider
+            // stays Stopped, and the next Start() tries again. (This used to set a "started"
+            // flag first, so a failed start could never be retried and Core Temp's paths
+            // stayed missing until the host restarted.)
             try
             {
                 EnsureFileMapping();
             }
-            catch { return; }
+            catch { }
         }
         protected override void OnStop()
         {
-            _started = false;
-            if (_sharedHandle == IntPtr.Zero)
-            {
-                return;
-            }
-            accessors.Clear();
-            UnmapViewOfFile(_sharedPtr);
-            _sharedPtr = IntPtr.Zero;
-            CloseHandle(_sharedHandle);
-            _sharedHandle = IntPtr.Zero;
+            lock (_mapLock) CloseMapping();
         }
         protected override string GetDescription()
         {
