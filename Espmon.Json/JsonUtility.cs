@@ -6,100 +6,62 @@ namespace Espmon;
 
 internal static class JsonUtility
 {
-	static int _FromHexChar(char c)
-	{
-		if (c >= '0' && c <= '9')
-		{
-			return c - '0';
-		}
-		if (c >= 'A' && c <= 'F')
-		{
-			return c - 'A' + 0x10;
-		}
-		if (c >= 'a' && c <= 'f')
-		{
-			return c - 'a' + 0x10;
-		}
-		return -1;
-	}
-	public static string DeescapeString(string s)
-	{
-		if (string.IsNullOrEmpty(s)) return s;
+    static int FromHexChar(char c)
+    {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    }
+    public static string DeescapeString(string s)
+    {
+        var i = s.IndexOf('\\');
+        if (i < 0) return s;
 
-		var result = new StringBuilder(s.Length);
-		for (int i = 0; i < s.Length; ++i)
-		{
-			var c = s[i];
-			if (c == '\\')
-			{
-				++i;
-				if (i >= s.Length)
-				{
-					result.Append('\\');
-					break;
-				}
-				c = s[i];
-				switch (c)
-				{
-					case '/':
-						result.Append('/');
-						break;
-					case '\\':
-						result.Append('\\');
-						break;
-					case '\"':
-						result.Append("\"");
-						break;
-					case 't':
-						result.Append('\t');
-						break;
-					case 'r':
-						result.Append('\r');
-						break;
-					case 'n':
-						result.Append('\n');
-						break;
-					case 'f':
-						result.Append('\f');
-						break;
-					case 'b':
-						result.Append('\b');
-						break;
-					case 'u':
-						++i;
-						if (i >= s.Length)
-						{
-							result.Append("\\u");
-							break;
-						}
-						if (i + 4 >= s.Length)
-						{
-							result.Append(s.Substring(i));
-							break;
-						}
-
-						var cp = _FromHexChar(s[i++]);
-						cp <<= 8;
-						cp |= _FromHexChar(s[i++]);
-						cp <<= 8;
-						cp |= _FromHexChar(s[i++]);
-						cp <<= 8;
-						cp |= _FromHexChar(s[i]);
-						result.Append((char)cp);
-						break;
-					default:
-						break;
-
-				}
-			}
-			else
-			{
-				result.Append(c);
-			}
-		}
-		return result.ToString();
-	}
-	public static string EscapeString(string str)
+        var result = new StringBuilder(s.Length);
+        result.Append(s, 0, i);
+        while (i < s.Length)
+        {
+            var c = s[i++];
+            if (c != '\\')
+            {
+                result.Append(c);
+                continue;
+            }
+            if (i >= s.Length)
+                throw new FormatException("Unterminated escape sequence in string");
+            c = s[i++];
+            switch (c)
+            {
+                case '"': result.Append('"'); break;
+                case '\\': result.Append('\\'); break;
+                case '/': result.Append('/'); break;
+                case 'b': result.Append('\b'); break;
+                case 'f': result.Append('\f'); break;
+                case 'n': result.Append('\n'); break;
+                case 'r': result.Append('\r'); break;
+                case 't': result.Append('\t'); break;
+                case 'u':
+                    if (i + 4 > s.Length)
+                        throw new FormatException("Incomplete \\u escape sequence in string");
+                    var cp = 0;
+                    for (var j = 0; j < 4; ++j)
+                    {
+                        var d = FromHexChar(s[i++]);
+                        if (d < 0)
+                            throw new FormatException("Invalid hex digit in \\u escape sequence");
+                        cp = (cp << 4) | d;
+                    }
+                    // surrogate pairs arrive as two escapes and come out as two UTF-16 chars
+                    result.Append((char)cp);
+                    break;
+                default:
+                    throw new FormatException($"Invalid escape sequence \\{c} in string");
+            }
+        }
+        return result.ToString();
+    }
+    public static string EscapeString(string str)
 	{
 		var result = new StringBuilder(str.Length * 2);
 		for (int i = 0; i < str.Length; i++)
