@@ -7,8 +7,8 @@ $inputDirs = @(
     Join-Path $scriptRoot "espmon-esp32"
     Join-Path $scriptRoot "common"
 )
-$outputDir = Join-Path $scriptRoot "EspMon.PortDispatcher"
-$outputDir = Join-Path $outputDir "firmware"
+# Output: <repo>\firmware (boards.zip, boards.json, FirmwareBuildTimestamp.cs)
+$outputDir = Join-Path $scriptRoot "firmware"
 $boardsZip = Join-Path $outputDir "boards.zip"
 $buildScript = Join-Path $scriptRoot "espmon-esp32\build_all.ps1"
 

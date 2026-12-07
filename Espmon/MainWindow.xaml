@@ -3,96 +3,91 @@
     <Window.SystemBackdrop>
         <MicaBackdrop />
     </Window.SystemBackdrop>
-    <NavigationView x:Name="navView" IsBackButtonVisible="Collapsed" PaneDisplayMode="Left" PaneClosing="navView_PaneClosing" PaneOpening="navView_PaneOpening" DisplayModeChanged="navView_DisplayModeChanged" SelectionChanged="navView_SelectionChanged" ItemInvoked="navView_ItemInvoked">
+    <NavigationView x:Name="navView" IsBackButtonVisible="Collapsed" IsSettingsVisible="False" PaneDisplayMode="Left" PaneClosing="navView_PaneClosing" PaneOpening="navView_PaneOpening" DisplayModeChanged="navView_DisplayModeChanged" ItemInvoked="navView_ItemInvoked">
         <NavigationView.MenuItems>
             <NavigationViewItem Icon="SwitchApps"  Content="Screens" Tag="screens"/>
             <NavigationViewItem Icon="Link" Content="Devices" Tag="devices"/>
             <NavigationViewItem Icon="CalendarDay"  Content="Providers" Tag="providers"/>
         </NavigationView.MenuItems>
         <Grid>
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid Grid.Column="0">
-                <Grid x:Name="screensPanel" Visibility="Visible">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="250" MinWidth="150"/>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="2*"/>
-                    </Grid.ColumnDefinitions>
-                    <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
-                        <StackPanel>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto"></ColumnDefinition>
-                                    <ColumnDefinition Width="Auto"></ColumnDefinition>
-                                    <ColumnDefinition Width="Auto"></ColumnDefinition>
-                                </Grid.ColumnDefinitions>
-                                <Button Grid.Column="0" x:Name="screenNewButton" ToolTipService.ToolTip="New" Click="screenNewButton_Click">
-                                    <FontIcon Glyph="&#xE8A5;" FontSize="14"/>
-                                </Button>
-                                <Button Grid.Column="1" x:Name="screenOpenButton" ToolTipService.ToolTip="Import" Click="screenOpenButton_Click">
-                                    <FontIcon Glyph="&#xE838;" FontSize="14"/>
-                                </Button>
-                                <Button Grid.Column="2" x:Name="screenExportButton" ToolTipService.ToolTip="Export All" Click="screenExportButton_Click">
-                                    <FontIcon Glyph="&#xE74E;" FontSize="14"/>
-                                </Button>
-                            </Grid>
-                            <ListView x:Name="screenItemList" Loaded="screenItemList_Loaded"  ItemsSource="{x:Bind ViewModel.ScreenItems, Mode=OneWay}" SelectionChanged="screenItemList_SelectionChanged" SelectedIndex="{x:Bind ViewModel.SelectedScreenIndex, Mode=TwoWay}">
-                                <ListView.ItemTemplate>
-                                    <DataTemplate x:DataType="local:ScreenListEntry">
-                                        <Grid HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="32" Loaded="screenItem_Loaded">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Grid.Column="0" x:Name="screenNameDisplay" Text="{x:Bind Name, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0" DoubleTapped="screenNameDisplay_DoubleTapped"/>
-                                            <TextBlock Grid.Column="0" x:Name="screenNameDisplayDefault" Text="{x:Bind Name,Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0" Visibility="Collapsed"/>
-                                            <Grid x:Name="FileNameEntry">
-                                                <local:FileNameTextBox x:Name="screenNameEdit"
-                                                    PlaceholderText="Enter file name"
-                                                    BasePath="{x:Bind AppDataPath}"
-                                                    Padding="10,6,40,6"
-                                                    Text="{x:Bind Name, Mode=TwoWay}"
-                                                    LostFocus="screenNameEdit_LostFocus" 
-                                                    KeyDown="screenNameEdit_KeyDown"
-                                                    Validating="screenNameEdit_Validating"
-                                                    Visibility="Collapsed"
-                                                    />
-                                                <FontIcon HorizontalAlignment="Right" VerticalAlignment="Center"
-                                                  Margin="0,0,12,0" IsHitTestVisible="False"
-                                                  Glyph="{x:Bind screenNameEdit.ValidityGlyph, Mode=OneWay}"
-                                                  Foreground="{x:Bind screenNameEdit.ValidityBrush, Mode=OneWay}" Visibility="Collapsed" />        
-                                            </Grid>
-                                            <!-- this is what it's replacing
-                                            <TextBox Grid.Column="0" x:Name="screenNameEdit" Text="{x:Bind Name, Mode=TwoWay}" VerticalAlignment="Center" Margin="2,2,4,2" Visibility="Collapsed" LostFocus="screenNameEdit_LostFocus" KeyDown="screenNameEdit_KeyDown"/>
-                                            -->
-                                            <Button Grid.Column="2" x:Name="screenSaveButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Save" Click="screenSaveButton_Click">
-                                                <FontIcon Glyph="&#xE74E;" FontSize="14"/>
-                                            </Button>
-                                            <Button Grid.Column="3" x:Name="screenDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Delete" Click="screenDeleteButton_Click">
-                                                <FontIcon Glyph="&#xE74D;" FontSize="14"/>
-                                            </Button>
+            <!-- ======================= Screens ======================= -->
+            <Grid x:Name="screensPanel" Visibility="Visible">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="250" MinWidth="150"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="2*"/>
+                </Grid.ColumnDefinitions>
+                <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"></ColumnDefinition>
+                                <ColumnDefinition Width="Auto"></ColumnDefinition>
+                                <ColumnDefinition Width="Auto"></ColumnDefinition>
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" x:Name="screenNewButton" ToolTipService.ToolTip="New" Click="screenNewButton_Click">
+                                <FontIcon Glyph="&#xE8A5;" FontSize="14"/>
+                            </Button>
+                            <Button Grid.Column="1" x:Name="screenOpenButton" ToolTipService.ToolTip="Import" Click="screenOpenButton_Click">
+                                <FontIcon Glyph="&#xE838;" FontSize="14"/>
+                            </Button>
+                            <Button Grid.Column="2" x:Name="screenExportButton" ToolTipService.ToolTip="Export All" Click="screenExportButton_Click">
+                                <FontIcon Glyph="&#xE74E;" FontSize="14"/>
+                            </Button>
+                        </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.ScreensMessage, Mode=OneWay}" TextWrapping="Wrap" Margin="4" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+                        <ListView x:Name="screenItemList" Loaded="screenItemList_Loaded" ItemsSource="{x:Bind ViewModel.ScreenItems, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.SelectedScreenEntry, Mode=TwoWay}" SelectionMode="Single">
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="local:ScreenListEntry">
+                                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="32">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" x:Name="screenNameDisplay" Text="{x:Bind Name, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0" DoubleTapped="screenNameDisplay_DoubleTapped"/>
+                                        <Grid x:Name="FileNameEntry">
+                                            <local:FileNameTextBox x:Name="screenNameEdit"
+                                                PlaceholderText="Enter a name"
+                                                Padding="10,6,40,6"
+                                                LostFocus="screenNameEdit_LostFocus"
+                                                KeyDown="screenNameEdit_KeyDown"
+                                                Validating="screenNameEdit_Validating"
+                                                Visibility="Collapsed"
+                                                />
                                         </Grid>
-                                    </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
-                        </StackPanel>
-                    </Border>
-                    <ScrollViewer Grid.Column="2" VerticalScrollMode="Auto" HorizontalScrollMode="Auto">
-                        <local:ScreenEditor x:Name="preview" ScalingMode="DpiAware" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Session="{x:Bind ViewModel.PortController.ViewSession, Mode=OneWay}" Screen="{x:Bind ViewModel.PortController.ViewSession.Screen, Mode=OneWay}"/>
-                    </ScrollViewer>
-                </Grid>
-                <Grid x:Name="devicesPanel" Visibility="Collapsed">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="250" MinWidth="150"/>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
-                        <ListView x:Name="devicePortsList" SelectionChanged="devicePortsList_SelectionChanged" ItemsSource="{x:Bind ViewModel.SessionEntries, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.SelectedSessionEntry, Mode=TwoWay}" SelectionMode="Single">
+                                        <FontIcon Grid.Column="1" Glyph="&#xE72E;" FontSize="14" Margin="4,0" VerticalAlignment="Center"
+                                                  Visibility="{x:Bind LockedVisibility, Mode=OneWay}"
+                                                  ToolTipService.ToolTip="{x:Bind LockToolTip, Mode=OneWay}"/>
+                                        <Button Grid.Column="2" x:Name="screenSaveButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Export" Click="screenSaveButton_Click">
+                                            <FontIcon Glyph="&#xE74E;" FontSize="14"/>
+                                        </Button>
+                                        <Button Grid.Column="3" x:Name="screenDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Delete" Click="screenDeleteButton_Click">
+                                            <FontIcon Glyph="&#xE74D;" FontSize="14"/>
+                                        </Button>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
+                </Border>
+                <ScrollViewer Grid.Column="2" VerticalScrollMode="Auto" HorizontalScrollMode="Auto">
+                    <local:ScreenEditor x:Name="preview" ScalingMode="DpiAware" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Controller="{x:Bind ViewModel.ScreenEditor, Mode=OneWay}"/>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- ======================= Devices ======================= -->
+            <Grid x:Name="devicesPanel" Visibility="Collapsed">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="250" MinWidth="150"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
+                    <StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.DevicesMessage, Mode=OneWay}" TextWrapping="Wrap" Margin="4" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+                        <ListView x:Name="devicePortsList" ItemsSource="{x:Bind ViewModel.SessionEntries, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.SelectedSessionEntry, Mode=TwoWay}" SelectionMode="Single">
                             <ListView.ItemTemplate>
                                 <DataTemplate x:DataType="local:SessionEntry">
                                     <Grid>
@@ -109,159 +104,127 @@
                                         </TextBlock>
                                         <Grid x:Name="FileNameEntry">
                                             <local:FileNameTextBox x:Name="deviceNameEdit"
-                                                PlaceholderText="Enter file name"
-                                                BasePath="{x:Bind AppDataPath}"
+                                                PlaceholderText="Enter a name"
                                                 Padding="10,6,40,6"
-                                                Text="{x:Bind Name, Mode=TwoWay}"
-                                                LostFocus="deviceNameEdit_LostFocus" 
+                                                LostFocus="deviceNameEdit_LostFocus"
                                                 KeyDown="deviceNameEdit_KeyDown"
                                                 Validating="deviceNameEdit_Validating"
                                                 Visibility="Collapsed"
                                                 />
-                                            <FontIcon HorizontalAlignment="Right" VerticalAlignment="Center"
-                                                Margin="0,0,12,0" IsHitTestVisible="False"
-                                                Glyph="{x:Bind deviceNameEdit.ValidityGlyph, Mode=OneWay}"
-                                                Foreground="{x:Bind deviceNameEdit.ValidityBrush, Mode=OneWay}" Visibility="Collapsed" />         
                                         </Grid>
-                                        <!--<TextBox Grid.Column="0" x:Name="deviceNameEdit" Text="{x:Bind Session.Device.Name, Mode=TwoWay}" VerticalAlignment="Center" Margin="2,2,4,2" Visibility="Collapsed" LostFocus="deviceNameEdit_LostFocus" KeyDown="deviceNameEdit_KeyDown"/>-->
-                                        <Button Grid.Column="2" x:Name="deviceDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Delete" Click="deviceDeleteButton_Click" Visibility="{x:Bind DeleteVisibility, Mode=OneWay}">
+                                        <Button Grid.Column="2" x:Name="deviceDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Forget this device" Click="deviceDeleteButton_Click" Visibility="{x:Bind DeleteVisibility, Mode=OneWay}">
                                             <FontIcon Glyph="&#xE74D;" FontSize="14"/>
                                         </Button>
-                                        <Button Grid.Column="3" x:Name="deviceFlashButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Flash" Click="flashButton_Click">
-                                            <SymbolIcon Grid.Column="3" Symbol="Upload" Visibility="{x:Bind CanFlash, Mode=OneWay}" Foreground="Orange" Margin="8,0,0,0"/>
+                                        <Button Grid.Column="3" x:Name="deviceFlashButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Flash" Click="deviceFlashButton_Click" Visibility="{x:Bind CanFlashVisibility, Mode=OneWay}">
+                                            <SymbolIcon Symbol="Upload" Foreground="Orange" Margin="8,0,0,0"/>
                                         </Button>
                                     </Grid>
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
-                    </Border>
-                    <ScrollViewer Grid.Column="2" VerticalScrollMode="Auto" HorizontalScrollMode="Auto">
-                        <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                            <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel1Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
-                                <TextBlock Text="Connect to device" HorizontalAlignment="Center"/>
-                                <ScrollViewer x:Name="openLogScroller" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
-                                    <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="x:String">
-                                                <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </ScrollViewer>
-                                <TextBlock Text="{x:Bind ViewModel.ConnectMessage,Mode=OneWay}" TextWrapping="Wrap" />
-                                <Button x:Name="openButton" Content="Connect" HorizontalAlignment="Center" Click="openButton_Click" Visibility="{x:Bind ViewModel.ConnectVisibility,Mode=OneWay}" />
-                            </StackPanel>
-                            <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel2Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
-                                <local:ScreenView x:Name="currentScreenView" ScalingMode="DpiAware" Width="{x:Bind ViewModel.SelectedSession.HorizontalResolution, Mode=OneWay}" Height="{x:Bind ViewModel.SelectedSession.VerticalResolution, Mode=OneWay}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}" />
-                                <TextBlock Text="Waiting for device..." HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.WaitingVisibility, Mode=OneWay}"/>
-                                <TextBlock Text="{x:Bind ViewModel.SelectedSession.DeviceName, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
-                                <TextBlock Text="{x:Bind ViewModel.SelectedSessionScreenMetrics, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
-                                <TextBlock Text="{x:Bind ViewModel.SelectedSession.Input, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
-                                <local:ScreenSelector x:Name="deviceScreens" Visibility="{x:Bind ViewModel.SessionScreenListVisibility, Mode=OneWay}" Screens="{x:Bind ViewModel.ScreenItems,Mode=OneWay}" DeviceScreens="{x:Bind ViewModel.SelectedSession.Device.Screens, Mode=OneWay}" SelectedScreenIndex="{x:Bind ViewModel.SelectedSession.ScreenIndex, FallbackValue=-1, Mode=TwoWay}" ScreenSelectionChanged="deviceScreens_ScreenSelectionChanged"/>
-                            </StackPanel>
-                            <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel3Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
-                                <TextBlock Text="Flash firmware to device" HorizontalAlignment="Center"/>
-                                <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" PlaceholderText="Choose...">
-                                    <ComboBox.ItemTemplate>
-                                        <DataTemplate x:DataType="local:FirmwareEntry">
-                                            <TextBlock Text="{x:Bind DisplayName,Mode=OneTime}"/>
+                    </StackPanel>
+                </Border>
+                <ScrollViewer Grid.Column="2" VerticalScrollMode="Auto" HorizontalScrollMode="Auto">
+                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+                        <!-- not connected -->
+                        <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel1Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
+                            <TextBlock Text="Connect to device" HorizontalAlignment="Center"/>
+                            <ScrollViewer x:Name="openLogScroller" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+                                <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="x:String">
+                                            <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
                                         </DataTemplate>
-                                    </ComboBox.ItemTemplate>
-                                </ComboBox>
-                                <ScrollViewer x:Name="openFlashLogScroller" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
-                                    <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="x:String">
-                                                <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </ScrollViewer>
-                                <TextBlock Text="{x:Bind ViewModel.FlashMessage,Mode=OneWay}" TextWrapping="Wrap" />
-                                <Button x:Name="flashButton" Content="Flash" HorizontalAlignment="Center" Click="flashButton_Click" />
-                                <Button x:Name="retryConnectButton" Content="Retry Connection" HorizontalAlignment="Center" Click="retryConnectButton_Click"/>
-                                <!--<Button x:Name="manualFlashButton" Content="Manual Flash" HorizontalAlignment="Center" Click="manualFlashButton_Click"/>-->
-                            </StackPanel>
-                        </Grid>
-                    </ScrollViewer>
-                </Grid>
-
-                <Grid x:Name="providersPanel" Visibility="Collapsed">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="250" MinWidth="150"/>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-
-                    <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
-                        <ListView x:Name="providerList"
-                  ItemsSource="{x:Bind ViewModel.ProviderEntries, Mode=OneWay}"
-                  SelectedItem="{x:Bind ViewModel.SelectedProviderEntry, Mode=TwoWay}"
-                  SelectionMode="Single">
-                            <ListView.ItemTemplate>
-                                <DataTemplate x:DataType="local:ProviderEntry">
-                                    <TextBlock x:Name="providerNameDisplay"
-                               Text="{x:Bind Identifier, Mode=OneWay}"
-                               VerticalAlignment="Center" Margin="4,0,8,0"/>
-                                </DataTemplate>
-                            </ListView.ItemTemplate>
-                        </ListView>
-                    </Border>
-
-                    <Grid Grid.Column="2"
-          Visibility="{x:Bind ViewModel.ProviderPanelVisibility, Mode=OneWay}"
-          RowSpacing="12"
-          Padding="16">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="*"/>
-                        </Grid.RowDefinitions>
-
-                        <TextBlock Grid.Row="0"
-                   Text="{x:Bind ViewModel.SelectedProviderEntry.Name, Mode=OneWay}"
-                   HorizontalAlignment="Center" FontWeight="Bold"/>
-
-                        <TextBlock Grid.Row="1"
-                   x:Name="providerDescriptionDisplay"
-                   Text="{x:Bind ViewModel.SelectedProviderEntry.Description, Mode=OneWay}"
-                   HorizontalAlignment="Center"
-                   TextWrapping="Wrap"/>
-                        <CheckBox x:Name="providerEnabledCheckBox" Content="Enabled" IsChecked="{x:Bind ViewModel.SelectedProviderEntry.IsStarted, Mode=TwoWay}" />
-                            <ScrollViewer Grid.Row="2"
-                      x:Name="providerPathScroller"
-                      VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled">
-                            <ItemsControl ItemsSource="{x:Bind ViewModel.SelectedProviderEntry.Paths, Mode=OneWay}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate x:DataType="x:String">
-                                        <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                        </ScrollViewer>
-                    </Grid>
-                </Grid>
-                <Grid x:Name="settingsPanel" Visibility="Collapsed">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
-                    </Border>
-                    <ScrollViewer Grid.Column="1" VerticalScrollMode="Auto" HorizontalScrollMode="Disabled">
-                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="16" Padding="32" MaxWidth="400">
-                            <!-- Start with Windows -->
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <CheckBox Content="Start with Windows" IsChecked="{x:Bind ViewModel.StartWithWindows, Mode=TwoWay}"/>
-                                <FontIcon Glyph="&#xE7EF;" VerticalAlignment="Center" Visibility="{x:Bind ViewModel.IsNotElevated, Mode=OneWay}"/>
-                            </StackPanel>
-                            <TextBlock Text="{x:Bind ViewModel.SettingsMessage,Mode=OneWay}" TextWrapping="Wrap"></TextBlock>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                            <TextBlock Text="{x:Bind ViewModel.ConnectMessage,Mode=OneWay}" TextWrapping="Wrap" />
+                            <Button x:Name="openButton" Content="Connect" HorizontalAlignment="Center" Click="openButton_Click" Visibility="{x:Bind ViewModel.ConnectVisibility,Mode=OneWay}" />
                         </StackPanel>
+                        <!-- live view: draws what the service sends the device -->
+                        <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel2Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
+                            <local:ScreenView x:Name="currentScreenView" ScalingMode="DpiAware" Width="{x:Bind ViewModel.SelectedSessionEntry.HorizontalResolution, Mode=OneWay}" Height="{x:Bind ViewModel.SelectedSessionEntry.VerticalResolution, Mode=OneWay}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}" />
+                            <TextBlock Text="Waiting for device..." HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.WaitingVisibility, Mode=OneWay}"/>
+                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.DisplayName, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
+                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionScreenMetrics, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
+                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.Input, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
+                            <local:ScreenSelector x:Name="deviceScreens"
+                                Visibility="{x:Bind ViewModel.SessionScreenListVisibility, Mode=OneWay}"
+                                Screens="{x:Bind ViewModel.ScreenItems, Mode=OneWay}"
+                                DeviceScreens="{x:Bind ViewModel.DeviceEditor.Draft.ScreenNames, Mode=OneWay}"
+                                SelectedScreenIndex="{x:Bind ViewModel.SelectedDeviceScreenIndex, Mode=TwoWay}"
+                                IsReadOnly="{x:Bind ViewModel.IsDeviceScreenListReadOnly, Mode=OneWay}"
+                                ReadOnlyMessage="{x:Bind ViewModel.DeviceScreenListReadOnlyMessage, Mode=OneWay}"/>
+                        </StackPanel>
+                        <!-- flash -->
+                        <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel3Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
+                            <TextBlock Text="Flash firmware to device" HorizontalAlignment="Center"/>
+                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" PlaceholderText="Choose...">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate x:DataType="local:FirmwareItem">
+                                        <TextBlock Text="{x:Bind DisplayName,Mode=OneTime}"/>
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                            <ScrollViewer x:Name="openFlashLogScroller" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+                                <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="x:String">
+                                            <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                            <TextBlock Text="{x:Bind ViewModel.FlashMessage,Mode=OneWay}" TextWrapping="Wrap" />
+                            <Button x:Name="flashButton" Content="Flash" HorizontalAlignment="Center" Click="flashButton_Click" />
+                            <Button x:Name="retryConnectButton" Content="Retry Connection" HorizontalAlignment="Center" Click="retryConnectButton_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- ======================= Providers ======================= -->
+            <Grid x:Name="providersPanel" Visibility="Collapsed">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="250" MinWidth="150"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
+                    <ListView x:Name="providerList"
+                              ItemsSource="{x:Bind ViewModel.ProviderEntries, Mode=OneWay}"
+                              SelectedItem="{x:Bind ViewModel.SelectedProviderEntry, Mode=TwoWay}"
+                              SelectionMode="Single">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="local:ProviderEntry">
+                                <TextBlock Text="{x:Bind Identifier, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0"/>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </Border>
+
+                <Grid Grid.Column="2" Visibility="{x:Bind ViewModel.ProviderPanelVisibility, Mode=OneWay}" RowSpacing="12" Padding="16">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="{x:Bind ViewModel.SelectedProviderEntry.Name, Mode=OneWay}" HorizontalAlignment="Center" FontWeight="Bold"/>
+                    <TextBlock Grid.Row="1" Text="{x:Bind ViewModel.SelectedProviderEntry.Description, Mode=OneWay}" HorizontalAlignment="Center" TextWrapping="Wrap"/>
+                    <CheckBox Grid.Row="2" x:Name="providerEnabledCheckBox" Content="Enabled" IsChecked="{x:Bind ViewModel.SelectedProviderEntry.IsStarted, Mode=TwoWay}" />
+                    <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <ItemsControl ItemsSource="{x:Bind ViewModel.SelectedProviderEntry.Paths, Mode=OneWay}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="x:String">
+                                    <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                     </ScrollViewer>
                 </Grid>
             </Grid>
         </Grid>
     </NavigationView>
 </Window>
-       

@@ -11,7 +11,7 @@ public sealed partial class ScreenSelector : UserControl
     public static readonly DependencyProperty DeviceScreensProperty =
         DependencyProperty.Register(
             nameof(DeviceScreens),
-            typeof(ObservableCollection<ScreenController>),
+            typeof(ObservableCollection<string>),
             typeof(ScreenSelector),
             new PropertyMetadata(null));
 
@@ -45,9 +45,10 @@ public sealed partial class ScreenSelector : UserControl
             new PropertyMetadata(-1, OnAvailableSelectedIndexChanged));
     public event SelectionChangedEventHandler? ScreenSelectionChanged;
     // Right list properties
-    public ObservableCollection<ScreenController> DeviceScreens
+    /// <summary>The device's screen names, in order. Changing it edits the device.</summary>
+    public ObservableCollection<string> DeviceScreens
     {
-        get => (ObservableCollection<ScreenController>)GetValue(DeviceScreensProperty);
+        get => (ObservableCollection<string>)GetValue(DeviceScreensProperty);
         set => SetValue(DeviceScreensProperty, value);
     }
     
@@ -98,6 +99,28 @@ public sealed partial class ScreenSelector : UserControl
 
     private bool _isUpdatingSelection = false;
 
+    public static readonly DependencyProperty IsReadOnlyProperty =
+        DependencyProperty.Register(nameof(IsReadOnly), typeof(bool), typeof(ScreenSelector),
+            new PropertyMetadata(false, (d, e) => ((ScreenSelector)d).Bindings.Update()));
+
+    /// <summary>Someone else is editing this device's screen list.</summary>
+    public bool IsReadOnly
+    {
+        get => (bool)GetValue(IsReadOnlyProperty);
+        set => SetValue(IsReadOnlyProperty, value);
+    }
+
+    public bool IsEditable => !IsReadOnly;
+
+    public static readonly DependencyProperty ReadOnlyMessageProperty =
+        DependencyProperty.Register(nameof(ReadOnlyMessage), typeof(string), typeof(ScreenSelector), new PropertyMetadata(string.Empty));
+
+    public string ReadOnlyMessage
+    {
+        get => (string)GetValue(ReadOnlyMessageProperty);
+        set => SetValue(ReadOnlyMessageProperty, value);
+    }
+
     public ScreenSelector()
     {
         this.InitializeComponent();
@@ -126,10 +149,7 @@ public sealed partial class ScreenSelector : UserControl
 
         if (AvailableScreensList.SelectedItem is ScreenListEntry selectedScreen)
         {
-            if (selectedScreen.Screen != null)
-            {
-                DeviceScreens.Add(selectedScreen.Screen);
-            }
+            DeviceScreens.Add(selectedScreen.Name);
         }
     }
 
@@ -137,9 +157,10 @@ public sealed partial class ScreenSelector : UserControl
     {
         if (DeviceScreens == null) return;
 
-        if (SelectedScreensList.SelectedItem is ScreenController selectedScreen)
+        var index = SelectedScreensList.SelectedIndex;
+        if (index >= 0 && index < DeviceScreens.Count)
         {
-            DeviceScreens.Remove(selectedScreen);   
+            DeviceScreens.RemoveAt(index);
         }
     }
 
@@ -150,9 +171,7 @@ public sealed partial class ScreenSelector : UserControl
         var index = SelectedScreensList.SelectedIndex;
         if (index > 0)
         {
-            var item = DeviceScreens[index];
-            DeviceScreens.RemoveAt(index);
-            DeviceScreens.Insert(index - 1, item);
+            DeviceScreens.Move(index, index - 1);
             SelectedScreensList.SelectedIndex = index - 1;
         }
     }
@@ -164,9 +183,7 @@ public sealed partial class ScreenSelector : UserControl
         var index = SelectedScreensList.SelectedIndex;
         if (index >= 0 && index < DeviceScreens.Count - 1)
         {
-            var item = DeviceScreens[index];
-            DeviceScreens.RemoveAt(index);
-            DeviceScreens.Insert(index + 1, item);
+            DeviceScreens.Move(index, index + 1);
             SelectedScreensList.SelectedIndex = index + 1;
         }
     }

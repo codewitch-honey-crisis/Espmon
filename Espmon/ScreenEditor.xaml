@@ -7,236 +7,256 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d">
     <StackPanel>
-        <local:ScreenView x:Name="screenView" Session="{x:Bind Session, Mode=OneWay}" Hit="screenView_Hit" MinWidth="640" MinHeight="480" MaxHeight="600" MaxWidth="1024" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+        <local:ScreenView x:Name="screenView" Hit="screenView_Hit" MinWidth="640" MinHeight="480" MaxHeight="600" MaxWidth="1024" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+        <InfoBar x:Name="lockBanner"
+                 IsOpen="{x:Bind IsLockedElsewhere, Mode=OneWay}"
+                 IsClosable="False"
+                 Severity="Warning"
+                 Title="Read only"
+                 Message="{x:Bind LockMessage, Mode=OneWay}"/>
+        <InfoBar x:Name="validationBanner"
+                 IsOpen="{x:Bind HasValidationMessage, Mode=OneWay}"
+                 IsClosable="False"
+                 Severity="Error"
+                 Title="Not saved"
+                 Message="{x:Bind ValidationMessage, Mode=OneWay}">
+            <InfoBar.ActionButton>
+                <Button Content="Discard changes" Click="discardButton_Click"/>
+            </InfoBar.ActionButton>
+        </InfoBar>
         <Border MinHeight="200" BorderBrush="Gray" BorderThickness="1" Padding="8">
-            <StackPanel Spacing="8">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0">Update Interval</TextBlock>
-                    <ComboBox Grid.Column="1"
+            <!-- Panels have no IsEnabled; a disabled ContentControl disables every control inside it. -->
+            <ContentControl IsEnabled="{x:Bind IsEditable, Mode=OneWay}" IsTabStop="False"
+                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                <StackPanel Spacing="8">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0">Update Interval</TextBlock>
+                        <ComboBox Grid.Column="1"
     ItemsSource="{x:Bind local:IntervalOptions.All}"
     SelectedItem="{x:Bind SelectedInterval, Mode=TwoWay}"
     Loaded="ComboBox_Loaded">
-                        <ComboBox.ItemTemplate>
-                            <DataTemplate x:DataType="local:IntervalOption">
-                                <TextBlock Text="{x:Bind Display}" />
-                            </DataTemplate>
-                        </ComboBox.ItemTemplate>
-                    </ComboBox>
-                </Grid>
-                <StackPanel x:Name="screenPartPanel" Spacing="16">
-                    <ComboBox x:Name="screenPartComboBox" Header="Screen Part:" 
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate x:DataType="local:IntervalOption">
+                                    <TextBlock Text="{x:Bind Display}" />
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                    </Grid>
+                    <StackPanel x:Name="screenPartPanel" Spacing="16">
+                        <ComboBox x:Name="screenPartComboBox" Header="Screen Part:" 
                       IsEditable="false"
                       SelectionChanged="screenPartComboBox_SelectionChanged">
-                        <x:String>(None)</x:String>
-                        <x:String>Top Label</x:String>
-                        <x:String>Top Value 1</x:String>
-                        <x:String>Top Value 1 Bar</x:String>
-                        <x:String>Top Value 2</x:String>
-                        <x:String>Top Value 2 Bar</x:String>
-                        <x:String>Bottom Label</x:String>
-                        <x:String>Bottom Value 1</x:String>
-                        <x:String>Bottom Value 1 Bar</x:String>
-                        <x:String>Bottom Value 2</x:String>
-                        <x:String>Bottom Value 2 Bar</x:String>
-                        <x:String>Graph</x:String>
-                    </ComboBox>
-                </StackPanel>
+                            <x:String>(None)</x:String>
+                            <x:String>Top Label</x:String>
+                            <x:String>Top Value 1</x:String>
+                            <x:String>Top Value 1 Bar</x:String>
+                            <x:String>Top Value 2</x:String>
+                            <x:String>Top Value 2 Bar</x:String>
+                            <x:String>Bottom Label</x:String>
+                            <x:String>Bottom Value 1</x:String>
+                            <x:String>Bottom Value 1 Bar</x:String>
+                            <x:String>Bottom Value 2</x:String>
+                            <x:String>Bottom Value 2 Bar</x:String>
+                            <x:String>Graph</x:String>
+                        </ComboBox>
+                    </StackPanel>
 
-                <StackPanel x:Name="topLabelEditorPanel" Spacing="8">
-                    <TextBox x:Name="toplabelTextBox" 
+                    <StackPanel x:Name="topLabelEditorPanel" Spacing="8">
+                        <TextBox x:Name="toplabelTextBox" 
                          Header="Label Text" 
-                         Text="{x:Bind Session.Screen.Top.Label, Mode=TwoWay}"
+                         Text="{x:Bind Screen.Top.Label, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                          PlaceholderText="Enter label text"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Color</TextBlock>
-                        <local:ColorSelector Grid.Column= "1" x:Name="topLabelColorSelector" SelectedColorValue="{x:Bind Screen.Top.Color, Mode=TwoWay}"/>
-                    </Grid>
-                    
-                </StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Color</TextBlock>
+                            <local:ColorSelector Grid.Column= "1" x:Name="topLabelColorSelector" SelectedColorValue="{x:Bind Screen.Top.Color, Mode=TwoWay}"/>
+                        </Grid>
 
-                <StackPanel x:Name="topValue1EditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Value</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="topValue1QuerySelector" Expression="{x:Bind Screen.Top.Value1.ValueExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                </StackPanel>
+                    </StackPanel>
 
-                <StackPanel x:Name="topValue2EditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Value</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="topValue2QuerySelector" Expression="{x:Bind Screen.Top.Value2.ValueExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                </StackPanel>
+                    <StackPanel x:Name="topValue1EditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Value</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="topValue1QuerySelector" Expression="{x:Bind Screen.Top.Value1.Value, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                    </StackPanel>
 
-                <StackPanel x:Name="topValue1BarEditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Minimum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="topValue1BarMinQuerySelector" Expression="{x:Bind Screen.Top.Value1.MinExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Maximum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="topValue1BarMaxQuerySelector" Expression="{x:Bind Screen.Top.Value1.MaxExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Color</TextBlock>
-                        <local:ColorSelector Grid.Column= "1" x:Name="topValue1BarColorSelector" SelectedColorValue="{x:Bind Screen.Top.Value1.Color, Mode=TwoWay}"/>
-                    </Grid>
-                    <CheckBox x:Name="topValue1BarHasGradientCheckBox" Content="Has Gradient" IsChecked="{x:Bind Screen.Top.Value1.HasGradient, Mode=TwoWay}"/>
-                </StackPanel>
+                    <StackPanel x:Name="topValue2EditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Value</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="topValue2QuerySelector" Expression="{x:Bind Screen.Top.Value2.Value, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                    </StackPanel>
 
-                <StackPanel x:Name="topValue2BarEditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Minimum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="topValue2BarMinQuerySelector" Expression="{x:Bind Screen.Top.Value2.MinExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}"  Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Maximum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="topValue2BarMaxQuerySelector" Expression="{x:Bind Screen.Top.Value2.MaxExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Color</TextBlock>
-                        <local:ColorSelector Grid.Column= "1" x:Name="topValue2BarColorSelector" SelectedColorValue="{x:Bind Screen.Top.Value2.Color, Mode=TwoWay}"/>
-                    </Grid>
+                    <StackPanel x:Name="topValue1BarEditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Minimum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="topValue1BarMinQuerySelector" Expression="{x:Bind Screen.Top.Value1.Min, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Maximum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="topValue1BarMaxQuerySelector" Expression="{x:Bind Screen.Top.Value1.Max, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Color</TextBlock>
+                            <local:ColorSelector Grid.Column= "1" x:Name="topValue1BarColorSelector" SelectedColorValue="{x:Bind Screen.Top.Value1.Color, Mode=TwoWay}"/>
+                        </Grid>
+                        <CheckBox x:Name="topValue1BarHasGradientCheckBox" Content="Has Gradient" IsChecked="{x:Bind Screen.Top.Value1.HasGradient, Mode=TwoWay}"/>
+                    </StackPanel>
+
+                    <StackPanel x:Name="topValue2BarEditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Minimum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="topValue2BarMinQuerySelector" Expression="{x:Bind Screen.Top.Value2.Min, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Maximum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="topValue2BarMaxQuerySelector" Expression="{x:Bind Screen.Top.Value2.Max, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Color</TextBlock>
+                            <local:ColorSelector Grid.Column= "1" x:Name="topValue2BarColorSelector" SelectedColorValue="{x:Bind Screen.Top.Value2.Color, Mode=TwoWay}"/>
+                        </Grid>
 
 
-                    <CheckBox x:Name="topValue2BarHasGradientCheckBox" Content="Has Gradient"  IsChecked="{x:Bind Screen.Top.Value2.HasGradient, Mode=TwoWay}"/>
-                </StackPanel>
+                        <CheckBox x:Name="topValue2BarHasGradientCheckBox" Content="Has Gradient"  IsChecked="{x:Bind Screen.Top.Value2.HasGradient, Mode=TwoWay}"/>
+                    </StackPanel>
 
-                <StackPanel x:Name="bottomLabelEditorPanel" Spacing="8">
-                    <TextBox x:Name="bottomLabelTextBox" 
+                    <StackPanel x:Name="bottomLabelEditorPanel" Spacing="8">
+                        <TextBox x:Name="bottomLabelTextBox" 
                          Header="Label Text"
-                         Text="{x:Bind Session.Screen.Bottom.Label, Mode=TwoWay}"
+                         Text="{x:Bind Screen.Bottom.Label, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                          PlaceholderText="Enter label text"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Color</TextBlock>
-                        <local:ColorSelector Grid.Column= "1" x:Name="bottomLabelColorSelector" SelectedColorValue="{x:Bind Screen.Bottom.Color, Mode=TwoWay}"/>
-                    </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Color</TextBlock>
+                            <local:ColorSelector Grid.Column= "1" x:Name="bottomLabelColorSelector" SelectedColorValue="{x:Bind Screen.Bottom.Color, Mode=TwoWay}"/>
+                        </Grid>
+                    </StackPanel>
+
+                    <StackPanel x:Name="bottomValue1EditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Value</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="bottomValue1QuerySelector" Expression="{x:Bind Screen.Bottom.Value1.Value, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                    </StackPanel>
+
+                    <StackPanel x:Name="bottomValue2EditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Value</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="bottomValue2QuerySelector" Expression="{x:Bind Screen.Bottom.Value2.Value, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                    </StackPanel>
+
+                    <StackPanel x:Name="bottomValue1BarEditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Minimum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="bottomValue1BarMinQuerySelector" Expression="{x:Bind Screen.Bottom.Value1.Min, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Maximum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="bottomValue1BarMaxQuerySelector" Expression="{x:Bind Screen.Bottom.Value1.Max, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Color</TextBlock>
+                            <local:ColorSelector Grid.Column= "1" x:Name="bottomValue1BarColorSelector" SelectedColorValue="{x:Bind Screen.Bottom.Value1.Color, Mode=TwoWay}"/>
+                        </Grid>
+
+
+                        <CheckBox x:Name="bottomValue1BarHasGradientCheckBox" Content="Has Gradient"  IsChecked="{x:Bind Screen.Bottom.Value1.HasGradient, Mode=TwoWay}"/>
+                    </StackPanel>
+
+                    <StackPanel x:Name="bottomValue2BarEditorPanel" Spacing="8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Minimum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="bottomValue2BarMinQuerySelector" Expression="{x:Bind Screen.Bottom.Value2.Min, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Maximum</TextBlock>
+                            <local:QuerySelector Grid.Column="1" x:Name="bottomValue2BarMaxQuerySelector" Expression="{x:Bind Screen.Bottom.Value2.Max, Mode=TwoWay}" Interval="{x:Bind Screen.Interval, Mode=OneWay}"/>
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0">Color</TextBlock>
+                            <local:ColorSelector Grid.Column= "1" x:Name="bottomValue2BarColorSelector" SelectedColorValue="{x:Bind Screen.Bottom.Value2.Color, Mode=TwoWay}"/>
+                        </Grid>
+                        <CheckBox x:Name="bottomValue2BarHasGradientCheckBox"  IsChecked="{x:Bind Screen.Bottom.Value2.HasGradient, Mode=TwoWay}" Content="Has Gradient"/>
+                    </StackPanel>
                 </StackPanel>
-
-                <StackPanel x:Name="bottomValue1EditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Value</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="bottomValue1QuerySelector" Expression="{x:Bind Screen.Bottom.Value1.ValueExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                </StackPanel>
-
-                <StackPanel x:Name="bottomValue2EditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Value</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="bottomValue2QuerySelector" Expression="{x:Bind Screen.Bottom.Value2.ValueExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                </StackPanel>
-
-                <StackPanel x:Name="bottomValue1BarEditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Minimum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="bottomValue1BarMinQuerySelector" Expression="{x:Bind Screen.Bottom.Value1.MinExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Maximum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="bottomValue1BarMaxQuerySelector" Expression="{x:Bind Screen.Bottom.Value1.MaxExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Color</TextBlock>
-                        <local:ColorSelector Grid.Column= "1" x:Name="bottomValue1BarColorSelector" SelectedColorValue="{x:Bind Screen.Bottom.Value1.Color, Mode=TwoWay}"/>
-                    </Grid>
-
-
-                    <CheckBox x:Name="bottomValue1BarHasGradientCheckBox" Content="Has Gradient"  IsChecked="{x:Bind Screen.Bottom.Value1.HasGradient, Mode=TwoWay}"/>
-                </StackPanel>
-
-                <StackPanel x:Name="bottomValue2BarEditorPanel" Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Minimum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="bottomValue2BarMinQuerySelector" Expression="{x:Bind Screen.Bottom.Value2.MinExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Maximum</TextBlock>
-                        <local:QuerySelector Grid.Column="1" x:Name="bottomValue2BarMaxQuerySelector" Expression="{x:Bind Screen.Bottom.Value2.MaxExpression, Mode=TwoWay}" Session="{x:Bind Session,Mode=OneWay}" Interval="{x:Bind Screen.Interval,Mode=TwoWay}"/>
-                    </Grid>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0">Color</TextBlock>
-                        <local:ColorSelector Grid.Column= "1" x:Name="bottomValue2BarColorSelector" SelectedColorValue="{x:Bind Screen.Bottom.Value2.Color, Mode=TwoWay}"/>
-                    </Grid>
-                    <CheckBox x:Name="bottomValue2BarHasGradientCheckBox"  IsChecked="{x:Bind Screen.Bottom.Value2.HasGradient, Mode=TwoWay}" Content="Has Gradient"/>
-                </StackPanel>
-            </StackPanel>
+            </ContentControl>
         </Border>
     </StackPanel>
 </UserControl>

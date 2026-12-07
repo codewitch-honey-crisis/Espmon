@@ -17,6 +17,13 @@
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)publish-payload.ps1&quot; -Configuration $(Configuration) -Platform x64" />
   </Target>
 
+  <!-- Espmon.zip only exists after a Release build (publish-payload.ps1). Say so plainly
+       instead of failing in the compiler with CS1566. Espmon.slnx leaves the Installer out
+       of Debug solution builds; this covers building the project on its own. -->
+  <Target Name="CheckPayloadZip" BeforeTargets="CoreCompile" Condition="!Exists('$(SolutionDir)Espmon.zip')">
+    <Error Text="Espmon.zip is missing from $(SolutionDir). Build the Installer in Release (that runs publish-payload.ps1), or run publish-payload.ps1 yourself." />
+  </Target>
+
   <!-- Drop the finished installer next to the solution. -->
   <Target Name="CopyInstallerToSolutionDir" AfterTargets="Publish">
     <Copy SourceFiles="$(PublishDir)Installer.exe" DestinationFolder="$(SolutionDir)" SkipUnchangedFiles="false" />

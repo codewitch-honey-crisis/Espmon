@@ -1,4 +1,4 @@
-﻿// htcw_buffers protocol definition
+// htcw_buffers protocol definition
 enum ElevatedCommand
 {
     InstallService = 1,
@@ -16,7 +16,7 @@ struct StartedCheck {
     // returns Success if started, otherwise not
 };
 struct InstallRequest {
-    wchar_t FromAppPath[256];
+    // The service keeps its data next to its exe now; nothing to pass.
 };
 struct RequestResponse {
     bool Succeeded;

@@ -3,763 +3,573 @@
 using Microsoft.UI.Xaml;
 
 using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Collections.Specialized;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
-using System.IO.Pipes;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
-using System.Threading;
 using System.Threading.Tasks;
-
-using Windows.System;
 
 namespace Espmon;
 
+/// <summary>
+/// Everything the main window shows. All state comes from Espmon.Service
+/// through <see cref="ServiceStore"/>; the only thing done locally is drawing
+/// device screens. Use on the UI thread.
+/// </summary>
 [SupportedOSPlatform("windows")]
-public class MainViewModel : INotifyPropertyChanged, IDisposable
+public sealed class MainViewModel : INotifyPropertyChanged
 {
-    private enum ExitServiceTask
-    {
-        None,
-        InstallAndStart,
-        Remove
-    }
-    private Elevator _elevator;
-    private int _devicePanelIndex;
-    private ExitServiceTask _exitServiceTask = ExitServiceTask.None;
+    static readonly ObservableCollection<ScreenListEntry> NoScreens = [];
+    static readonly ObservableCollection<SessionEntry> NoSessions = [];
+    static readonly ObservableCollection<ProviderEntry> NoProviders = [];
+
+    readonly ServiceConnection _connection = new();
+    ServiceStore? _store;
+    ScreenEditController? _screenEditor;
+    DeviceEditController? _deviceEditor;
+    ScreenListEntry? _selectedScreen;
+    SessionEntry? _selectedSession;
+    ProviderEntry? _selectedProvider;
+    int _devicePanelIndex;
+    bool _flashInProgress;
+    FlashLog? _flashLog;
+    string _screensMessage = string.Empty;
+    string _devicesMessage = string.Empty;
+    string _flashMessage = string.Empty;
+    string _connectMessage = string.Empty;
+
     public event PropertyChangedEventHandler? PropertyChanged;
-    public PortController PortController { get; }
-    private string _selectedPath = string.Empty;
+
+    /// <summary>The service went away. The window offers to start it again.</summary>
+    public event EventHandler? ServiceLost;
+
+    /// <summary>The selected device was sent a new layout (or cleared, when null) — draw it.</summary>
+    public event Action<ScreenFormat?>? DeviceScreenChanged;
+    /// <summary>The selected device was sent values — draw them.</summary>
+    public event Action<ScreenData>? DeviceDataChanged;
+
+    /// <summary>
+    /// Asked when leaving a screen or device whose draft is invalid (so can't be saved).
+    /// Return true to discard the changes, false to stay.
+    /// </summary>
+    public Func<string, Task<bool>>? ConfirmDiscard { get; set; }
+
+    public MainViewModel()
+    {
+        _connection.Lost += (_, _) => OnServiceLost();
+    }
 
     public ObservableCollection<string> Log { get; } = [];
-    public ObservableCollection<ScreenListEntry> ScreenItems { get; } = [];
-    private SessionController? _selectedSession;
 
-    public Visibility DevicePanel1Visibility
+    // ---- connection -------------------------------------------------------------
+
+    public bool IsConnected => _store != null;
+
+    /// <summary>Connects to the service and loads everything. False if it isn't running.</summary>
+    public async Task<bool> ConnectAsync()
     {
-        get => _devicePanelIndex == 0 && SelectedSession != null ? Visibility.Visible : Visibility.Collapsed;
+        if (!await _connection.TryConnectAsync()) return false;
+        var store = _store = _connection.Store!;
+        var client = store.Client;
+        QuerySelector.Client = client;
+
+        var previousScreen = _selectedScreen?.Name;
+        var previousSession = _selectedSession?.SerialNumber;
+
+        _screenEditor = new ScreenEditController(store);
+        _screenEditor.Deleted += (_, _) => { _selectedScreen = null; Notify(nameof(SelectedScreenEntry)); };
+        _deviceEditor = new DeviceEditController(store);
+        _deviceEditor.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(EditController.Session)) HookDeviceSession(); };
+        client.SessionScreen += e => { if (IsSelectedSession(e.SerialNumber)) DeviceScreenChanged?.Invoke(e.Format); };
+        client.SessionCleared += serial => { if (IsSelectedSession(serial)) DeviceScreenChanged?.Invoke(null); };
+        client.SessionData += e => { if (IsSelectedSession(e.SerialNumber)) DeviceDataChanged?.Invoke(e.Data); };
+        client.FlashProgress += e => { if (IsSelectedSession(e.SerialNumber)) _flashLog?.Report(e.Action, e.Progress); };
+        client.SessionChanged += info => { if (IsSelectedSession(info.SerialNumber)) OnSelectedSessionChanged(); };
+        store.Sessions.CollectionChanged += (_, _) =>
+        {
+            // The selected port was unplugged.
+            if (_selectedSession != null && !store.Sessions.Contains(_selectedSession)) SelectedSessionEntry = null;
+        };
+
+        _selectedScreen = null;
+        _selectedSession = null;
+        _selectedProvider = null;
+        Notify(null); // everything
+
+        // Put the user back where they were before the service went away.
+        var screen = (previousScreen != null ? store.FindScreen(previousScreen) : null) ?? store.Screens.FirstOrDefault();
+        if (screen != null) SelectedScreenEntry = screen;
+        if (previousSession != null) SelectedSessionEntry = store.FindSession(previousSession);
+        return true;
     }
-    public Visibility DevicePanel2Visibility
+
+    void OnServiceLost()
     {
-        get => _devicePanelIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+        _store = null;
+        QuerySelector.Client = null;
+        _screenEditor?.Session?.Reset();
+        _deviceEditor?.Session?.Reset();
+        _flashInProgress = false;
+        Notify(nameof(IsConnected));
+        ServiceLost?.Invoke(this, EventArgs.Empty);
     }
-    public Visibility DevicePanel3Visibility
+
+    /// <summary>Before the window closes: save what can be saved and let go of locks.</summary>
+    public async Task<bool> FinishEditingAsync()
     {
-        get => _devicePanelIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        if (_screenEditor != null && !await _screenEditor.FinishAsync()) return false;
+        if (_deviceEditor != null && !await _deviceEditor.FinishAsync()) return false;
+        return true;
     }
+
+    public async Task DiscardAllAsync()
+    {
+        if (_screenEditor != null) await _screenEditor.DiscardAsync();
+        if (_deviceEditor != null) await _deviceEditor.DiscardAsync();
+    }
+
+    public Task ShutdownAsync() => _connection.DisconnectAsync();
+
+    // ---- screens ----------------------------------------------------------------
+
+    public ObservableCollection<ScreenListEntry> ScreenItems => _store?.Screens ?? NoScreens;
+    public ScreenEditController? ScreenEditor => _screenEditor;
+
+    public ScreenListEntry? SelectedScreenEntry
+    {
+        get => _selectedScreen;
+        set
+        {
+            if (value == _selectedScreen) return;
+            _ = SelectScreenAsync(value);
+        }
+    }
+
+    async Task SelectScreenAsync(ScreenListEntry? entry)
+    {
+        if (_screenEditor == null) return;
+        var previous = _selectedScreen;
+        _selectedScreen = entry;
+        Notify(nameof(SelectedScreenEntry));
+        if (await _screenEditor.SelectAsync(entry?.Name)) return;
+
+        // The current screen has an invalid edit, so it can't be saved.
+        if (ConfirmDiscard != null && await ConfirmDiscard($"The screen \"{previous?.Name}\" has changes that can't be saved because something in it isn't valid. Discard them?"))
+        {
+            await _screenEditor.DiscardAsync();
+            await _screenEditor.SelectAsync(entry?.Name);
+            return;
+        }
+        _selectedScreen = previous;
+        Notify(nameof(SelectedScreenEntry)); // put the list selection back
+    }
+
+    public string ScreensMessage { get => _screensMessage; private set { _screensMessage = value; Notify(); } }
+
+    public async Task NewScreenAsync()
+    {
+        if (_store == null) return;
+        await Run(async () =>
+        {
+            var info = await _store.Client.CreateScreenAsync(_store.UniqueScreenName());
+            SelectedScreenEntry = _store.FindScreen(info.Name);
+        }, m => ScreensMessage = m);
+    }
+
+    public async Task DeleteScreenAsync(ScreenListEntry entry)
+    {
+        if (_store == null) return;
+        if (IsSelectedScreen(entry)) await _screenEditor!.FinishAsync();
+        await Run(() => _store.Client.DeleteScreenAsync(entry.Name, 0), m => ScreensMessage = m);
+    }
+
+    public async Task RenameScreenAsync(ScreenListEntry entry, string newName)
+    {
+        if (_store == null || newName == entry.Name) return;
+        await Run(() => _store.Client.RenameScreenAsync(entry.Name, newName, 0), m => ScreensMessage = m);
+        Notify(nameof(ScreenItems)); // restores the shown name if the rename was refused
+    }
+
+    public bool IsScreenNameTaken(ScreenListEntry entry, string name)
+        => ScreenItems.Any(s => s != entry && s.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    public async Task ImportScreensAsync(string path)
+    {
+        if (_store == null) return;
+        await Run(async () =>
+        {
+            using var reader = new StreamReader(path);
+            var created = await ScreenTransfer.ImportAsync(_store.Client, reader, path);
+            ScreensMessage = created.Count == 0 ? "No screens were imported." : string.Empty;
+        }, m => ScreensMessage = m);
+    }
+
+    public async Task ExportScreenAsync(ScreenListEntry entry, string path)
+    {
+        if (_store == null) return;
+        if (IsSelectedScreen(entry)) await _screenEditor!.FinishAsync();
+        await Run(async () =>
+        {
+            using var writer = new StreamWriter(path, false, new System.Text.UTF8Encoding(false));
+            await ScreenTransfer.ExportAsync(_store.Client, entry.Name, writer);
+        }, m => ScreensMessage = m);
+    }
+
+    public async Task ExportAllScreensAsync(string path)
+    {
+        if (_store == null) return;
+        await Run(async () =>
+        {
+            using var writer = new StreamWriter(path, false, new System.Text.UTF8Encoding(false));
+            await ScreenTransfer.ExportAllAsync(_store.Client, writer);
+        }, m => ScreensMessage = m);
+    }
+
+    bool IsSelectedScreen(ScreenListEntry entry) => _selectedScreen != null && _selectedScreen.Name.Equals(entry.Name, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The Screens page was hidden or shown: only poll the preview while it's visible.</summary>
+    public void SetScreensVisible(bool visible)
+    {
+        if (visible) _screenEditor?.ResumePreview();
+        else _screenEditor?.PausePreview();
+    }
+
+    // ---- devices ----------------------------------------------------------------
+
+    public ObservableCollection<SessionEntry> SessionEntries => _store?.Sessions ?? NoSessions;
+    public DeviceEditController? DeviceEditor => _deviceEditor;
+    public FirmwareItem[] FirmwareEntries => (_store?.Firmware ?? []).Select(b => new FirmwareItem(b.DisplayName, b.Slug)).ToArray();
+
+    public SessionEntry? SelectedSessionEntry
+    {
+        get => _selectedSession;
+        set
+        {
+            if (value == _selectedSession) return;
+            _ = SelectSessionAsync(value);
+        }
+    }
+
+    async Task SelectSessionAsync(SessionEntry? entry)
+    {
+        var previous = _selectedSession;
+        _selectedSession = entry;
+        Notify(nameof(SelectedSessionEntry));
+        if (_deviceEditor != null && !await _deviceEditor.SelectAsync(entry is { HasDevice: true } ? entry.DeviceName : null))
+        {
+            if (ConfirmDiscard != null && await ConfirmDiscard($"The screen list of \"{previous?.Name}\" has changes that couldn't be saved. Discard them?"))
+            {
+                await _deviceEditor.DiscardAsync();
+                await _deviceEditor.SelectAsync(entry is { HasDevice: true } ? entry.DeviceName : null);
+            }
+            else
+            {
+                _selectedSession = previous;
+                Notify(nameof(SelectedSessionEntry));
+                return;
+            }
+        }
+        ConnectMessage = string.Empty;
+        FlashMessage = string.Empty;
+        DevicesMessage = string.Empty;
+        Log.Clear();
+        UpdateDevicePanel(selectionChanged: true);
+        NotifySessionProperties();
+        await ShowCurrentDeviceScreenAsync();
+    }
+
+    bool IsSelectedSession(string serialNumber)
+        => _selectedSession != null && _selectedSession.SerialNumber.Equals(serialNumber, StringComparison.OrdinalIgnoreCase);
+
+    void OnSelectedSessionChanged()
+    {
+        var oldDevice = _deviceEditor?.Name;
+        var device = _selectedSession is { HasDevice: true } s ? s.DeviceName : null;
+        // The device answered (or was forgotten): show its screen list.
+        if (_deviceEditor != null && !string.Equals(oldDevice, device, StringComparison.OrdinalIgnoreCase)) _ = _deviceEditor.SelectAsync(device);
+        UpdateDevicePanel(selectionChanged: false);
+        NotifySessionProperties();
+    }
+
+    /// <summary>Starts the live view with whatever the device is showing now; events take it from there.</summary>
+    async Task ShowCurrentDeviceScreenAsync()
+    {
+        var session = _selectedSession;
+        DeviceScreenChanged?.Invoke(null);
+        if (_store == null || session == null || session.ScreenName.Length == 0 || !session.IsReady) return;
+        try
+        {
+            var current = await _store.Client.EvaluateScreenAsync(session.ScreenName);
+            if (session != _selectedSession) return;
+            var format = current.Format;
+            format.Index = session.ScreenIndex;
+            DeviceScreenChanged?.Invoke(format);
+            DeviceDataChanged?.Invoke(current.Data);
+        }
+        catch (Exception) { /* the first events will fill it in */ }
+    }
+
+    void NotifySessionProperties()
+    {
+        Notify(nameof(SelectedSessionScreenMetrics));
+        Notify(nameof(ConnectVisibility));
+        Notify(nameof(SessionScreenListVisibility));
+        Notify(nameof(SelectedDeviceScreenIndex));
+        Notify(nameof(DeviceScreenListReadOnlyMessage));
+        Notify(nameof(SelectedSessionEntry));
+    }
+
+    /// <summary>Picks the panel for the selected port: connect (0), live view (1) or flash (2).</summary>
+    void UpdateDevicePanel(bool selectionChanged)
+    {
+        if (_flashInProgress) return;
+        var s = _selectedSession;
+        if (s == null) { DevicePanelIndex = 0; return; }
+        switch (s.Status)
+        {
+            case SessionStatus.RequiresFlash:
+            case SessionStatus.Flashing:
+            case SessionStatus.Resetting:
+                DevicePanelIndex = 2;
+                break;
+            case SessionStatus.Closed:
+                // Stay on the flash panel if the user opened it on purpose.
+                if (selectionChanged || DevicePanelIndex != 2) DevicePanelIndex = 0;
+                break;
+            default:
+                if (selectionChanged || DevicePanelIndex != 2) DevicePanelIndex = 1;
+                break;
+        }
+    }
+
     public int DevicePanelIndex
     {
         get => _devicePanelIndex;
         set
         {
-            ArgumentOutOfRangeException.ThrowIfLessThan(value, 0);
-            ArgumentOutOfRangeException.ThrowIfGreaterThan(value, 2);
-            if (value != _devicePanelIndex)
-            {
-                _devicePanelIndex = value;
-                OnPropertyChanged(nameof(DevicePanel1Visibility));
-                OnPropertyChanged(nameof(DevicePanel2Visibility));
-                OnPropertyChanged(nameof(DevicePanel3Visibility));
-            }
+            if (value == _devicePanelIndex) return;
+            _devicePanelIndex = value;
+            Notify(nameof(DevicePanel1Visibility));
+            Notify(nameof(DevicePanel2Visibility));
+            Notify(nameof(DevicePanel3Visibility));
         }
     }
-    public SessionController? SelectedSession
-    {
-        get => _selectedSession;
-        set
-        {
-            var changeDpv = _devicePanelIndex == 0 && (_selectedSession == null || value == null);
-            if (_selectedSession != value)
-            {
-                if (_selectedSession != null)
-                {
-                    _selectedSession.PropertyChanged -= _selectedSession_PropertyChanged;
-                }
-                _selectedSession = value;
-                if (_selectedSession != null)
-                {
-                    _selectedSession.PropertyChanged += _selectedSession_PropertyChanged;
-                }
-                OnPropertyChanged(nameof(ConnectVisibility));
-                OnPropertyChanged(nameof(SelectedSession));
-                OnPropertyChanged(nameof(SelectedSessionScreenMetrics));
-                OnPropertyChanged(nameof(SessionOpenVisibility));
-                OnPropertyChanged(nameof(SessionFlashVisibility));
-                OnPropertyChanged(nameof(SessionRunningVisibility));
-                OnPropertyChanged(nameof(SessionScreenListVisibility));
-                if (changeDpv)
-                {
-                    OnPropertyChanged(nameof(DevicePanel1Visibility));
-                }
 
-            }
-        }
-    }
-    private bool _flashRequested;
-    public bool FlashRequested
-    {
-        get => _flashRequested;
-        set
-        {
-            if (_flashRequested != value)
-            {
-                _flashRequested = value;
-                OnPropertyChanged(nameof(FlashRequested));
-                OnPropertyChanged(nameof(SessionFlashVisibility));
-                OnPropertyChanged(nameof(SessionRunningVisibility));
-                OnPropertyChanged(nameof(SessionOpenVisibility));
-                OnPropertyChanged(nameof(SessionScreenListVisibility));
-            }
-        }
-    }
+    public Visibility DevicePanel1Visibility => _devicePanelIndex == 0 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility DevicePanel2Visibility => _devicePanelIndex == 1 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility DevicePanel3Visibility => _devicePanelIndex == 2 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ConnectVisibility => _selectedSession is { IsClosed: true } ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility SessionScreenListVisibility => _selectedSession is { IsReady: true } ? Visibility.Visible : Visibility.Collapsed;
+
     public string? SelectedSessionScreenMetrics
+        => _selectedSession == null ? null : $"{_selectedSession.HorizontalResolution}x{_selectedSession.VerticalResolution} @ {Math.Round(_selectedSession.Info.Dpi)} dpi";
+
+    /// <summary>The screen the selected device is showing; setting it switches the device.</summary>
+    public int SelectedDeviceScreenIndex
     {
-        get
-        {
-            if (SelectedSession == null)
-            {
-                return null;
-            }
-            return $"{SelectedSession.HorizontalResolution}x{SelectedSession.VerticalResolution} @ {Math.Round(SelectedSession.Dpi)} dpi";
-        }
-    }
-
-    private void _selectedSession_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        OnPropertyChanged(nameof(SelectedSessionScreenMetrics));
-        OnPropertyChanged(nameof(SessionOpenVisibility));
-        OnPropertyChanged(nameof(SessionFlashVisibility));
-        OnPropertyChanged(nameof(SessionRunningVisibility));
-        OnPropertyChanged(nameof(SessionScreenListVisibility));
-    }
-
-    public Visibility SessionFlashVisibility
-    {
-        get
-        {
-            if (SelectedSession != null)
-            {
-                return FlashRequested || SelectedSession.GetUpgrade() != FirmwareUpgrade.NotRequired || SelectedSession.Status == SessionStatus.Flashing ? Visibility.Visible : Visibility.Collapsed;
-            }
-            return Visibility.Collapsed;
-        }
-    }
-    public Visibility SessionScreenListVisibility
-    {
-        get
-        {
-            if (SelectedSession != null)
-            {
-                return !SelectedSession.IsWaitingForScreenChange && SelectedSession.Device != null && SelectedSession.Status == SessionStatus.Busy || SelectedSession.Status == SessionStatus.ReadyForData ? Visibility.Visible : Visibility.Collapsed;
-            }
-            return Visibility.Collapsed;
-        }
-    }
-    public Visibility SessionOpenVisibility
-    {
-        get
-        {
-            if (FlashRequested) return Visibility.Collapsed;
-            if (SelectedSession != null)
-            {
-                return SelectedSession.Status == SessionStatus.Closed ? Visibility.Visible : Visibility.Collapsed;
-            }
-            return Visibility.Collapsed;
-        }
-    }
-    public Visibility SessionRunningVisibility
-    {
-        get
-        {
-            if (FlashRequested) return Visibility.Collapsed;
-            if (SelectedSession != null)
-            {
-
-                return SelectedSession.Device != null && SelectedSession.Status == SessionStatus.Busy || SelectedSession.Status == SessionStatus.ReadyForData || SelectedSession.Status == SessionStatus.NeedScreen ? Visibility.Visible : Visibility.Collapsed;
-            }
-            return Visibility.Collapsed;
-        }
-    }
-    public ObservableCollection<string> ValidationLog { get; } = new();
-
-    public void Load()
-    {
-        if (StartWithWindows)
-        {
-            Exception? lastException = null;
-            bool loaded = false;
-
-            for (int i = 0; i < 10; i++)
-            {
-                // Fresh pipe each attempt — a timed-out / half-read pipe is never reused.
-                using var pipe = new NamedPipeClientStream(
-                    ".", "Espmon.Service", PipeDirection.InOut, PipeOptions.Asynchronous);
-                try
-                {
-                    pipe.Connect(500);
-
-                    var req = new Espmon.Service.ServiceAppStartRequest();
-                    var payload = new byte[req.SizeOfStruct];
-                    PipeFrame.WriteFrame(pipe, (byte)ServiceCommand.AppStart, payload);
-
-                    var res = PipeFrame.ReadFrameOrTimeout(pipe, TimeSpan.FromMilliseconds(2000));
-                    ServiceAppStartResponse.TryRead(res.Payload, out var resp, out var _);
-
-                    loaded = true;
-                    break;
-                }
-                catch (Exception e)
-                {
-                    lastException = e;
-                    Thread.Sleep(200);
-                }
-            }
-
-            if (!loaded)
-                throw lastException ?? new Exception("The service could not be communicated with");
-        }
-        PortController.Start();
-        PortController.SessionStatusChanged += PortController_SessionStatusChanged;
-
-    }
-
-    private void PortController_SessionStatusChanged(object sender, SessionStatusChangedEventArgs args)
-    {
-        //Debug.WriteLine($"PortController signalled SessionStatusChange for {args.Session.Device?.Name??args.Session.PortName}: {args.Session.Status}");
-        RefreshDevices();
-    }
-
-    private ProviderEntry[] GetProviderEntries()
-    {
-        var result = new ProviderEntry[PortController.Providers.Count];
-        for (var i = 0; i < result.Length; i++)
-        {
-            result[i] = new ProviderEntry(PortController.Providers[i]);
-        }
-        return result;
-    }
-    IList<ProviderEntry>? _providerEntries = null;
-    public IList<ProviderEntry> ProviderEntries
-    {
-        get
-        {
-            if (_providerEntries == null || _providerEntries.Count == 0)
-            {
-                _providerEntries = new List<ProviderEntry>(GetProviderEntries());
-            }
-            return _providerEntries;
-        }
+        get => _selectedSession?.ScreenIndex ?? -1;
         set
         {
-            _providerEntries = value;
-            OnPropertyChanged(nameof(ProviderEntries));
-            OnPropertyChanged(nameof(ProviderPanelVisibility));
-        }
-    }
-    private ProviderEntry? _selectedProviderEntry = null;
-    public ProviderEntry? SelectedProviderEntry
-    {
-        get
-        {
-            return _selectedProviderEntry;
-        }
-        set
-        {
-            if (_selectedProviderEntry != value)
-            {
-                _selectedProviderEntry = value;
-                OnPropertyChanged(nameof(SelectedProviderEntry));
-                OnPropertyChanged(nameof(ProviderPanelVisibility));
-            }
-        }
-    }
-    public Visibility ProviderPanelVisibility
-    {
-        get
-        {
-            return _selectedProviderEntry != null ? Visibility.Visible : Visibility.Collapsed;
-        }
-    }
-    public void RefreshProviders()
-    {
-        ProviderEntries = new List<ProviderEntry>(GetProviderEntries());
-    }
-    public void RefreshDevices()
-    {
-        if (PortController != null)
-        {
-            PortController.RefreshSessions();
-        }
-        SessionEntries = new List<SessionEntry>(GetSessionEntries());
-    }
-    private SessionEntry[] GetSessionEntries()
-    {
-        var result = new SessionEntry[Sessions.Count];
-        for (var i = 0; i < result.Length; i++)
-        {
-            result[i] = new SessionEntry(Sessions[i]);
-        }
-        return result;
-    }
-    IList<SessionEntry>? _sessionEntries = null;
-    public IList<SessionEntry> SessionEntries
-    {
-        get
-        {
-            if (_sessionEntries == null || _sessionEntries.Count == 0)
-            {
-                _sessionEntries = new List<SessionEntry>(GetSessionEntries());
-            }
-            return _sessionEntries;
-        }
-        set
-        {
-            _sessionEntries = value;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SessionEntries)));
-        }
-    }
-    public SessionEntry? SelectedSessionEntry
-    {
-        get
-        {
-            var ses = SelectedSession;
-            for (var i = 0; i < SessionEntries.Count; i++)
-            {
-                var entry = SessionEntries[i];
-                if (object.ReferenceEquals(entry.Session, ses))
-                {
-                    return SessionEntries[i];
-                }
-            }
-            return null;
-        }
-        set
-        {
-            var ses = value?.Session;
-            if (ses != null)
-            {
-                for (var i = 0; i < SessionEntries.Count; i++)
-                {
-                    var entry = SessionEntries[i];
-                    if (object.ReferenceEquals(entry.Session, ses))
-                    {
-                        if (SelectedSession != entry.Session)
-                        {
-                            SelectedSession = entry.Session;
-                            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SelectedSessionEntry)));
-                        }
-                        return;
-                    }
-                }
-            }
-            SelectedSession = null;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SelectedSessionEntry)));
-        }
-    }
-    public MainViewModel()
-    {
-        SettingsMessage = "";
-        FlashMessage = "";
-        ConnectMessage = "";
-        _elevator = new Elevator();
-        var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Espmon");
-        if (!Directory.Exists(path))
-        {
-            Directory.CreateDirectory(path);
-        }
-        
-
-        PortController = new LocalPortController(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Espmon"), SynchronizationContext.Current);
-        PortController.Screens.CollectionChanged += Screens_CollectionChanged;
-
-        Load();
-
-
-
-    }
-    public ReadOnlyObservableCollection<SessionController> Sessions => PortController.Sessions;
-    public FirmwareEntry[] FirmwareEntries => FirmwareEntry.GetFirmwareEntries();
-    private void Screens_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        switch (e.Action)
-        {
-            case NotifyCollectionChangedAction.Add:
-                if (e.NewStartingIndex != -1 && e.NewItems != null)
-                {
-                    var i = 0;
-                    foreach (ScreenController item in e.NewItems)
-                    {
-                        ScreenItems.Insert(e.NewStartingIndex + i, new ScreenListEntry(item.Name ?? "(null)", item));
-                        ++i;
-                    }
-                }
-                break;
-            case NotifyCollectionChangedAction.Remove:
-                if (e.OldStartingIndex != -1 && e.OldItems != null)
-                {
-                    var i = e.OldItems.Count;
-                    while (i-- > 0)
-                    {
-                        ScreenItems.RemoveAt(e.OldStartingIndex);
-                    }
-                }
-                break;
-            case NotifyCollectionChangedAction.Reset:
-                ScreenItems.Clear();
-                break;
-            case NotifyCollectionChangedAction.Replace:
-            case NotifyCollectionChangedAction.Move:
-                throw new NotImplementedException();
+            var s = _selectedSession;
+            if (s == null || _store == null || value < 0 || value == s.ScreenIndex) return;
+            _ = Run(() => _store.Client.SetSessionScreenAsync(s.SerialNumber, value), m => DevicesMessage = m);
         }
     }
 
-    public string SelectedPath
-    {
-        get => _selectedPath;
-        set
-        {
-            if (_selectedPath != value)
-            {
-                _selectedPath = value;
-                OnPropertyChanged(nameof(SelectedPath));
-            }
-        }
-    }
-    private ScreenController? _selectedScreen = null;
-    private bool _isDisposed;
+    EditSession? _deviceSession;
 
-    public ScreenController? SelectedScreen
+    void HookDeviceSession()
     {
-        get => _selectedScreen;
-        set
-        {
-            if (_selectedScreen != value)
-            {
-                _selectedScreen = value;
-                OnPropertyChanged(nameof(SelectedScreen));
-                OnPropertyChanged(nameof(SelectedScreenIndex));
-            }
-        }
-    }
-    private bool HasScreen(string name)
-    {
-        foreach (var scr in PortController.Screens)
-        {
-            if (scr.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-    public void NewScreen()
-    {
-        var baseName = "Screen";
-        var newName = baseName;
-        var i = 2;
-        while (HasScreen(newName))
-        {
-            newName = $"{baseName} {i++}";
-        }
-        var scr = PortController.CreateScreen(newName);
-        PortController.Screens.Add(scr);
-    }
-    public int SelectedScreenIndex
-    {
-        get
-        {
-            var scr = SelectedScreen;
-            if (ScreenItems.Count > 0)
-            {
-                for (var i = 0; i < ScreenItems.Count; i++)
-                {
-                    var entry = ScreenItems[i];
-                    if (object.ReferenceEquals(entry.Screen, scr))
-                    {
-                        return i;
-                    }
-                }
-                return 0;
-            }
-            return -1;
-        }
-        set
-        {
-            var changed = false;
-            if (value < 0)
-            {
-                if (ScreenItems.Count > 0)
-                {
-                    changed = SelectedScreen != ScreenItems[0].Screen;
-                    SelectedScreen = ScreenItems[0].Screen;
-                }
-                else
-                {
-                    if (SelectedScreen != null)
-                    {
-                        SelectedScreen = null;
-                        changed = true;
-                    }
-                }
-            }
-            else
-            {
-                var scr = ScreenItems[value].Screen;
-                if (_selectedScreen != scr)
-                {
-                    changed = true;
-                    _selectedScreen = scr;
-                }
-            }
-            if (changed)
-            {
-
-                PortController.ViewSession.ScreenIndex = value;
-
-                OnPropertyChanged(nameof(SelectedScreen));
-                OnPropertyChanged(nameof(SelectedScreenIndex));
-            }
-        }
-    }
-    public string AppDataPath
-    {
-        get
-        {
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Espmon");
-        }
-    }
-    public void AddValidationLog(string message)
-    {
-        ValidationLog.Insert(0, $"[{DateTime.Now:HH:mm:ss}] {message}");
-
-        // Keep only last 20 entries
-        while (ValidationLog.Count > 20)
-        {
-            ValidationLog.RemoveAt(ValidationLog.Count - 1);
-        }
+        if (_deviceSession != null) _deviceSession.PropertyChanged -= DeviceSession_PropertyChanged;
+        _deviceSession = _deviceEditor?.Session;
+        if (_deviceSession != null) _deviceSession.PropertyChanged += DeviceSession_PropertyChanged;
+        DeviceSession_PropertyChanged(null, new PropertyChangedEventArgs(null));
     }
 
-
-    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
+    void DeviceSession_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        Notify(nameof(IsDeviceScreenListReadOnly));
+        Notify(nameof(DeviceScreenListReadOnlyMessage));
+        if (_deviceSession?.ValidationMessage is { } message) DevicesMessage = message;
     }
 
-    protected virtual void Dispose(bool disposing)
-    {
-        if (!_isDisposed)
-        {
-            if (disposing)
-            {
-                bool serviceRunning = File.Exists(@"\\.\pipe\Espmon.Service");
-                if (PortController != null)
-                {
-                    PortController.SessionStatusChanged -= PortController_SessionStatusChanged;
-                    PortController.Stop();
-                    PortController.Dispose();
-                }
-                if (_exitServiceTask == ExitServiceTask.InstallAndStart)
-                {
-                    // Turning ON at exit. The service we're about to start uses the
-                    // same COM ports as the app, so release the app's ports FIRST,
-                    // then install + start so the service can take over cleanly.
-                    RunExitServiceTask();
-                }
-                else if (_exitServiceTask == ExitServiceTask.Remove)
-                {
-                    // Turning OFF at exit. The service is going away, so no AppEnd
-                    // handoff is needed — just stop and uninstall it.
-                    RunExitServiceTask();
-                }
-                else if (serviceRunning)
-                {
-                    // No change. The running service was put to sleep via AppStart
-                    // when the app launched; AppEnd tells it the app is exiting so
-                    // it can resume operating the COM ports.
-                    Exception? lastException = null;
-                    for (int i = 0; i < 10; i++)
-                    {
-                        // Fresh pipe each attempt — a timed-out / half-read pipe is never reused.
-                        using var pipe = new NamedPipeClientStream(
-                            ".", "Espmon.Service", PipeDirection.InOut, PipeOptions.Asynchronous);
-                        try
-                        {
-                            pipe.Connect(500);
-                            var req = new Espmon.Service.ServiceAppStopRequest();
-                            var payload = new byte[req.SizeOfStruct];
-                            PipeFrame.WriteFrame(pipe, (byte)ServiceCommand.AppEnd, payload);
-                            var res = PipeFrame.ReadFrame(pipe);
-                            ServiceAppStartResponse.TryRead(res.Payload, out var resp, out var _);
-                            Thread.Sleep(100);
-                            break;
+    /// <summary>Someone else is editing the selected device's screen list.</summary>
+    public bool IsDeviceScreenListReadOnly => _deviceEditor?.Session?.IsLockedElsewhere == true;
 
-                        }
-                        catch (Exception e) { lastException = e; Thread.Sleep(200); }
-                    }
-                }
+    public string DeviceScreenListReadOnlyMessage
+        => _deviceEditor?.Session is { IsLockedElsewhere: true } session
+            ? $"This device is being edited in another Espmon window{(string.IsNullOrEmpty(session.LockOwner) ? "" : $" ({session.LockOwner})")}."
+            : string.Empty;
 
-                if (_elevator != null)
-                {
-                    _elevator.Dispose();
-                }
-                
+    public string DevicesMessage { get => _devicesMessage; private set { _devicesMessage = value; Notify(); } }
+    public string ConnectMessage { get => _connectMessage; private set { _connectMessage = value; Notify(); } }
+    public string FlashMessage { get => _flashMessage; private set { _flashMessage = value; Notify(); } }
 
-            }
-
-            // TODO: free unmanaged resources (unmanaged objects) and override finalizer
-            // TODO: set large fields to null
-            _isDisposed = true;
-        }
-    }
-    public bool IsServiceRunning
+    public async Task ConnectSelectedAsync()
     {
-        get
+        var s = _selectedSession;
+        if (s == null || _store == null) return;
+        ConnectMessage = string.Empty;
+        try
         {
-            return File.Exists(@"\\.\pipe\Espmon.Service");
+            await _store.Client.ConnectSessionAsync(s.SerialNumber);
+            DevicePanelIndex = 1;
         }
-    }
-    
-    public bool IsNotElevated
-    {
-        get
-        {
-            return !_elevator.IsConnected;
-        }
-    }
-    public bool RequiresElevation
-    {
-        get
-        {
-            return IsNotElevated && IsServiceRunning;
-        }
-    }
-
-
-    public bool StartWithWindows
-    {
-        // The effective state is: whatever we intend to leave behind on exit.
-        //   InstallAndStart -> will be on  -> true
-        //   Remove          -> will be off -> false
-        //   None            -> unchanged   -> whatever the service is doing right now
-        get => _exitServiceTask switch
-        {
-            ExitServiceTask.InstallAndStart => true,
-            ExitServiceTask.Remove => false,
-            _ => File.Exists(@"\\.\pipe\Espmon.Service"),
-        };
-        set
-        {
-            try
-            {
-                // Launch/connect the elevator now, the first time the toggle is
-                // flipped, so the UAC prompt happens interactively. The actual
-                // install/uninstall is deferred to Dispose via _exitServiceTask.
-                if (!_elevator.IsConnected)
-                {
-                    _elevator.Connect();
-                    OnPropertyChanged(nameof(IsNotElevated));
-                }
-
-                // Baseline = is the service actually running right now (named pipe).
-                // Comparing the desired value against the real current state means
-                // toggling back to where you started cancels any pending task,
-                // instead of queueing a bogus install-of-installed / remove-of-absent.
-                bool running = File.Exists(@"\\.\pipe\Espmon.Service");
-                ExitServiceTask newTask =
-                    value == running ? ExitServiceTask.None
-                    : value ? ExitServiceTask.InstallAndStart
-                    : ExitServiceTask.Remove;
-
-                if (newTask != _exitServiceTask)
-                {
-                    _exitServiceTask = newTask;
-                    OnPropertyChanged(nameof(StartWithWindows));
-                }
-            }
-            catch(Exception ex)
-            {
-                SettingsMessage = $"Could not alter the setting. The process could not be elevated: {ex.Message}";
-                OnPropertyChanged(nameof(SettingsMessage));
-                OnPropertyChanged(nameof(StartWithWindows));
-                return;
-            }
-            SettingsMessage = StartWithWindows ? "" : "Please reboot to finalize the service removal.";
-            OnPropertyChanged(nameof(SettingsMessage));
-        }
-    }
-    public Visibility ConnectVisibility
-    {
-        get
-        {
-            return SelectedSession != null && SelectedSession.Status == SessionStatus.Closed?Visibility.Visible:Visibility.Collapsed;
-        }
-    }
-    public void SetFlashError(Exception? ex)
-    {
-        if (ex == null)
-        {
-            FlashMessage= "";
-        }
-        else
-        {
-            FlashMessage= $"Could not flash device. {ex.Message}";
-        }
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(FlashMessage)));
-    }
-    public string FlashMessage { get; private set; }
-    public void SetConnectError(Exception? ex)
-    {
-        if (ex == null)
-        {
-            ConnectMessage = "";
-        }
-        else
+        catch (Exception ex)
         {
             ConnectMessage = $"Could not connect. {ex.Message}";
         }
-        PropertyChanged?.Invoke(this,new PropertyChangedEventArgs(nameof(ConnectMessage)));
     }
-    public string ConnectMessage { get; private set; }
-    public string SettingsMessage { get; private set; }
-    // Executed on teardown to carry out whatever the StartWithWindows toggle
-    // queued up. Best-effort: swallows failures since we're already exiting.
-    private void RunExitServiceTask()
+
+    public void ShowFlashPanel()
     {
-        if (_exitServiceTask == ExitServiceTask.None || _elevator == null)
-        {
-            return;
-        }
+        if (_selectedSession != null) DevicePanelIndex = 2;
+    }
+
+    /// <summary>Flashes the selected port, retrying twice as the old app did (esptool can be flaky).</summary>
+    public async Task FlashSelectedAsync(FirmwareItem board)
+    {
+        var s = _selectedSession;
+        if (s == null || _store == null || _flashInProgress) return;
+        _flashInProgress = true;
+        FlashMessage = string.Empty;
+        DevicePanelIndex = 2;
+        Log.Clear();
+        _flashLog = new FlashLog(Log);
         try
         {
-            if (!_elevator.IsConnected)
+            for (var attempt = 1; ; attempt++)
             {
-                _elevator.Connect();
+                try
+                {
+                    await _store.Client.FlashAsync(s.SerialNumber, board.Slug);
+                    break;
+                }
+                catch (Exception ex) when (attempt < 3 && ex is not EspmonServiceException { Result: ServiceResult.ResultNotFound })
+                {
+                    Log.Add($"Retrying ({ex.Message})");
+                }
             }
-            if (_exitServiceTask == ExitServiceTask.InstallAndStart)
-            {
-                var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Espmon");
-                _elevator.InstallService(path);
-                _elevator.StartService();
-            }
-            else if (_exitServiceTask == ExitServiceTask.Remove)
-            {
-                _elevator.StopService();
-                _elevator.UninstallService();
-            }
+            Log.Clear();
+            _flashInProgress = false;
+            DevicePanelIndex = 0;
+            UpdateDevicePanel(selectionChanged: false);
         }
-        catch
+        catch (Exception ex)
         {
-            // best-effort during teardown
+            Log.Clear();
+            FlashMessage = $"Could not flash device. {ex.Message}";
+        }
+        finally
+        {
+            _flashInProgress = false;
+            _flashLog = null;
         }
     }
 
-
-    public void Dispose()
+    /// <summary>Resets the board with esptool and connects again.</summary>
+    public async Task ResetSelectedAsync()
     {
-        Dispose(disposing: true);
+        var s = _selectedSession;
+        if (s == null || _store == null || _flashInProgress) return;
+        _flashInProgress = true;
+        FlashMessage = string.Empty;
+        Log.Clear();
+        _flashLog = new FlashLog(Log);
+        try
+        {
+            await _store.Client.ResetAsync(s.SerialNumber);
+            Log.Clear();
+            await _store.Client.ConnectSessionAsync(s.SerialNumber);
+        }
+        catch (Exception ex)
+        {
+            FlashMessage = ex.Message;
+        }
+        finally
+        {
+            _flashInProgress = false;
+            _flashLog = null;
+            UpdateDevicePanel(selectionChanged: false);
+        }
     }
+
+    public async Task RenameDeviceAsync(SessionEntry entry, string newName)
+    {
+        if (_store == null || !entry.HasDevice || newName == entry.DeviceName) return;
+        await Run(() => _store.Client.RenameDeviceAsync(entry.DeviceName, newName, 0), m => DevicesMessage = m);
+        Notify(nameof(SessionEntries)); // restores the shown name if the rename was refused
+    }
+
+    public bool IsDeviceNameTaken(SessionEntry entry, string name)
+        => SessionEntries.Any(s => s != entry && s.HasDevice && s.DeviceName.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Forgets the device; its port stays listed and can be connected again.</summary>
+    public async Task DeleteDeviceAsync(SessionEntry entry)
+    {
+        if (_store == null || !entry.HasDevice) return;
+        if (entry == _selectedSession && _deviceEditor != null) await _deviceEditor.FinishAsync();
+        await Run(async () =>
+        {
+            await _store.Client.DeleteDeviceAsync(entry.DeviceName, 0);
+            await _store.Client.RefreshSessionsAsync();
+        }, m => DevicesMessage = m);
+    }
+
+    /// <summary>The Devices page was opened: pick up newly plugged-in ports right away.</summary>
+    public async Task RefreshDevicesAsync()
+    {
+        if (_store == null) return;
+        await Run(() => _store.Client.RefreshSessionsAsync(), m => DevicesMessage = m);
+    }
+
+    // ---- providers --------------------------------------------------------------
+
+    public ObservableCollection<ProviderEntry> ProviderEntries => _store?.Providers ?? NoProviders;
+
+    public ProviderEntry? SelectedProviderEntry
+    {
+        get => _selectedProvider;
+        set
+        {
+            if (value == _selectedProvider) return;
+            _selectedProvider = value;
+            Notify();
+            Notify(nameof(ProviderPanelVisibility));
+            _ = value?.RefreshPathsAsync();
+        }
+    }
+
+    public Visibility ProviderPanelVisibility => _selectedProvider != null ? Visibility.Visible : Visibility.Collapsed;
+
+    // ---- helpers ------------------------------------------------------------------
+
+    /// <summary>Runs a service call and reports a failure as a message (a lost connection is handled elsewhere).</summary>
+    static async Task Run(Func<Task> action, Action<string> report)
+    {
+        try
+        {
+            await action();
+            report(string.Empty);
+        }
+        catch (EspmonServiceException ex)
+        {
+            report(ex.Message);
+        }
+        catch (IOException)
+        {
+            // The connection went away; ServiceLost takes it from here.
+        }
+        catch (Exception ex)
+        {
+            report(ex.Message);
+        }
+    }
+
+    void Notify([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
+
+/// <summary>A board firmware can be flashed for (a class, so it binds cleanly in a ComboBox).</summary>
+public sealed record FirmwareItem(string DisplayName, string Slug);

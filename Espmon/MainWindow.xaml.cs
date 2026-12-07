@@ -1,4 +1,6 @@
-﻿using Microsoft.UI;
+﻿using Espmon.Service;
+
+using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -9,26 +11,20 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
-using System.Linq;
 using System.Runtime.Versioning;
-using System.Text;
+using System.Threading.Tasks;
 
-using Windows.ApplicationModel.Appointments;
-using Windows.Storage;
 using Windows.System;
-
-// To learn more about WinUI, the WinUI project structure,
-// and more about our project templates, see: http://aka.ms/winui-project-info.
 
 namespace Espmon;
 
-/// <summary>
-/// An empty window that can be used on its own or navigated to within a Frame.
-/// </summary>
 [SupportedOSPlatform("windows")]
 public sealed partial class MainWindow : Window
 {
-    
+    bool _started;
+    bool _closeConfirmed;
+    ServiceDialog? _serviceDialog;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -37,607 +33,316 @@ public sealed partial class MainWindow : Window
         var windowId = Win32Interop.GetWindowIdFromWindow(hWnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
         appWindow.SetIcon(iconPath);
-        ViewModel = new MainViewModel();
-        HideAllSecondaryPanels();
-        
-        
-        ViewModel.Log.CollectionChanged += Log_CollectionChanged;
-    }
-    
-    private void Log_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        if (e.Action == NotifyCollectionChangedAction.Add)
+        appWindow.Closing += AppWindow_Closing;
+
+        ViewModel = new MainViewModel { ConfirmDiscard = ConfirmAsync };
+        ViewModel.ServiceLost += async (_, _) => await EnsureServiceAsync();
+        ViewModel.DeviceScreenChanged += format =>
         {
-            if (openFlashLogScroller.Visibility == Visibility.Visible)
-            {
-                openFlashLogScroller.ChangeView(null, openFlashLogScroller.ScrollableHeight, null);
-            } else if(openLogScroller.Visibility==Visibility.Visible)
-            {
-                openLogScroller.ChangeView(null,openLogScroller.ScrollableHeight, null);
-            }
-        }
+            if (format is { } f) currentScreenView.ShowScreen(f);
+            else currentScreenView.Clear();
+        };
+        ViewModel.DeviceDataChanged += data => currentScreenView.ShowData(data);
+        ViewModel.Log.CollectionChanged += Log_CollectionChanged;
+        HideAllSecondaryPanels();
+        // Connect once the content is loaded: the service dialog needs a XamlRoot.
+        navView.Loaded += NavView_Loaded;
     }
 
-  
     public MainViewModel ViewModel { get; }
 
-    private void Window_Closed(object sender, WindowEventArgs args)
+    // ---- service connection ---------------------------------------------------
+
+    private async void NavView_Loaded(object sender, RoutedEventArgs e)
     {
-      
-        ViewModel.Dispose();
-    }
-    void SetPanelVisibility(Grid panel, Visibility visibility)
-    {
-        if (visibility == Visibility.Collapsed)
-        {
-            //foreach (var ctl in panel.Children)
-            //{
-            //    ctl.Visibility = visibility;
-            //}
-            panel.Visibility = visibility;
-        }
-        else
-        {
-            panel.Visibility = visibility;
-            //foreach (var ctl in panel.Children)
-            //{
-            //    ctl.Visibility = visibility;
-            //}
-        }
-    }
-    private void navView_SelectionChanged(object sender, NavigationViewSelectionChangedEventArgs e)
-    {
-        // e.SelectedItem - the item that was selected
-        // e.SelectedItemContainer - the NavigationViewItem container
-        // e.IsSettingsSelected - bool
+        if (_started) return;
+        _started = true;
+        await EnsureServiceAsync();
     }
 
-    private void navView_ItemInvoked(object sender, NavigationViewItemInvokedEventArgs args)
+    /// <summary>
+    /// Connects to the service. If it isn't running, explains that and offers
+    /// to start it (elevated) or exit. The app can't do anything without it.
+    /// </summary>
+    private async Task EnsureServiceAsync()
     {
-        string? tag = null;
-        if(args.IsSettingsInvoked)
+        if (_serviceDialog != null) return; // already asking
+        // A restarting service takes a moment to come back; don't pop the dialog for that.
+        for (var i = 0; i < 3; i++)
         {
-            tag = "settings";
+            if (await ViewModel.ConnectAsync()) return;
+            await Task.Delay(500);
         }
-        if (tag==null && args.InvokedItemContainer != null && args.InvokedItemContainer.Tag != null)
-        {
-            tag = args.InvokedItemContainer.Tag.ToString();
-        }
+        _serviceDialog = new ServiceDialog(ViewModel.ConnectAsync) { XamlRoot = Content.XamlRoot };
+        var connected = await _serviceDialog.ShowForResultAsync();
+        _serviceDialog = null;
+        if (!connected) Application.Current.Exit();
+    }
 
-        // Toggle behavior
+    private async void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_closeConfirmed || !ViewModel.IsConnected) return;
+        // Save pending edits and release locks before going; an invalid edit needs a decision.
+        args.Cancel = true;
+        if (!await ViewModel.FinishEditingAsync())
+        {
+            if (!await ConfirmAsync("Some changes can't be saved because something in them isn't valid. Discard them and exit?")) return;
+            await ViewModel.DiscardAllAsync();
+        }
+        _closeConfirmed = true;
+        Close();
+    }
+
+    private async void Window_Closed(object sender, WindowEventArgs args)
+    {
+        await ViewModel.ShutdownAsync();
+    }
+
+    private async Task<bool> ConfirmAsync(string message)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Unsaved changes",
+            Content = message,
+            PrimaryButtonText = "Discard",
+            CloseButtonText = "Keep editing",
+            DefaultButton = ContentDialogButton.Close
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
+    // ---- navigation -----------------------------------------------------------
+
+    private void Log_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action != NotifyCollectionChangedAction.Add && e.Action != NotifyCollectionChangedAction.Replace) return;
+        if (openFlashLogScroller.Visibility == Visibility.Visible) openFlashLogScroller.ChangeView(null, openFlashLogScroller.ScrollableHeight, null);
+        else if (openLogScroller.Visibility == Visibility.Visible) openLogScroller.ChangeView(null, openLogScroller.ScrollableHeight, null);
+    }
+
+    private string? lastInvokedTag = null;
+
+    private void ShowPanel(string? tag)
+    {
+        screensPanel.Visibility = tag == "screens" ? Visibility.Visible : Visibility.Collapsed;
+        devicesPanel.Visibility = tag == "devices" ? Visibility.Visible : Visibility.Collapsed;
+        providersPanel.Visibility = tag == "providers" ? Visibility.Visible : Visibility.Collapsed;
+        ViewModel.SetScreensVisible(tag == "screens");
+    }
+
+    private void HideAllSecondaryPanels() => ShowPanel(null);
+
+    private async void navView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
+    {
+        var tag = args.InvokedItemContainer?.Tag?.ToString();
+        // Clicking the open page again closes it, as before.
         if (tag == lastInvokedTag)
         {
-            HideAllSecondaryPanels();
             lastInvokedTag = null;
+            HideAllSecondaryPanels();
             return;
         }
-
         lastInvokedTag = tag;
-        HideAllSecondaryPanels();
-
-        switch (tag)
-        {
-            case "settings":
-                SetPanelVisibility(settingsPanel, Visibility.Visible);
-                break;
-            case "screens":
-                SetPanelVisibility(screensPanel, Visibility.Visible);
-                break;
-            case "devices":
-                SetPanelVisibility(devicesPanel, Visibility.Visible);
-                ViewModel?.RefreshDevices();
-                break;
-            case "providers":
-                SetPanelVisibility(providersPanel, Visibility.Visible);
-                break;
-        }
+        ShowPanel(tag);
+        if (tag == "devices") await ViewModel.RefreshDevicesAsync();
     }
-    private void HideAllSecondaryPanels()
-    {
-        SetPanelVisibility(settingsPanel, Visibility.Collapsed);
-        SetPanelVisibility(screensPanel, Visibility.Collapsed); 
-        SetPanelVisibility(devicesPanel, Visibility.Collapsed);
-        SetPanelVisibility(providersPanel, Visibility.Collapsed);
 
-    }
     private void navView_DisplayModeChanged(NavigationView sender, NavigationViewDisplayModeChangedEventArgs args)
     {
-        // When nav collapses to compact/minimal, hide secondary panels
-        if (args.DisplayMode == NavigationViewDisplayMode.Compact ||
-            args.DisplayMode == NavigationViewDisplayMode.Minimal)
+        if (args.DisplayMode == NavigationViewDisplayMode.Compact || args.DisplayMode == NavigationViewDisplayMode.Minimal)
         {
             HideAllSecondaryPanels();
         }
     }
-    private string? lastInvokedTag = null;
-    private void navView_PaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args)
-    {
-        if (lastInvokedTag != null)
-        {
-            switch (lastInvokedTag)
-            {
-                case "settings":
-                    SetPanelVisibility(settingsPanel, Visibility.Visible);
-                    SetPanelVisibility(devicesPanel, Visibility.Collapsed);
-                    SetPanelVisibility(providersPanel, Visibility.Collapsed);
-                    SetPanelVisibility(screensPanel, Visibility.Collapsed);
-                    break;
-                case "screens":
-                    SetPanelVisibility(settingsPanel, Visibility.Collapsed);
-                    SetPanelVisibility(devicesPanel, Visibility.Collapsed);
-                    SetPanelVisibility(providersPanel, Visibility.Collapsed);
-                    SetPanelVisibility(screensPanel, Visibility.Visible); 
-                    break;
-                case "devices":
-                    SetPanelVisibility(settingsPanel, Visibility.Collapsed);
-                    SetPanelVisibility(devicesPanel, Visibility.Visible);
-                    SetPanelVisibility(providersPanel, Visibility.Collapsed);
-                    SetPanelVisibility(screensPanel, Visibility.Collapsed);
 
-                    break;
-                case "providers":
-                    SetPanelVisibility(settingsPanel, Visibility.Collapsed);
-                    SetPanelVisibility(providersPanel, Visibility.Visible);
-                    SetPanelVisibility(devicesPanel, Visibility.Collapsed);
-                    SetPanelVisibility(screensPanel, Visibility.Collapsed); 
+    private void navView_PaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args) => ShowPanel(lastInvokedTag);
 
-                    break;
-            }
-        }
-        else
-        {
-            HideAllSecondaryPanels();
-        }
-    }
-    private void navView_PaneOpening(NavigationView sender, object args)
+    private void navView_PaneOpening(NavigationView sender, object args) => ShowPanel(lastInvokedTag);
+
+    // ---- screens ----------------------------------------------------------------
+
+    private void screenItemList_Loaded(object sender, RoutedEventArgs e)
     {
-        // Restore the last active secondary panel
-        if (lastInvokedTag != null)
-        {
-            switch (lastInvokedTag)
-            {
-                case "settings":
-                    SetPanelVisibility(settingsPanel, Visibility.Visible);
-                    break;
-                case "screens":
-                    SetPanelVisibility(screensPanel, Visibility.Visible); 
-                    break;
-                case "devices":
-                    ViewModel.SessionEntries.Clear();
-                    SetPanelVisibility(devicesPanel, Visibility.Visible); 
-                    break;
-                case "providers":
-                    SetPanelVisibility(providersPanel, Visibility.Visible);
-                    break;
-            }
-        }
+        screenItemList.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(CommitFocusBeforeSelect), handledEventsToo: true);
     }
 
-    private void screenItemList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    // Moving focus first makes a half-typed rename commit before the selection changes.
+    private void CommitFocusBeforeSelect(object sender, PointerRoutedEventArgs e)
     {
-    
-        //if (e.AddedItems.Count > 0)
-        //{
-        //    var scrListEntry = ((ScreenListEntry)e.AddedItems.First());
-        //    var scr = scrListEntry?.Screen;
-        //    if (scrListEntry != null && scr != null)
-        //    {
-        //        preview.Session = ViewModel.PortController.ViewSession;
-                
-        //    }
-        //} else 
-        //{
-        //    preview.Session= null;
-        //}
+        var focused = FocusManager.GetFocusedElement(screenItemList.XamlRoot) as FrameworkElement;
+        if (focused is not null && focused != screenItemList) screenItemList.Focus(FocusState.Pointer);
     }
+
+    private async void screenNewButton_Click(object sender, RoutedEventArgs e) => await ViewModel.NewScreenAsync();
+
+    private async void screenDeleteButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (((Button)sender).DataContext is ScreenListEntry entry) await ViewModel.DeleteScreenAsync(entry);
+    }
+
+    private void screenNameDisplay_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        var display = (TextBlock)sender;
+        var grid = (Grid)display.Parent;
+        var textBox = (TextBox)grid.FindName("screenNameEdit");
+        textBox.Text = ((ScreenListEntry)display.DataContext).Name;
+        display.Visibility = Visibility.Collapsed;
+        textBox.Visibility = Visibility.Visible;
+        textBox.SelectAll();
+        textBox.Focus(FocusState.Keyboard);
+    }
+
     private void screenNameEdit_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Enter && sender is FileNameTextBox fntb) 
+        if (e.Key == VirtualKey.Enter && sender is FileNameTextBox box && box.IsFileNameValid)
         {
-            if (fntb.IsFileNameValid)
-            {
-                e.Handled = true;
-                CommitScreenRename((TextBox)sender);
-            }
+            e.Handled = true;
+            CommitScreenRename(box);
         }
         else if (e.Key == VirtualKey.Escape)
         {
             e.Handled = true;
-            CancelScreenRename((TextBox)sender);
+            EndRename((TextBox)sender, "screenNameDisplay");
         }
     }
 
     private void screenNameEdit_LostFocus(object sender, RoutedEventArgs e)
     {
-        if(sender is FileNameTextBox fntb)
-        {
-           CommitScreenRename(fntb);
-        }
-
-        
+        if (sender is FileNameTextBox box && box.Visibility == Visibility.Visible) CommitScreenRename(box);
     }
 
-    private void CommitScreenRename(TextBox textBox)
+    private async void CommitScreenRename(TextBox textBox)
     {
-        var grid = (Grid)textBox.Parent;
         var entry = (ScreenListEntry)textBox.DataContext;
         var newName = textBox.Text.Trim();
-
-        textBox.Visibility = Visibility.Collapsed;
-        ((TextBlock)grid.FindName("screenNameDisplay")).Visibility = Visibility.Visible;
-
-        if (string.IsNullOrEmpty(newName) || entry.Screen==null || ViewModel==null) return;
-        if(entry.Screen==null)
-        {
-            throw new InvalidOperationException("The screen has not been established");
-        }
-        entry.Name= newName;
+        EndRename(textBox, "screenNameDisplay");
+        if (newName.Length == 0 || newName == entry.Name || ViewModel.IsScreenNameTaken(entry, newName)) return;
+        await ViewModel.RenameScreenAsync(entry, newName);
     }
 
-    private void CancelScreenRename(TextBox textBox)
+    private void screenNameEdit_Validating(object sender, System.ComponentModel.CancelEventArgs e)
+    {
+        var box = (FileNameTextBox)sender;
+        if (box.DataContext is ScreenListEntry entry && ViewModel.IsScreenNameTaken(entry, box.Text.Trim())) e.Cancel = true;
+    }
+
+    private static void EndRename(TextBox textBox, string displayName)
     {
         var grid = (Grid)textBox.Parent;
-        textBox.Text = ((ScreenListEntry)textBox.DataContext).Name;
         textBox.Visibility = Visibility.Collapsed;
-        ((TextBlock)grid.FindName("screenNameDisplay")).Visibility = Visibility.Visible;
-    }
-
-    private void CommitDeviceRename(TextBox textBox)
-    {
-        var grid = (Grid)textBox.Parent;
-        var entry = (SessionEntry)textBox.DataContext;
-        var newName = textBox.Text.Trim();
-
-        textBox.Visibility = Visibility.Collapsed;
-        ((TextBlock)grid.FindName("deviceNameDisplay")).Visibility = Visibility.Visible;
-
-        if (string.IsNullOrEmpty(newName) || newName == entry.Name || entry.Session == null || ViewModel == null) return;
-        if(entry.Session==null || entry.Session.Device==null)
-        {
-            throw new InvalidOperationException("The session device has not been established");
-        }
-        entry.Name= newName;
-    }
-
-    private void CancelDeviceRename(TextBox textBox)
-    {
-        var grid = (Grid)textBox.Parent;
-        textBox.Text = ((SessionEntry)textBox.DataContext).Name;
-        textBox.Visibility = Visibility.Collapsed;
-        ((TextBlock)grid.FindName("deviceNameDisplay")).Visibility = Visibility.Visible;
-    }
-
-    
-
-    private void screenDeleteButton_Click(object sender, RoutedEventArgs e)
-    {
-        var entry = (ScreenListEntry)((Button)sender).DataContext;
-        if (entry != null && entry.Screen!=null)
-        {
-            ViewModel.PortController.Screens.Remove(entry.Screen); 
-        }
-    }
-
-    private void screenNameDisplay_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
-    {
-        var grid = (Grid)((TextBlock)sender).Parent;
-        ((TextBlock)grid.FindName("screenNameDisplay")).Visibility = Visibility.Collapsed;
-        var textBox = (TextBox)grid.FindName("screenNameEdit");
-        textBox.Visibility = Visibility.Visible;
-        textBox.SelectAll();
-        textBox.Focus(FocusState.Keyboard);
-    }
-    private void screenItem_Loaded(object sender, RoutedEventArgs e)
-    {
-        var grid = (Grid)sender;
-        var entry = (ScreenListEntry)grid.DataContext;
-        if (entry == null) return;
-    }
-
-    private void devicePortsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ViewModel.SelectedSession != null)
-        {
-            switch (ViewModel.SelectedSession.Status)
-            {
-                case SessionStatus.Closed:
-                    ViewModel.DevicePanelIndex = 0;
-                    break;
-                case SessionStatus.RequiresFlash:
-                    ViewModel.DevicePanelIndex = 2;
-                    break;
-                default:
-                    ViewModel.DevicePanelIndex = 1;
-                    break;
-            }
-        } else
-        {
-            ViewModel.DevicePanelIndex = 0;
-        }
-    }
-    private bool _flashInProgress = false;
-    private async void flashButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (_flashInProgress) return;
-        if(ViewModel!=null && ViewModel.SelectedSession!=null)
-        {
-            _flashInProgress = true;
-            ViewModel.SetFlashError(null);
-            var session = ViewModel.SelectedSession;
-            var idx = flashCombo.SelectedIndex;
-            if (idx>-1)
-            {
-                ViewModel.DevicePanelIndex = 2;
-                ViewModel.Log.Clear();
-                var reporter = new OpenFlashProgressReporter(ViewModel.Log);
-                try
-                {
-                    await session.FlashAsync(FirmwareEntry.GetFirmwareEntries()[idx], reporter);
-                } catch
-                {
-                    try
-                    {
-                        await session.FlashAsync(FirmwareEntry.GetFirmwareEntries()[idx], reporter);
-                    }
-                    catch
-                    {
-                        try
-                        {
-                            await session.FlashAsync(FirmwareEntry.GetFirmwareEntries()[idx], reporter);
-                        }
-                        catch(Exception ex)
-                        {
-                            ViewModel.SetFlashError(ex);
-                            ViewModel.Log.Clear();
-                            _flashInProgress = false;
-                            flashCombo.SelectedIndex = -1;
-                            return;
-                        }
-                    }
-                }
-                ViewModel.Log.Clear();
-                ViewModel.DevicePanelIndex = 0;
-                
-            } else
-            {
-                ViewModel.DevicePanelIndex=2;
-            }
-            _flashInProgress = false;
-            flashCombo.SelectedIndex = -1;
-
-        }
-    }
-
-    private void openButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (ViewModel != null && ViewModel.SelectedSession != null)
-        {
-            ViewModel.SetConnectError(null);
-            var session = ViewModel.SelectedSession;
-            try
-            {
-                session.Connect();
-                ViewModel.DevicePanelIndex = 1;
-            }
-            catch(Exception ex)
-            {
-                ViewModel.SetConnectError(ex);
-            }
-            
-        }
-    }
-
-    private void deviceScreens_ScreenSelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ViewModel != null && ViewModel.SelectedSession!= null)
-        {
-            currentScreenView.Session = ViewModel.SelectedSession;
-            ViewModel.SelectedSession.ScreenIndex = deviceScreens.SelectedScreenIndex;
-           
-        }
-        
-        
-    }
-
-    private async void retryConnectButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (ViewModel != null && ViewModel.SelectedSession != null)
-        {
-            ViewModel.SetFlashError(null);
-            var session = ViewModel.SelectedSession;
-            session.Disconnect();
-            session.Refresh();
-            ViewModel.Log.Clear();
-            var reporter = new OpenFlashProgressReporter(ViewModel.Log);
-            await session.ResetAsync(reporter);
-            ViewModel.Log.Clear();
-            try
-            {
-                session.Connect();
-            }
-            catch(Exception ex)
-            {
-                ViewModel.SetFlashError(ex);
-            }
-        }
-    }
-
-    private void screenItemList_Loaded(object sender, RoutedEventArgs e)
-    {
-        if(ViewModel.SelectedScreen==null && ViewModel.ScreenItems.Count>0)
-        {
-            ViewModel.SelectedScreenIndex = 0;
-        }
-        screenItemList.AddHandler(
-       UIElement.PointerPressedEvent,
-       new PointerEventHandler(CommitFocusBeforeSelect),
-       handledEventsToo: true);
-    }
-    private void CommitFocusBeforeSelect(object sender, PointerRoutedEventArgs e)
-    {
-        var focused = FocusManager.GetFocusedElement(screenItemList.XamlRoot) as FrameworkElement;
-        if (focused is not null && focused != screenItemList)
-            screenItemList.Focus(FocusState.Pointer);
-    }
-    private async void manualFlashButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (ViewModel != null && ViewModel.SelectedSession != null)
-        {
-            var session = ViewModel.SelectedSession;
-            var idx = flashCombo.SelectedIndex;
-            if (idx > -1)
-            {
-                ViewModel.Log.Clear();
-               
-                var reporter = new OpenFlashProgressReporter(ViewModel.Log);
-                await session.FlashAsync(FirmwareEntry.GetFirmwareEntries()[idx], reporter);
-                ViewModel.Log.Clear();
-            }
-
-        }
-    }
-
-    private void deviceNameDisplay_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
-    {
-        var grid = (Grid)((TextBlock)sender).Parent;
-        if (ViewModel.SelectedSession == null || ViewModel.SelectedSession.Device == null) return;
-        ((TextBlock)grid.FindName("deviceNameDisplay")).Visibility = Visibility.Collapsed;
-        var textBox = (TextBox)grid.FindName("deviceNameEdit");
-        textBox.Visibility = Visibility.Visible;
-        textBox.SelectAll();
-        textBox.Focus(FocusState.Keyboard);
-    }
-
-    private void deviceDeleteButton_Click(object sender, RoutedEventArgs e)
-    {
-        var entry = (SessionEntry)((Button)sender).DataContext;
-        if (entry != null && entry.Session!= null && entry.Session.Device!=null)
-        {
-            ViewModel.PortController.Devices.Remove(entry.Session.Device);
-            entry.Session.Disconnect();
-            ViewModel.PortController.RefreshSessions();
-            ViewModel.RefreshDevices();
-        }
-    }
-
-    
-    private void deviceNameEdit_LostFocus(object sender, RoutedEventArgs e)
-    {
-        CommitDeviceRename((TextBox)sender);
-    }
-
-    private void deviceNameEdit_KeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key == VirtualKey.Enter)
-        {
-            e.Handled = true;
-            CommitDeviceRename((TextBox)sender);
-        }
-        else if (e.Key == VirtualKey.Escape)
-        {
-            e.Handled = true;
-            CancelDeviceRename((TextBox)sender);
-        }
-    }
-
-    private void screenNewButton_Click(object sender, RoutedEventArgs e)
-    {
-        ViewModel.NewScreen();
+        // The editor sits in a nested grid; the label is in the row's grid.
+        var row = (Grid)grid.Parent;
+        ((TextBlock)row.FindName(displayName)).Visibility = Visibility.Visible;
     }
 
     private async void screenOpenButton_Click(object sender, RoutedEventArgs e)
     {
-        var openPicker = new FileOpenPicker(this.AppWindow.Id)
-        {
-            SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
-        };
+        var openPicker = new FileOpenPicker(AppWindow.Id) { SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
         openPicker.FileTypeFilter.Add(".json");
         openPicker.FileTypeFilter.Add("*");
-
-        PickFileResult result = await openPicker.PickSingleFileAsync();
-        if (result != null)
-        {
-            string path = result.Path;
-            using var reader = new StreamReader(path);
-            ViewModel.PortController.ImportScreens(reader, path);
-            reader.Close();
-        }
+        var result = await openPicker.PickSingleFileAsync();
+        if (result != null) await ViewModel.ImportScreensAsync(result.Path);
     }
 
     private async void screenSaveButton_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedScreen == null) return;
-        var savePicker = new FileSavePicker(this.AppWindow.Id)
+        if (((Button)sender).DataContext is not ScreenListEntry entry) return;
+        var savePicker = new FileSavePicker(AppWindow.Id)
         {
             SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
-            SuggestedFileName = ViewModel.SelectedScreen.Name
+            SuggestedFileName = entry.Name
         };
         savePicker.FileTypeChoices.Add("JSON file", new List<string>() { ".json" });
-
-        PickFileResult result = await savePicker.PickSaveFileAsync();
-        if (result != null)
-        {
-            using var writer = new StreamWriter(result.Path, false, Encoding.UTF8);
-            ViewModel.PortController.ExportScreen(writer,ViewModel.SelectedScreen.Name);
-            writer.Close();
-        }
+        var result = await savePicker.PickSaveFileAsync();
+        if (result != null) await ViewModel.ExportScreenAsync(entry, result.Path);
     }
 
     private async void screenExportButton_Click(object sender, RoutedEventArgs e)
     {
-        var savePicker = new FileSavePicker(this.AppWindow.Id)
+        var savePicker = new FileSavePicker(AppWindow.Id)
         {
             SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
             SuggestedFileName = "New Export",
         };
         savePicker.FileTypeChoices.Add("JSON file", new List<string>() { ".json" });
+        var result = await savePicker.PickSaveFileAsync();
+        if (result != null) await ViewModel.ExportAllScreensAsync(result.Path);
+    }
 
-        PickFileResult result = await savePicker.PickSaveFileAsync();
-        if (result != null && ViewModel.PortController!=null)
+    // ---- devices ----------------------------------------------------------------
+
+    private async void openButton_Click(object sender, RoutedEventArgs e) => await ViewModel.ConnectSelectedAsync();
+
+    private void deviceFlashButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (((Button)sender).DataContext is SessionEntry entry)
         {
-            using var writer = new StreamWriter(result.Path, false, Encoding.UTF8);
-            ViewModel.PortController.ExportScreens(writer);
-            writer.Close();
+            ViewModel.SelectedSessionEntry = entry;
+            ViewModel.ShowFlashPanel();
         }
     }
+
+    private async void flashButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (flashCombo.SelectedItem is not FirmwareItem board) return;
+        await ViewModel.FlashSelectedAsync(board);
+        flashCombo.SelectedIndex = -1;
+    }
+
+    private async void retryConnectButton_Click(object sender, RoutedEventArgs e) => await ViewModel.ResetSelectedAsync();
+
+    private void deviceNameDisplay_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        var display = (TextBlock)sender;
+        if (display.DataContext is not SessionEntry { HasDevice: true } entry) return;
+        var grid = (Grid)display.Parent;
+        var textBox = (TextBox)grid.FindName("deviceNameEdit");
+        textBox.Text = entry.DeviceName;
+        display.Visibility = Visibility.Collapsed;
+        textBox.Visibility = Visibility.Visible;
+        textBox.SelectAll();
+        textBox.Focus(FocusState.Keyboard);
+    }
+
+    private void deviceNameEdit_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter && sender is FileNameTextBox box && box.IsFileNameValid)
+        {
+            e.Handled = true;
+            CommitDeviceRename(box);
+        }
+        else if (e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
+            EndRename((TextBox)sender, "deviceNameDisplay");
+        }
+    }
+
+    private void deviceNameEdit_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is FileNameTextBox box && box.Visibility == Visibility.Visible) CommitDeviceRename(box);
+    }
+
+    private async void CommitDeviceRename(TextBox textBox)
+    {
+        var entry = (SessionEntry)textBox.DataContext;
+        var newName = textBox.Text.Trim();
+        EndRename(textBox, "deviceNameDisplay");
+        if (newName.Length == 0 || newName == entry.DeviceName || ViewModel.IsDeviceNameTaken(entry, newName)) return;
+        await ViewModel.RenameDeviceAsync(entry, newName);
+    }
+
+    // Fixed: this used to loop over the screen list's count while indexing the device
+    // list, so it compared against the wrong names (or threw) whenever the counts differed.
     private void deviceNameEdit_Validating(object sender, System.ComponentModel.CancelEventArgs e)
     {
-        if (ViewModel.SelectedSession==null || ViewModel.SelectedSessionEntry==null) { return; }
-        string name = ((FileNameTextBox)sender).Text;
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return;
-        }
-        var idx = ViewModel.SessionEntries.IndexOf(ViewModel.SelectedSessionEntry);
-        e.Cancel = false;
-        for (int i = 0; i < ViewModel.ScreenItems.Count; i++)
-        {
-            if (i == idx) continue;
-            if (name.Equals(ViewModel.SessionEntries[i].Name, StringComparison.OrdinalIgnoreCase))
-            {
-                e.Cancel = true;
-                return;
-            }
-        }
+        var box = (FileNameTextBox)sender;
+        if (box.DataContext is SessionEntry entry && ViewModel.IsDeviceNameTaken(entry, box.Text.Trim())) e.Cancel = true;
     }
-    private void screenNameEdit_Validating(object sender, System.ComponentModel.CancelEventArgs e)
+
+    private async void deviceDeleteButton_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedScreen == null) { return; }
-        string name = ((FileNameTextBox)sender).Text;
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return;
-        }
-        var idx = ViewModel.SelectedScreenIndex;
-        e.Cancel = false;
-        for (int i = 0; i < ViewModel.ScreenItems.Count; i++)
-        {
-            if (i == idx) continue;
-            if (name.Equals(ViewModel.ScreenItems[i].Name,StringComparison.OrdinalIgnoreCase))
-            {
-                e.Cancel = true;
-                return;
-            }
-        }
+        if (((Button)sender).DataContext is SessionEntry entry) await ViewModel.DeleteDeviceAsync(entry);
     }
 }

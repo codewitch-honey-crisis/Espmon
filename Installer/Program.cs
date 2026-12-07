@@ -1,4 +1,6 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
@@ -25,10 +27,12 @@ internal static unsafe partial class Program
     // The service's executable file name. If the registered service points at any other
     // exe, we treat it as "not ours" and leave it untouched.
     private const string ServiceExeName = "Espmon.Service.exe";
-    // Written into the install directory whenever the installer (re)creates the service
-    // itself, so the service can locate the per-user Espmon data folder. Same name and
-    // shape as the config the app ships.
+    // Older versions kept data in the user's profile and wrote this file next to the
+    // service to point at it. Only read now, to find data to migrate.
     private const string ServiceConfigFileName = "espmon.service.config.json";
+    // The service keeps screens, devices and providers.json here, under the install root.
+    // Reinstalling over an existing install keeps this folder.
+    private const string DataFolderName = "data";
     // -----------------------------------------------------------------------
 
     // Set when the installer deletes and/or recreates the service during this run. A
@@ -188,6 +192,10 @@ internal static unsafe partial class Program
                 return;
             }
 
+            // Look for data from an older install now: the old service config that points at
+            // it lives in the folder that's about to be cleared.
+            string? migrateFrom = FindDataToMigrate(target, TryGetRegisteredServiceExe());
+
             // Stop the service first: its binary is part of the payload and will be
             // overwritten at 'target', so it must not be running (files would be locked).
             // If it won't stop in time this throws -> we abort before touching any files.
@@ -199,6 +207,7 @@ internal static unsafe partial class Program
                 return;
             }
             ExtractEmbeddedZip(target);
+            if (migrateFrom != null) OfferMigration(hWnd, migrateFrom, Path.Combine(target, DataFolderName));
 
             string exe = Path.Combine(target, ExeUnderRoot);
             if (IsChecked(_hDesktop))
@@ -214,21 +223,20 @@ internal static unsafe partial class Program
                 CreateShortcut(Path.Combine(dir, AppName + ".lnk"), exe);
             }
 
-            // Two independent concerns, both handled below:
-            //   1. Re-registration: if the service is registered to an exe outside this
-            //      install tree, delete + recreate it pointing at the freshly-extracted
-            //      binary (preserving the rest of its config). Runs whenever it's pointing
-            //      at the wrong folder -- even if the service was already stopped.
-            //   2. Restart: only if *we* stopped a running service.
+            // The app can't run without the service, so it is always installed, set to start
+            // automatically, and started:
+            //   1. Registration: create it if it's missing; if it's registered to an exe
+            //      outside this install tree, delete + recreate it pointing at the freshly
+            //      extracted binary (preserving the rest of its config).
+            //   2. Startup: automatic, whatever it was before.
+            //   3. Start it now.
             // Files are already in place here, so failures aren't fatal to the install --
             // surface a warning with the correct exe path and let the user finish manually.
+            _ = weStoppedService;
             try
             {
-                RelocateServiceIfNeeded(target);
-                if (FindServiceExe(target) is not null)   // payload ships the service -> its config was wiped, rewrite it
-                    WriteServiceConfig(target);
-                if (weStoppedService)
-                    StartService();
+                EnsureServiceInstalled(target);
+                StartService();
             }
             catch (Exception svcEx)
             {
@@ -243,7 +251,8 @@ internal static unsafe partial class Program
                 return;
             }
 
-            MessageBoxW(hWnd, AppName + " was installed to:\n" + target, AppName, MB_ICONINFORMATION);
+            MessageBoxW(hWnd, AppName + " was installed to:\n" + target +
+                "\n\nThe " + AppName + " service is running and will start with Windows.", AppName, MB_ICONINFORMATION);
             MaybePromptReboot(hWnd);
             DestroyWindow(hWnd); // success: tear down -> WM_DESTROY -> PostQuitMessage -> exit
         }
@@ -561,24 +570,158 @@ internal static unsafe partial class Program
         }
     }
 
-    // ---- Service config file ----------------------------------------------
-    // Writes espmon.service.config.json into the install directory, pointing app_path at
-    // the per-user Local AppData Espmon folder. Resolved against the *installer process's*
-    // account -- which, under this project's on-demand elevation model, is the interactive
-    // user. Same shape/indentation as the config the app ships.
-    private static void WriteServiceConfig(string installRoot)
+    // ---- Service registration ---------------------------------------------
+    // Makes sure the service is registered to this install's exe and starts automatically.
+    private static void EnsureServiceInstalled(string installRoot)
     {
-        string appPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName);
-        string dest = Path.Combine(installRoot, ServiceConfigFileName);
-        string json = "{\n    \"app_path\": \"" + JsonEscape(appPath) + "\"\n}";
-        File.WriteAllText(dest, json);
+        string? exe = FindServiceExe(installRoot)
+            ?? throw new InvalidOperationException(ServiceExeName + " is missing from the installation.");
+        RelocateServiceIfNeeded(installRoot);
+
+        nint scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+        if (scm == 0)
+            throw new InvalidOperationException(
+                "Unable to open the Service Control Manager (error " + Marshal.GetLastPInvokeError() + ").");
+        try
+        {
+            nint svc = OpenServiceHandle(scm, ServiceName, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG);
+            if (svc == 0)
+            {
+                nint created = CreateServiceWithRetry(
+                    scm, ServiceName, ServiceDisplayName, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL, "\"" + exe + "\"", null, null, null); // LocalSystem
+                try { SetServiceDescription(created, ServiceDescription); }
+                finally { CloseServiceHandle(created); }
+                return;
+            }
+            try
+            {
+                if (!ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
+                                          null, null, null, null, null, null, null))
+                    throw new InvalidOperationException(
+                        "Could not set the service to start automatically (error " + Marshal.GetLastPInvokeError() + ").");
+            }
+            finally { CloseServiceHandle(svc); }
+        }
+        finally { CloseServiceHandle(scm); }
     }
 
-    // Minimal JSON string escaping -- enough for a Windows path (backslashes, quotes; other
-    // control chars can't occur in a filesystem path).
-    private static string JsonEscape(string s) =>
-        s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    // The exe the service is registered to now, if it's installed.
+    private static string? TryGetRegisteredServiceExe()
+    {
+        nint scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+        if (scm == 0) return null;
+        try
+        {
+            nint svc;
+            try { svc = OpenServiceHandle(scm, ServiceName, SERVICE_QUERY_CONFIG); }
+            catch { return null; }
+            if (svc == 0) return null;
+            nint buf = 0;
+            try
+            {
+                uint needed = 0;
+                QueryServiceConfigW(svc, null, 0, &needed);
+                if (needed == 0) return null;
+                buf = Marshal.AllocHGlobal((int)needed);
+                var cfg = (QUERY_SERVICE_CONFIGW*)buf;
+                if (!QueryServiceConfigW(svc, cfg, needed, &needed)) return null;
+                (string exe, _) = SplitImagePath(ReadStr(cfg->lpBinaryPathName) ?? "");
+                return exe.Length == 0 ? null : SafeFullPath(Environment.ExpandEnvironmentVariables(exe));
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+                if (buf != 0) Marshal.FreeHGlobal(buf);
+            }
+        }
+        finally { CloseServiceHandle(scm); }
+    }
+
+    // ---- Migrating data from an older install -------------------------------
+    // Older versions kept screens/devices in %LOCALAPPDATA%\Espmon, with an
+    // espmon.service.config.json next to the service pointing there. Returns a folder
+    // with data to offer, or null if the new data folder already has data (a reinstall
+    // over an existing install keeps it) or there's nothing to migrate.
+    private static string? FindDataToMigrate(string installRoot, string? registeredServiceExe)
+    {
+        string target = Path.Combine(installRoot, DataFolderName);
+        if (HasData(target)) return null;
+
+        var candidates = new List<string?>();
+        candidates.Add(ReadOldDataPath(Path.Combine(installRoot, ServiceConfigFileName)));
+        string? oldDir = registeredServiceExe == null ? null : Path.GetDirectoryName(registeredServiceExe);
+        if (oldDir != null)
+        {
+            candidates.Add(ReadOldDataPath(Path.Combine(oldDir, ServiceConfigFileName)));
+            candidates.Add(Path.Combine(oldDir, DataFolderName));
+        }
+        candidates.Add(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName));
+
+        foreach (string? candidate in candidates)
+        {
+            if (candidate != null && !PathEquals(SafeFullPath(candidate), SafeFullPath(target)) && HasData(candidate))
+                return candidate;
+        }
+        return null;
+    }
+
+    private static bool HasData(string dir)
+    {
+        try
+        {
+            return Directory.Exists(dir) &&
+                (Directory.EnumerateFiles(dir, "*.screen.json").Any() || Directory.EnumerateFiles(dir, "*.device.json").Any());
+        }
+        catch { return false; }
+    }
+
+    private static string? ReadOldDataPath(string configFile)
+    {
+        try
+        {
+            if (!File.Exists(configFile)) return null;
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(configFile));
+            return doc.RootElement.TryGetProperty("app_path", out var p) ? p.GetString() : null;
+        }
+        catch { return null; }
+    }
+
+    private static void OfferMigration(nint hWnd, string from, string to)
+    {
+        int screens = SafeCount(from, "*.screen.json");
+        int devices = SafeCount(from, "*.device.json");
+        int r = MessageBoxW(hWnd,
+            "Espmon found data from a previous installation:\n\n" + from +
+            "\n\n" + screens + " screen(s) and " + devices + " device(s).\n\n" +
+            "Copy them into the new installation?",
+            AppName, MB_ICONINFORMATION | MB_YESNO);
+        if (r != IDYES) return;
+        try
+        {
+            Directory.CreateDirectory(to);
+            foreach (string pattern in new[] { "*.screen.json", "*.device.json", "providers.json" })
+            {
+                foreach (string file in Directory.EnumerateFiles(from, pattern))
+                {
+                    string dest = Path.Combine(to, Path.GetFileName(file));
+                    if (!File.Exists(dest)) File.Copy(file, dest);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(hWnd, "Some data couldn't be copied:\n" + ex.Message + "\n\nThe files are still in:\n" + from,
+                AppName, MB_ICONWARNING);
+        }
+    }
+
+    private static int SafeCount(string dir, string pattern)
+    {
+        try { return Directory.EnumerateFiles(dir, pattern).Count(); }
+        catch { return 0; }
+    }
 
     // ---- Reboot prompt ----------------------------------------------------
     // If the installer deleted the service this run, recommend a reboot and offer to do it.
@@ -664,13 +807,24 @@ internal static unsafe partial class Program
         {
             try
             {
-                // Clear read-only/hidden attributes first (Directory.Delete throws on them).
-                foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                // Everything goes except the data folder, so reinstalling or upgrading keeps the
+                // user's screens and devices. Clear read-only/hidden attributes first
+                // (Directory.Delete throws on them).
+                foreach (string dir in Directory.GetDirectories(root))
+                {
+                    if (string.Equals(Path.GetFileName(dir), DataFolderName, StringComparison.OrdinalIgnoreCase)) continue;
+                    foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    {
+                        try { File.SetAttributes(file, FileAttributes.Normal); } catch { /* best effort */ }
+                    }
+                    Directory.Delete(dir, recursive: true);
+                }
+                foreach (string file in Directory.GetFiles(root))
                 {
                     try { File.SetAttributes(file, FileAttributes.Normal); } catch { /* best effort */ }
+                    File.Delete(file);
                 }
-                Directory.Delete(root, recursive: true);
-                return true; // cleared -> proceed (ExtractEmbeddedZip recreates the dir)
+                return true; // cleared -> proceed
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -786,7 +940,9 @@ internal static unsafe partial class Program
     private const uint SC_MANAGER_CONNECT = 0x0001, SC_MANAGER_CREATE_SERVICE = 0x0002;
     private const uint SERVICE_QUERY_CONFIG = 0x0001, SERVICE_QUERY_STATUS = 0x0004,
                        SERVICE_START = 0x0010, SERVICE_STOP = 0x0020;
-    private const uint DELETE = 0x00010000, SERVICE_ALL_ACCESS = 0x000F01FF;
+    private const uint DELETE = 0x00010000, SERVICE_ALL_ACCESS = 0x000F01FF, SERVICE_CHANGE_CONFIG = 0x0002;
+    private const uint SERVICE_WIN32_OWN_PROCESS = 0x10, SERVICE_AUTO_START = 0x2, SERVICE_ERROR_NORMAL = 0x1;
+    private const uint SERVICE_NO_CHANGE = 0xFFFFFFFF;
     private const uint SERVICE_CONTROL_STOP = 0x00000001;
     private const uint SERVICE_CONFIG_DESCRIPTION = 1;
     private const uint SERVICE_STOPPED = 0x1, SERVICE_STOP_PENDING = 0x3, SERVICE_RUNNING = 0x4;
@@ -934,6 +1090,12 @@ internal static unsafe partial class Program
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool DeleteService(nint hService);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ChangeServiceConfigW(nint hService, uint dwServiceType, uint dwStartType,
+        uint dwErrorControl, string? lpBinaryPathName, string? lpLoadOrderGroup, uint* lpdwTagId,
+        string? lpDependencies, string? lpServiceStartName, string? lpPassword, string? lpDisplayName);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

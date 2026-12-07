@@ -123,51 +123,20 @@ public partial struct StartedCheck
 [StructLayout(LayoutKind.Auto)]
 public partial struct InstallRequest
 {
-    public const int StructMaxSize = 514;
+    public const int StructMaxSize = 0;
 
-    private InterfaceInlineCharLength256 _FromAppPath;
-    public string FromAppPath
-    {
-        get => new string(Buffers.TrimNullUtf16((ReadOnlySpan<char>)_FromAppPath));
-        set { ReadOnlySpan<char> _v = value.AsSpan(); int _n = Math.Min(_v.Length, 256); _v.Slice(0, _n).CopyTo(((Span<char>)_FromAppPath)); if (_n < 256) ((Span<char>)_FromAppPath).Slice(_n).Clear(); }
-    }
-    [UnscopedRef] public ReadOnlySpan<char> GetFromAppPathSpan() => Buffers.TrimNullUtf16((ReadOnlySpan<char>)_FromAppPath);
-
-    public int SizeOfStruct
-    {
-        get
-        {
-            int size = 0;
-            size += 2 + Buffers.TrimNullUtf16((ReadOnlySpan<char>)_FromAppPath).Length * 2;
-            return size;
-        }
-    }
+    public int SizeOfStruct => 0;
 
     internal static bool TryReadCore(ReadOnlySpan<byte> span, out InstallRequest result, out int bytesRead)
     {
         result = default;
-        int offset = 0;
-        {
-            if (span.Length - offset < 2) { bytesRead = 0; return false; }
-            int _l = (int)(BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset))); offset += 2;
-            if (_l > 256 || span.Length - offset < _l * 2) { bytesRead = 0; return false; }
-            for (int i = 0; i < _l; i++) { result._FromAppPath[i] = (char)(BinaryPrimitives.ReadInt16LittleEndian(span.Slice(offset))); offset += 2; }
-            ((Span<char>)result._FromAppPath).Slice(_l).Clear();
-        }
-        bytesRead = offset;
+        bytesRead = 0;
         return true;
     }
 
     internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
     {
-        int offset = 0;
-        {
-            int _l = Buffers.TrimNullUtf16((ReadOnlySpan<char>)_FromAppPath).Length;
-            if (span.Length - offset < 2 + _l * 2) { bytesWritten = 0; return false; }
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), (ushort)_l); offset += 2;
-            for (int i = 0; i < _l; i++) { BinaryPrimitives.WriteInt16LittleEndian(span.Slice(offset), (short)((ReadOnlySpan<char>)_FromAppPath)[i]); offset += 2; }
-        }
-        bytesWritten = offset;
+        bytesWritten = 0;
         return true;
     }
 

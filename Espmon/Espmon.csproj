@@ -65,11 +65,10 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260101001" />
   </ItemGroup>
   <ItemGroup>
+    <!-- Everything goes through the service; HWKit and the device protocol stay there. -->
     <ProjectReference Include="..\Espmon.Elevation.Interface\Espmon.Elevation.Interface.csproj" />
     <ProjectReference Include="..\Espmon.Json\Espmon.Json.csproj" />
-    <ProjectReference Include="..\Espmon.PortDispatcher\Espmon.PortDispatcher.csproj" />
-    <ProjectReference Include="..\Espmon.Service.Interface\Espmon.Service.Interface.csproj" />
-    <ProjectReference Include="..\HWKit\HWKit.csproj" />
+    <ProjectReference Include="..\Espmon.Service.Client\Espmon.Service.Client.csproj" />
     <!--<ProjectReference Include="..\Espmon.Service\Espmon.Service.csproj">
       <ReferenceOutputAssembly>true</ReferenceOutputAssembly>
     </ProjectReference>
@@ -130,15 +129,10 @@
   <Target Name="PreBuild" BeforeTargets="PreBuildEvent">
     <Exec Command="powershell.exe -ExecutionPolicy Bypass -File &quot;$(SolutionDir)build-lib.ps1&quot;" />
   </Target>
-  <!-- Debug-only: copies the helper/service exes next to Espmon for local F5 debugging.
-       Gated to Debug so Release publishes (driven by publish-payload.ps1) stay clean and
-       don't drag non-published build outputs into the payload. -->
-  <Target Name="BuildAndCopyHelper" AfterTargets="PostBuildEvent" Condition="'$(Configuration)'=='Debug'">
-    <MSBuild Projects="..\Espmon.Elevation\Espmon.Elevation.csproj" Targets="Build" Properties="Configuration=$(Configuration);Platform=$(Platform)" />
-  </Target>
-  <Target Name="BuildAndCopyService" AfterTargets="Build" Condition="'$(Configuration)'=='Debug'">
-    <MSBuild Projects="..\Espmon.Service\Espmon.Service.csproj" Targets="Build" Properties="Configuration=$(Configuration);Platform=$(Platform)" />
-  </Target>
+  <!-- Espmon.Elevation and Espmon.Service are built before this project by the solution
+       (BuildDependency in Espmon.slnx). They used to be built from here with their own
+       global properties, which made MSBuild build them, and the libraries they share,
+       a second time in parallel with the solution build (locked-file errors). -->
   <!-- PackageEspmon target removed: publish-payload.ps1 now owns building Espmon.zip
        from the merged payload (Espmon + Elevation + Service). Leaving it here would
        overwrite the merged zip with an Espmon-only one on every Release publish. -->

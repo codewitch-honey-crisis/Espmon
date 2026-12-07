@@ -80,7 +80,9 @@ internal static unsafe partial class Program
         }
 
         if (MessageBoxW(0,
-                "This will uninstall " + AppName + " and remove its files. Continue?",
+                "This will uninstall " + AppName + " and its service, and remove everything it " +
+                "stored: your screens and devices, its shortcuts, and its folder in your " +
+                "AppData (Local) folder.\n\nExport any screens you want to keep first. Continue?",
                 AppName, MB_ICONWARNING | MB_YESNO) != IDYES)
             return;
 
@@ -120,7 +122,10 @@ internal static unsafe partial class Program
         // Best effort: a missing/already-stopped service must not abort the file removal.
         try { ServiceCleanup(); } catch { /* ignore -- proceed to delete files */ }
 
+        // The data folder (screens, devices, providers.json) is inside the install directory.
         DeleteInstallDirectory(installDir);
+        RemoveShortcuts();
+        RemoveUserData();
 
         // Our own running exe (in temp) can't be deleted now -- schedule it for reboot.
         ScheduleSelfCleanup();
@@ -214,6 +219,35 @@ internal static unsafe partial class Program
 
         if (MoveFileExW(dir, null, MOVEFILE_DELAY_UNTIL_REBOOT))
             _rebootNeeded = true;
+    }
+
+    // The installer's optional shortcuts: Desktop\Espmon.lnk and Start Menu\Programs\Espmon\.
+    private static void RemoveShortcuts()
+    {
+        try
+        {
+            string desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk");
+            if (File.Exists(desktop)) File.Delete(desktop);
+        }
+        catch { /* best effort */ }
+        try
+        {
+            string menu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName);
+            if (Directory.Exists(menu)) Directory.Delete(menu, recursive: true);
+        }
+        catch { /* best effort */ }
+    }
+
+    // %LOCALAPPDATA%\Espmon: the app's crash log, and screens/devices from versions that
+    // kept data in the user profile.
+    private static void RemoveUserData()
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName);
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+        catch { /* best effort */ }
     }
 
     // Removes our own temp exe + staging folder on reboot. Deliberately does NOT set

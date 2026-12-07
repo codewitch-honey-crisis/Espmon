@@ -17,16 +17,23 @@
         <!-- Left side: Selected/Ordered Screens -->
         <Grid Grid.Column="0">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <TextBlock Text="Selected Screens (Ordered)" 
+            <InfoBar Grid.Row="0"
+                     IsOpen="{x:Bind IsReadOnly, Mode=OneWay}"
+                     IsClosable="False"
+                     Severity="Warning"
+                     Title="Read only"
+                     Message="{x:Bind ReadOnlyMessage, Mode=OneWay}"/>
+            <TextBlock Grid.Row="1" Text="Selected Screens (Ordered)" 
                        FontWeight="SemiBold" 
                        Margin="0,0,0,8"/>
 
-            <ListView Grid.Row="1" Width="Auto"
+            <ListView Grid.Row="2" Width="Auto"
                       x:Name="SelectedScreensList"
                       SelectedIndex="{x:Bind SelectedScreenIndex, Mode=TwoWay}"
                       ItemsSource="{x:Bind DeviceScreens, Mode=OneWay}"
@@ -34,22 +41,25 @@
                       SelectionMode="Single"
                       Margin="0,0,8,0">
                 <ListView.ItemTemplate>
-                    <DataTemplate x:DataType="local:ScreenController">
-                        <TextBlock Text="{x:Bind Name, Mode=OneWay}" />
+                    <DataTemplate x:DataType="x:String">
+                        <TextBlock Text="{x:Bind}" />
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
 
-            <StackPanel Grid.Row="2" 
+            <StackPanel Grid.Row="3" 
                         Orientation="Horizontal" 
                         Spacing="8" 
                         Margin="0,8,0,0">
                 <Button Content="Move Up" 
-                        Click="MoveUp_Click"/>
+                        Click="MoveUp_Click"
+                        IsEnabled="{x:Bind IsEditable, Mode=OneWay}"/>
                 <Button Content="Move Down" 
-                        Click="MoveDown_Click"/>
+                        Click="MoveDown_Click"
+                        IsEnabled="{x:Bind IsEditable, Mode=OneWay}"/>
                 <Button Content="Remove" 
-                        Click="Remove_Click"/>
+                        Click="Remove_Click"
+                        IsEnabled="{x:Bind IsEditable, Mode=OneWay}"/>
             </StackPanel>
         </Grid>
 
@@ -59,7 +69,8 @@
                     Margin="8">
             <Button Content="&lt; Add" 
                     Click="Add_Click"
-                    Width="80"/>
+                    Width="80"
+                    IsEnabled="{x:Bind IsEditable, Mode=OneWay}"/>
         </StackPanel>
 
         <!-- Right side: Available Screens -->

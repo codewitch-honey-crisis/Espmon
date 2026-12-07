@@ -1,6 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(libespmon VERSION 1.0)
+# The version lives in ../Directory.Build.props, shared with the .NET projects.
+set(ESPMON_VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../Directory.Build.props")
+file(READ "${ESPMON_VERSION_FILE}" ESPMON_PROPS)
+string(REGEX MATCH "<EspmonVersion>([0-9]+\\.[0-9]+\\.[0-9]+)</EspmonVersion>" _ "${ESPMON_PROPS}")
+if(NOT CMAKE_MATCH_1)
+    message(FATAL_ERROR "No <EspmonVersion> in ${ESPMON_VERSION_FILE}")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ESPMON_VERSION_FILE}")
+project(libespmon VERSION ${CMAKE_MATCH_1})
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_STATIC_LIBRARY_PREFIX "")
@@ -12,9 +20,9 @@ include(FetchContent)
 
 FetchContent_Declare(htcw_uix
     GIT_REPOSITORY https://github.com/codewitch-honey-crisis/uix.git
-    GIT_TAG 1.14.2
+    GIT_TAG 1.21.2
     GIT_SHALLOW ON
-    FIND_PACKAGE_ARGS 1.14.2
+    FIND_PACKAGE_ARGS 1.21.2
 )
 FetchContent_MakeAvailable(htcw_uix)
 

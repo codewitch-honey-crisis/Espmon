@@ -2,11 +2,11 @@
     "dependencies": [
         {
             "id": "codewitch-honey-crisis/htcw_uix",
-            "version": "1.14.2"
+            "version": "1.21.2"
         },
         {
             "id": "codewitch-honey-crisis/htcw_esp_panel",
-            "version": "^0.9.0"
+            "version": "^0.9.1"
         },
         {
             "id": "codewitch-honey-crisis/htcw_frame_arq",
@@ -128,9 +128,9 @@
                 "TTGO_T1"
             ],
             "offsets": {
-                "bootloader": 4096,
-                "partitions": 32768,
-                "firmware": 65536
+              "bootloader": 4096,
+              "partitions": 32768,
+              "firmware": 65536
             }
         },
         {
@@ -142,20 +142,20 @@
             "defines": [
                 "M5STACK_CORE2"
             ],
-            "dependencies": [
-                 {
-                    "id": "codewitch-honey-crisis/htcw_m5_stack_core2_power",
-                    "version": "^0.1.4"
-                 },
-                 {
-                    "id": "codewitch-honey-crisis/htcw_esp_lcd_touch_ft6x36",
-                    "version": "^0.1.2"
-                },
-                {
-                    "id": "codewitch-honey-crisis/htcw_esp_lcd_panel_ili9342",
-                    "version": "^0.2.5"
-                }
-            ],
+          "dependencies": [
+            {
+              "id": "codewitch-honey-crisis/htcw_m5_stack_core2_power",
+              "version": "^0.1.4"
+            },
+            {
+              "id": "codewitch-honey-crisis/htcw_esp_lcd_touch_ft6x36",
+              "version": "^0.1.2"
+            },
+            {
+              "id": "codewitch-honey-crisis/htcw_esp_lcd_panel_ili9342",
+              "version": "^0.2.5"
+            }
+          ],
             "offsets": {
                 "bootloader": 4096,
                 "partitions": 32768,

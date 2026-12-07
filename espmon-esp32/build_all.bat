@@ -18,4 +18,4 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo Build complete! Binaries are in firmware/
+echo Build complete! Binaries are in ..\firmware\

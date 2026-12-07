@@ -4,7 +4,10 @@ using Microsoft.UI.Xaml.Controls;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.ComponentModel;
 using System.Runtime.Versioning;
+
+using Espmon.Service;
 // To learn more about WinUI, the WinUI project structure,
 // and more about our project templates, see: http://aka.ms/winui-project-info.
 
@@ -24,7 +27,7 @@ public static partial class IntervalOptions
     };
 }
 [SupportedOSPlatform("windows")]
-public sealed partial class ScreenEditor : UserControl
+public sealed partial class ScreenEditor : UserControl, INotifyPropertyChanged
 {
  
     void CollapseAll()
@@ -64,78 +67,124 @@ public sealed partial class ScreenEditor : UserControl
             editor.screenView.ScalingMode = (ScreenViewScalingMode)e.NewValue;
         }
     }
-    public static readonly DependencyProperty SessionProperty =
-    DependencyProperty.Register(
-        nameof(Session),
-        typeof(SessionController),
-        typeof(ScreenEditor),
-        new PropertyMetadata(null, OnSessionChanged));
+    public event PropertyChangedEventHandler? PropertyChanged;
 
-    public SessionController? Session
+    public static readonly DependencyProperty ControllerProperty =
+        DependencyProperty.Register(
+            nameof(Controller),
+            typeof(ScreenEditController),
+            typeof(ScreenEditor),
+            new PropertyMetadata(null, OnControllerChanged));
+
+    /// <summary>The selected screen's draft, lock state and preview.</summary>
+    public ScreenEditController? Controller
     {
-        get => (SessionController?)GetValue(SessionProperty);
-        set => SetValue(SessionProperty, value);
-    }
-    
-
-    private static void OnSessionChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-    {
-        if (d is ScreenEditor editor)
-        {
-            // Unsubscribe from old screen tree
-            if (e.OldValue is SessionController oldSession)
-            {
-                //oldSession.PropertyChanged -= Session_PropertyChanged;
-            }
-
-            // Subscribe to new screen tree
-            if (e.NewValue is SessionController newSession)
-            {
-                editor.screenView.Session=newSession;
-                //newSession.PropertyChanged += Session_PropertyChanged;
-            }
-        }
+        get => (ScreenEditController?)GetValue(ControllerProperty);
+        set => SetValue(ControllerProperty, value);
     }
 
+    /// <summary>The draft being edited (bound by the property panels).</summary>
+    public ScreenDefinition? Screen => Controller?.Draft;
 
-    public static readonly DependencyProperty ScreenProperty =
-    DependencyProperty.Register(
-        nameof(Screen),
-        typeof(ScreenController),
-        typeof(ScreenEditor),
-        new PropertyMetadata(null, OnScreenChanged));   // was null, null
+    EditSession? _session;
+    byte[]? _shownFormat;
 
-
-    public ScreenController? Screen
-    {
-        get => (ScreenController?)GetValue(ScreenProperty);
-        set {
-            // fails with a null ref even if value is non-null on initial set
-            try
-            {
-                SetValue(ScreenProperty, value);
-            }
-            catch(NullReferenceException) { 
-                throw;
-            }
-        }
-    }
-    private static void OnScreenChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    private static void OnControllerChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var editor = (ScreenEditor)d;
-        editor.SelectedInterval = editor.Screen is null
-            ? null
-            : IntervalOptions.All.FirstOrDefault(o => o.Milliseconds == editor.Screen.Interval);
+        if (e.OldValue is ScreenEditController old)
+        {
+            old.PropertyChanged -= editor.Controller_PropertyChanged;
+            old.PreviewUpdated -= editor.Controller_PreviewUpdated;
+            old.PreviewCleared -= editor.Controller_PreviewCleared;
+            old.Draft.PropertyChanged -= editor.Draft_PropertyChanged;
+        }
+        if (e.NewValue is ScreenEditController ctl)
+        {
+            ctl.PropertyChanged += editor.Controller_PropertyChanged;
+            ctl.PreviewUpdated += editor.Controller_PreviewUpdated;
+            ctl.PreviewCleared += editor.Controller_PreviewCleared;
+            ctl.Draft.PropertyChanged += editor.Draft_PropertyChanged;
+        }
+        editor.AttachSession(e.NewValue is ScreenEditController c ? c.Session : null);
+        editor.Notify(nameof(Screen));
+        editor.SyncInterval();
     }
 
-   
+    private void Controller_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(ScreenEditController.Session)) AttachSession(Controller?.Session);
+        if (e.PropertyName == nameof(ScreenEditController.Name)) SyncInterval();
+    }
+
+    private void Draft_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == null || e.PropertyName == nameof(ScreenDefinition.Interval)) SyncInterval();
+    }
+
+    private void AttachSession(EditSession? session)
+    {
+        if (_session != null) _session.PropertyChanged -= Session_PropertyChanged;
+        _session = session;
+        if (_session != null) _session.PropertyChanged += Session_PropertyChanged;
+        NotifySessionState();
+    }
+
+    private void Session_PropertyChanged(object? sender, PropertyChangedEventArgs e) => NotifySessionState();
+
+    private void NotifySessionState()
+    {
+        Notify(nameof(IsLockedElsewhere));
+        Notify(nameof(LockMessage));
+        Notify(nameof(IsEditable));
+        Notify(nameof(HasValidationMessage));
+        Notify(nameof(ValidationMessage));
+    }
+
+    /// <summary>Someone else is editing this screen.</summary>
+    public bool IsLockedElsewhere => _session?.IsLockedElsewhere == true;
+    public bool IsEditable => _session != null && !_session.IsLockedElsewhere;
+    public string LockMessage => $"This screen is being edited in another Espmon window{(string.IsNullOrEmpty(_session?.LockOwner) ? "" : $" ({_session!.LockOwner})")}. It will unlock when they finish.";
+    public bool HasValidationMessage => _session?.ValidationMessage != null;
+    public string ValidationMessage => _session?.ValidationMessage ?? string.Empty;
+
+    private void Controller_PreviewUpdated(ScreenFormat format, ScreenData data)
+    {
+        // Redraw the layout only when it actually changed, like a device does.
+        var bytes = new byte[format.SizeOfStruct];
+        format.TryWrite(bytes, out _);
+        if (_shownFormat == null || !bytes.AsSpan().SequenceEqual(_shownFormat))
+        {
+            _shownFormat = bytes;
+            screenView.ShowScreen(format);
+        }
+        screenView.ShowData(data);
+    }
+
+    private void Controller_PreviewCleared(object? sender, EventArgs e)
+    {
+        _shownFormat = null;
+        screenView.Clear();
+    }
+
+    private async void discardButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (Controller != null) await Controller.DiscardAsync();
+    }
+
+    private void SyncInterval()
+    {
+        var screen = Screen;
+        var option = screen == null ? null : IntervalOptions.All.FirstOrDefault(o => o.Milliseconds == screen.Interval);
+        if (!Equals(SelectedInterval, option)) SelectedInterval = option;
+    }
 
     public static readonly DependencyProperty SelectedIntervalProperty =
-    DependencyProperty.Register(
-        nameof(SelectedInterval),
-        typeof(IntervalOption),
-        typeof(ScreenEditor),
-        new PropertyMetadata(null, OnSelectedIntervalChanged));
+        DependencyProperty.Register(
+            nameof(SelectedInterval),
+            typeof(IntervalOption),
+            typeof(ScreenEditor),
+            new PropertyMetadata(null, OnSelectedIntervalChanged));
 
     public IntervalOption? SelectedInterval
     {
@@ -143,20 +192,17 @@ public sealed partial class ScreenEditor : UserControl
         set => SetValue(SelectedIntervalProperty, value);
     }
 
-    // User picked an item -> write it into the model
+    // User picked an item -> write it into the draft
     private static void OnSelectedIntervalChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var editor = (ScreenEditor)d;
-        if (e.NewValue is IntervalOption opt && editor.Screen is not null
-            && editor.Screen.Interval != opt.Milliseconds)
+        if (e.NewValue is IntervalOption opt && editor.Screen is { } screen && screen.Interval != opt.Milliseconds)
         {
-            editor.Screen.Interval = opt.Milliseconds;
+            screen.Interval = opt.Milliseconds;
         }
     }
-    //private static void OnScreenChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-    //{
 
-    //}
+    private void Notify(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
     private bool _suppressChange = false;
     private void SetHit(ScreenViewHitType hitType)

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Publishes the Espmon payload executables (everything EXCEPT the Installer),
   merges them into one flat folder, and zips that to <SolutionDir>\Espmon.zip
@@ -71,7 +71,7 @@ if ([string]::IsNullOrWhiteSpace($SolutionDir)) {
 $SolutionDir = (Resolve-Path $SolutionDir).Path
 # MSBuild's $(SolutionDir) convention includes a trailing backslash. We pass this
 # into each publish so csproj targets that reference $(SolutionDir) (e.g. build-lib.ps1,
-# PortDispatcher's esp-idf steps) resolve, since a single-project publish has no solution.
+# Espmon.Service's firmware/protocol steps) resolve, since a single-project publish has no solution.
 $slnDirProp  = ($SolutionDir.TrimEnd('\')) + '\'
 $stageRoot    = Join-Path $SolutionDir 'bin\payload-stage'  # per-project publishes
 $payloadParent = Join-Path $SolutionDir 'bin\payload'       # zipped -> archive root
@@ -93,6 +93,7 @@ if (-not $Force -and (Test-Path $zipPath)) {
         Where-Object {
             $f = $_.FullName
             $f -ne $zipPath -and
+            $_.Name -ne 'Installer.exe' -and   # copied here after publish; not a payload input
             -not ($skipDirs | Where-Object { $f -like "*$_*" }) -and
             $_.LastWriteTimeUtc -gt $zipTime
         } | Select-Object -First 1

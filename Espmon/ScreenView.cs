@@ -10,6 +10,8 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using System.Runtime.Versioning;
 using System.Text;
 
+using Espmon.Service;
+
 using Windows.Foundation;
 
 
@@ -59,7 +61,6 @@ public partial class ScreenView : Canvas
     private Abi.ResponseScreen _responseScreen = default;
     private Abi.ResponseData _responseData = default;
     private double _lastRasterizationScale = 1.0;
-    ScreenDataEventArgs? _lastDataArgs = null;
     public ScreenView()
     {
         _handle = Abi.Create();
@@ -110,226 +111,101 @@ public partial class ScreenView : Canvas
             view.RefreshValues();
         }
     }
-    public static readonly DependencyProperty SessionProperty =
-        DependencyProperty.Register(
-            nameof(Session),
-            typeof(SessionController),
-            typeof(ScreenView),
-            new PropertyMetadata(null, OnSessionChanged));
+    ScreenFormat? _format;
+    ScreenData? _data;
 
-    public SessionController? Session
+    /// <summary>Shows a screen layout: what a device is sent when its screen changes.</summary>
+    public void ShowScreen(ScreenFormat format)
     {
-        get => (SessionController?)GetValue(SessionProperty);
-        set => SetValue(SessionProperty, value);
+        _format = format;
+        _screenInitialized = false;
+        _requiresClear = true;
+        RefreshScreen();
+        if (_data != null) RefreshValues();
     }
 
-    private void UnsubscribeFromSession(SessionController session)
+    /// <summary>Shows values for the current layout: what a device is sent at the screen's interval.</summary>
+    public void ShowData(ScreenData data)
     {
-        session.ScreenCleared -= Session_ScreenCleared;
-        session.ScreenChanged -= Session_ScreenChanged;
-        session.ScreenData -= Session_ScreenData;
-    }
-    private void SubscribeToSession(SessionController session)
-    {
-        session.ScreenCleared += Session_ScreenCleared;
-        session.ScreenChanged += Session_ScreenChanged;
-        session.ScreenData += Session_ScreenData;
-    }
-
-
-    private void Session_ScreenData(object sender, ScreenDataEventArgs args)
-    {
-        _lastDataArgs = args;
+        _data = data;
         RefreshValues();
     }
 
-    private void Session_ScreenChanged(object sender, ScreenChangedEventArgs args)
+    /// <summary>Blanks the view, as a device does before it gets a new screen.</summary>
+    public void Clear()
     {
+        _format = null;
+        _data = null;
         _screenInitialized = false;
-        RefreshScreen();
-    }
-
-    private void Session_ScreenCleared(object sender, EventArgs args)
-    {
-        _screenInitialized = false;
-        ClearScreen();
-    }
-
-    private static void OnSessionChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-    {
-        if (d is ScreenView view)
+        if (_handle != IntPtr.Zero) Abi.ClearData(_handle);
+        if (_bitmap != null)
         {
-            // Unsubscribe from old screen tree
-            if (e.OldValue is SessionController oldSession)
+            using (var stream = _bitmap.PixelBuffer.AsStream())
             {
-                view.UnsubscribeFromSession(oldSession);
+                var zero = new byte[stream.Length];
+                stream.Write(zero, 0, zero.Length);
             }
-
-            // Subscribe to new screen tree
-            if (e.NewValue is SessionController newSession)
-            {
-                view.SubscribeToSession(newSession);
-                view._requiresClear = true;
-            }
-            view._screenInitialized = false;
+            _bitmap.Invalidate();
         }
     }
 
-
-    //public void Refresh()
-    //{
-    //    if (Session != null)
-    //    { 
-    //       Session.Refresh();
-    //    }
-    //}
-
-
-    private Abi.ResponseColor ToColor(int argb)
+    private static Abi.ResponseColor ToColor(uint argb)
     {
         Abi.ResponseColor result;
         result.A = (byte)((argb >> 24) & 0xff);
         result.R = (byte)((argb >> 16) & 0xff);
         result.G = (byte)((argb >> 8) & 0xff);
-        result.B = (byte)((argb >> 0) & 0xff);
+        result.B = (byte)(argb & 0xff);
         return result;
+    }
+
+    /// <summary>
+    /// Copies UTF-8 text into a fixed, NUL-terminated field, cut to fit on a
+    /// character boundary. (The old code threw for a 16-byte label or a 12-byte unit.)
+    /// </summary>
+    private static void CopyText(string? text, byte[] field)
+    {
+        Array.Clear(field);
+        if (string.IsNullOrEmpty(text)) return;
+        var chars = text.AsSpan();
+        while (Encoding.UTF8.GetByteCount(chars) > field.Length - 1) chars = chars[..^1];
+        Encoding.UTF8.GetBytes(chars, field);
     }
 
     private void BuildResponseScreen()
     {
-        if (Session == null || Session.Screen == null) return;
-        var scr = Session.Screen;
-        _responseScreen.Header.Flags = 0;
-        if (scr.Top != null)
-        {
-            if (scr.Top.Label != null)
-            {
-                var bytes = Encoding.UTF8.GetBytes(scr.Top.Label);
-                bytes.CopyTo(_responseScreen.Top.Label, 0);
-                _responseScreen.Top.Label[bytes.Length] = 0;
-            }
-            else
-            {
-                _responseScreen.Top.Label[0] = 0;
-            }
-            _responseScreen.Top.Color = ToColor(scr.Top.Color);
+        if (_format is not { } fmt) return;
+        _responseScreen.Header.Index = (sbyte)Math.Clamp(fmt.Index, sbyte.MinValue, sbyte.MaxValue);
+        _responseScreen.Header.Flags = fmt.Flags;
+        BuildEntry(fmt.Top, ref _responseScreen.Top);
+        BuildEntry(fmt.Bottom, ref _responseScreen.Bottom);
+    }
 
-            if (scr.Top.Value1 != null)
-            {
-
-                if (!string.IsNullOrEmpty(scr.Top.Value1.Unit))
-                {
-                    var bytes = Encoding.UTF8.GetBytes(scr.Top.Value1.Unit);
-                    bytes.CopyTo(_responseScreen.Top.Value1.Suffix, 0);
-                    _responseScreen.Top.Value1.Suffix[bytes.Length] = 0;
-                }
-                else
-                {
-                    _responseScreen.Top.Value1.Suffix[0] = 0;
-                }
-                _responseScreen.Top.Value1.Color = ToColor(scr.Top.Value1.Color);
-                if (scr.Top.Value1.HasGradient)
-                {
-                    _responseScreen.Header.Flags |= (1 << 0);
-                }
-            }
-            if (scr.Top.Value2 != null)
-            {
-                if (!string.IsNullOrEmpty(scr.Top.Value2.Entry.Unit))
-                {
-                    var bytes = Encoding.UTF8.GetBytes(scr.Top.Value2.Unit);
-                    bytes.CopyTo(_responseScreen.Top.Value2.Suffix, 0);
-                    _responseScreen.Top.Value2.Suffix[bytes.Length] = 0;
-                }
-                else
-                {
-                    _responseScreen.Top.Value2.Suffix[0] = 0;
-                }
-                _responseScreen.Top.Value2.Color = ToColor(scr.Top.Value2.Color);
-                if (scr.Top.Value2.HasGradient)
-                {
-                    _responseScreen.Header.Flags |= (1 << 1);
-                }
-            }
-        }
-        if (scr.Bottom != null)
-        {
-            if (scr.Bottom.Label != null)
-            {
-                var bytes = Encoding.UTF8.GetBytes(scr.Bottom.Label);
-                bytes.CopyTo(_responseScreen.Bottom.Label, 0);
-                _responseScreen.Bottom.Label[bytes.Length] = 0;
-            }
-            else
-            {
-                _responseScreen.Bottom.Label[0] = 0;
-            }
-            _responseScreen.Bottom.Color = ToColor(scr.Bottom.Color);
-            if (scr.Bottom.Value1 != null)
-            {
-                if (!string.IsNullOrEmpty(scr.Bottom.Value1.Entry.Unit))
-                {
-                    var bytes = Encoding.UTF8.GetBytes(scr.Bottom.Value1.Unit);
-                    bytes.CopyTo(_responseScreen.Bottom.Value1.Suffix, 0);
-                    _responseScreen.Bottom.Value1.Suffix[bytes.Length] = 0;
-                }
-                else
-                {
-                    _responseScreen.Bottom.Value1.Suffix[0] = 0;
-                }
-                _responseScreen.Bottom.Value1.Color = ToColor(scr.Bottom.Value1.Color);
-                if (scr.Bottom.Value1.HasGradient)
-                {
-                    _responseScreen.Header.Flags |= (1 << 2);
-                }
-            }
-            if (scr.Bottom.Value2 != null)
-            {
-                if (!string.IsNullOrEmpty(scr.Bottom.Value2.Entry.Unit))
-                {
-                    var bytes = Encoding.UTF8.GetBytes(scr.Bottom.Value2.Unit);
-                    bytes.CopyTo(_responseScreen.Bottom.Value2.Suffix, 0);
-                    _responseScreen.Bottom.Value2.Suffix[bytes.Length] = 0;
-                }
-                else
-                {
-                    _responseScreen.Bottom.Value2.Suffix[0] = 0;
-                }
-                _responseScreen.Bottom.Value2.Color = ToColor(scr.Bottom.Value2.Color);
-                if (scr.Bottom.Value2.HasGradient)
-                {
-                    _responseScreen.Header.Flags |= (1 << 3);
-                }
-            }
-        }
+    private static void BuildEntry(ScreenEntryFormat entry, ref Abi.ResponseScreenEntry target)
+    {
+        CopyText(entry.Label, target.Label);
+        target.Color = ToColor(entry.Color);
+        CopyText(entry.Value1.Suffix, target.Value1.Suffix);
+        target.Value1.Color = ToColor(entry.Value1.Color);
+        CopyText(entry.Value2.Suffix, target.Value2.Suffix);
+        target.Value2.Color = ToColor(entry.Value2.Color);
     }
 
     private void BuildResponseData()
     {
-        if (_lastDataArgs == null) return;
-
-        _responseData.Top.Value1.Value = _lastDataArgs.TopValue1;
-        _responseData.Top.Value1.Scaled = _lastDataArgs.TopScaled1;
-
-        _responseData.Top.Value2.Value = _lastDataArgs.TopValue2;
-        _responseData.Top.Value2.Scaled = _lastDataArgs.TopScaled2;
-
-        _responseData.Bottom.Value1.Value = _lastDataArgs.BottomValue1;
-        _responseData.Bottom.Value1.Scaled = _lastDataArgs.BottomScaled1;
-
-        _responseData.Bottom.Value2.Value = _lastDataArgs.BottomValue2;
-        _responseData.Bottom.Value2.Scaled = _lastDataArgs.BottomScaled2;
-
-    }
-    private void ClearScreen()
-    {
-        if (!_screenInitialized) return;
-        if (_handle == IntPtr.Zero) return;
-        Abi.ClearData(_handle);
+        if (_data is not { } d) return;
+        _responseData.Top.Value1.Value = d.Top.Value1.Value;
+        _responseData.Top.Value1.Scaled = d.Top.Value1.Scaled;
+        _responseData.Top.Value2.Value = d.Top.Value2.Value;
+        _responseData.Top.Value2.Scaled = d.Top.Value2.Scaled;
+        _responseData.Bottom.Value1.Value = d.Bottom.Value1.Value;
+        _responseData.Bottom.Value1.Scaled = d.Bottom.Value1.Scaled;
+        _responseData.Bottom.Value2.Value = d.Bottom.Value2.Value;
+        _responseData.Bottom.Value2.Scaled = d.Bottom.Value2.Scaled;
     }
     private void RefreshScreen()
     {
-        if (_screenInitialized) return;
+        if (_screenInitialized || _format == null) return;
         if (_handle == IntPtr.Zero || !EnsureBitmap() || _bitmap == null)
             return;
         Abi.ClearData(_handle);
@@ -376,7 +252,7 @@ public partial class ScreenView : Canvas
         {
             RefreshScreen();
         }
-        if (!_screenInitialized) return;
+        if (!_screenInitialized || _data == null) return;
         BuildResponseData();
         if (_handle == IntPtr.Zero || _bitmap == null)
         {
@@ -431,17 +307,19 @@ public partial class ScreenView : Canvas
 
     private void Control_Loaded(object sender, RoutedEventArgs e)
     {
+        // A view can be unloaded and loaded again (e.g. page switches); recreate its renderer.
+        if (_handle == IntPtr.Zero)
+        {
+            _handle = Abi.Create();
+            _bitmap = null;
+        }
         EnsureBitmap();
+        RefreshScreen();
+        RefreshValues();
     }
 
     private void Control_Unloaded(object sender, RoutedEventArgs e)
     {
-        // Unsubscribe when unloading
-        if (Session != null)
-        {
-            UnsubscribeFromSession(Session);
-        }
-
         if (_handle != IntPtr.Zero)
         {
             Abi.Destroy(_handle);

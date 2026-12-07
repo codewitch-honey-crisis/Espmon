@@ -13,8 +13,9 @@ math(EXPR BOARDS_LAST "${BOARDS_COUNT} - 1")
 
 message(STATUS "Building ${BOARDS_COUNT} board configurations...")
 
-# Create firmware output directory
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/firmware")
+# Create firmware output directory: <repo>/firmware
+get_filename_component(FIRMWARE_DIR "${CMAKE_CURRENT_LIST_DIR}/../firmware" ABSOLUTE)
+file(MAKE_DIRECTORY "${FIRMWARE_DIR}")
 
 # Build each board
 foreach(INDEX RANGE ${BOARDS_LAST})
@@ -32,23 +33,28 @@ foreach(INDEX RANGE ${BOARDS_LAST})
     set(BOARD_DIR "${CMAKE_CURRENT_LIST_DIR}/boards/${BOARD_SLUG}")
     set(BUILD_DIR "${BOARD_DIR}/build")
     
-    # Set target
-    message(STATUS "Setting target to ${BOARD_TARGET}...")
-    execute_process(
-        COMMAND idf.py -C "${BOARD_DIR}" set-target ${BOARD_TARGET}
-        RESULT_VARIABLE RESULT
-        OUTPUT_VARIABLE OUTPUT
-        ERROR_VARIABLE ERROR
-    )
-    
-    if(NOT RESULT EQUAL 0)
-        message(FATAL_ERROR "Failed to set target for ${BOARD_NAME}: ${ERROR}")
+    # "idf.py set-target" is deliberately not used: it runs fullclean first,
+    # which fails on a fresh board and leaves a build folder without a
+    # CMakeCache.txt that idf.py then refuses to touch. Clean up such a folder,
+    # and pass the target to the build with -DIDF_TARGET instead.
+    if(EXISTS "${BUILD_DIR}" AND NOT EXISTS "${BUILD_DIR}/CMakeCache.txt")
+        message(STATUS "Removing incomplete build folder ${BUILD_DIR}")
+        file(REMOVE_RECURSE "${BUILD_DIR}")
     endif()
-    
+    if(EXISTS "${BUILD_DIR}/CMakeCache.txt")
+        file(STRINGS "${BUILD_DIR}/CMakeCache.txt" CONFIGURED_TARGET REGEX "^IDF_TARGET:STRING=")
+        string(REPLACE "IDF_TARGET:STRING=" "" CONFIGURED_TARGET "${CONFIGURED_TARGET}")
+        if(NOT CONFIGURED_TARGET STREQUAL BOARD_TARGET)
+            message(STATUS "Target changing to ${BOARD_TARGET}; cleaning...")
+            file(REMOVE_RECURSE "${BUILD_DIR}")
+            file(REMOVE "${BOARD_DIR}/sdkconfig")
+        endif()
+    endif()
+
     # Build
     message(STATUS "Building ${BOARD_NAME}...")
     execute_process(
-        COMMAND idf.py -C "${BOARD_DIR}" build
+        COMMAND idf.py -C "${BOARD_DIR}" build -DIDF_TARGET=${BOARD_TARGET}
         RESULT_VARIABLE RESULT
         OUTPUT_VARIABLE OUTPUT
         ERROR_VARIABLE ERROR
@@ -59,7 +65,7 @@ foreach(INDEX RANGE ${BOARDS_LAST})
     endif()
     
     # Create firmware output directory for this board
-    set(FIRMWARE_OUT_DIR "${CMAKE_CURRENT_LIST_DIR}/firmware/${BOARD_SLUG}")
+    set(FIRMWARE_OUT_DIR "${FIRMWARE_DIR}/${BOARD_SLUG}")
     file(MAKE_DIRECTORY "${FIRMWARE_OUT_DIR}")
     
     # Copy binaries
@@ -83,5 +89,5 @@ endforeach()
 message(STATUS "")
 message(STATUS "========================================")
 message(STATUS "All boards built successfully!")
-message(STATUS "Firmware binaries available in: firmware/")
+message(STATUS "Firmware binaries available in: ${FIRMWARE_DIR}")
 message(STATUS "========================================")

@@ -1,23 +1,28 @@
 ﻿using Espmon;
+using Espmon.Elevation;
 
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
-using System.Text;
-using Espmon.Elevation;
+
+// Espmon.Elevation: started elevated (UAC) by the application when the
+// service needs installing or starting. Serves one connection on the
+// Espmon.Elevation pipe, then exits, so it never outlives the app that
+// started it (even if that app crashes).
 static class Program
 {
     static async Task Main()
     {
-
-        
         try
         {
+            // Local, signed-in users only; never over the network.
             var security = new PipeSecurity();
-            security.AddAccessRule(new PipeAccessRule(
-                new SecurityIdentifier(WellKnownSidType.WorldSid, null), // Everyone
-                PipeAccessRights.ReadWrite,
-                AccessControlType.Allow));
+            security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+                PipeAccessRights.FullControl, AccessControlType.Deny));
+            security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                PipeAccessRights.ReadWrite, AccessControlType.Allow));
+            security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User!,
+                PipeAccessRights.FullControl, AccessControlType.Allow));
 
             using var pipe = NamedPipeServerStreamAcl.Create(
                 "Espmon.Elevation",
@@ -28,115 +33,66 @@ static class Program
                 0, 0,
                 security);
 
-            while (true)
+            // If the app never connects (e.g. it was closed during the UAC prompt), don't linger.
+            using var wait = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            await pipe.WaitForConnectionAsync(wait.Token);
+
+            while (pipe.IsConnected)
             {
-                await pipe.WaitForConnectionAsync();
-
-                while (pipe.IsConnected)
-                {
-                    try
-                    {
-                        var request = await ReadAsync(pipe);
-                        if (request.Payload is null || request.Cmd == (byte)ElevatedCommand.Shutdown)
-                            return;
-                        var response = await Dispatch(request.Cmd, request.Payload);
-                        await WriteAsync(pipe, response.Cmd, response.Payload);
-                    }
-                    catch (EndOfStreamException) { break; }
-                }
-
-                pipe.Disconnect();
+                (byte Cmd, byte[] Payload) request;
+                try { request = await ReadAsync(pipe); }
+                catch (EndOfStreamException) { break; }
+                if (request.Cmd == (byte)ElevatedCommand.Shutdown) break;
+                var response = await Dispatch(request.Cmd, request.Payload);
+                await WriteAsync(pipe, response.Cmd, response.Payload);
             }
         }
-        catch 
+        catch
         {
-            
+            // Nothing useful to report from an invisible elevated helper; the app sees the pipe close.
         }
-
     }
+
+    static string ServiceExePath => Path.Combine(AppContext.BaseDirectory, "Espmon.Service.exe");
 
     static async Task<(byte Cmd, byte[] Payload)> Dispatch(byte cmd, byte[] payload)
     {
-        var resp = new RequestResponse();
-        resp.Succeeded = true;
+        var resp = new RequestResponse { Succeeded = true };
         try
         {
             switch ((ElevatedCommand)cmd)
             {
                 case ElevatedCommand.InstallService:
-                    {
-                        if (InstallRequest.TryRead(payload, out var req, out _))
-                        {
-                            var obj = new JsonObject();
-                            obj.Add("app_path", req.FromAppPath);
-                            var writePath = Path.Combine(AppContext.BaseDirectory, "espmon.service.config.json");
-                            try
-                            {
-                                File.Delete(writePath);
-                            }
-                            catch { }
-                            using (var writer = new StreamWriter(File.OpenWrite(writePath),Encoding.UTF8)) {
-                                obj.WriteTo(writer);
-                            }
-                            var svcPath = Path.Combine(AppContext.BaseDirectory, "Espmon.Service.exe");
-                            await WindowsServiceManager.InstallAsync(svcPath);
-                        }
-                        else
-                            throw new InvalidDataException("Could not deserialize InstallRequest.");
-                    }
+                    if (!WindowsServiceManager.IsInstalled) await WindowsServiceManager.InstallAsync(ServiceExePath);
                     break;
 
                 case ElevatedCommand.UninstallService:
-                    {
-                        if (UninstallRequest.TryRead(payload, out _, out _))
-                            await WindowsServiceManager.UninstallAsync();
-                        else
-                            throw new InvalidDataException("Could not deserialize UninstallRequest.");
-                    }
+                    if (WindowsServiceManager.IsInstalled) await WindowsServiceManager.UninstallAsync();
                     break;
 
                 case ElevatedCommand.StartService:
-                    {
-                        if (StartRequest.TryRead(payload, out _, out _))
-                        {
-                            
-                            await WindowsServiceManager.StartAsync();
-                        }
-                        else
-                            throw new InvalidDataException("Could not deserialize StartRequest.");
-                    }
+                    // Normally the installer has set the service up, but if it's missing
+                    // (a development build, a damaged install) put it back first.
+                    if (!WindowsServiceManager.IsInstalled) await WindowsServiceManager.InstallAsync(ServiceExePath);
+                    await WindowsServiceManager.StartAsync();
                     break;
 
                 case ElevatedCommand.StopService:
-                    {
-                        if (StopRequest.TryRead(payload, out _, out _))
-                            await WindowsServiceManager.StopAsync();
-                        else
-                            throw new InvalidDataException("Could not deserialize StopRequest.");
-                    }
+                    await WindowsServiceManager.StopAsync();
                     break;
+
+                // Fixed: these two used to report "Could not deserialize" whenever the
+                // answer was yes, because their else branch was attached to the wrong if.
                 case ElevatedCommand.StartedCheck:
-                    {
-                        if (StartedCheck.TryRead(payload, out _, out _))
-                            if(!WindowsServiceManager.IsStarted)
-                            {
-                                resp.Succeeded = false;
-                            }
-                        else
-                            throw new InvalidDataException("Could not deserialize StopRequest.");
-                    }
+                    resp.Succeeded = WindowsServiceManager.IsStarted;
                     break;
+
                 case ElevatedCommand.InstalledCheck:
-                    {
-                        if (InstalledCheck.TryRead(payload, out _, out _))
-                            if (!WindowsServiceManager.IsInstalled)
-                            {
-                                resp.Succeeded = false;
-                            }
-                            else
-                                throw new InvalidDataException("Could not deserialize StopRequest.");
-                    }
+                    resp.Succeeded = WindowsServiceManager.IsInstalled;
                     break;
+
+                default:
+                    throw new InvalidDataException($"Unknown command {cmd}.");
             }
         }
         catch (Exception ex)
@@ -147,31 +103,27 @@ static class Program
         }
 
         var data = new byte[resp.SizeOfStruct];
-        if (resp.TryWrite(data, out _))
-            return (cmd, data);
-
-        // shouldn't happen:
+        if (resp.TryWrite(data, out _)) return (cmd, data);
         throw new IOException("Could not serialize response");
     }
 
     static async Task<(byte Cmd, byte[] Payload)> ReadAsync(PipeStream pipe)
     {
-        // read 1 byte cmd prefix, 4-byte length prefix, then the payload
-        var lenBuf = new byte[5];
-        await pipe.ReadExactlyAsync(lenBuf);
-        var cmd = lenBuf[0];
-        var len = BitConverter.ToInt32(lenBuf, 1);
+        // 1 byte command, 4 byte length, then the payload
+        var header = new byte[5];
+        await pipe.ReadExactlyAsync(header);
+        var len = BitConverter.ToInt32(header, 1);
+        if (len < 0 || len > 1024 * 1024) throw new InvalidDataException("Invalid frame length");
         var buf = new byte[len];
-        await pipe.ReadExactlyAsync(buf);
-        return (cmd, buf);
+        if (len > 0) await pipe.ReadExactlyAsync(buf);
+        return (header[0], buf);
     }
 
     static async Task WriteAsync(PipeStream pipe, byte cmd, byte[]? payload)
     {
-        // write 1 byte cmd prefix, 4-byte length prefix, then the payload
-        byte[] frameBuf = [cmd, .. BitConverter.GetBytes(payload != null ? payload.Length : 0)];
-        await pipe.WriteAsync(frameBuf);
-        await pipe.WriteAsync(payload);
+        byte[] header = [cmd, .. BitConverter.GetBytes(payload?.Length ?? 0)];
+        await pipe.WriteAsync(header);
+        if (payload is { Length: > 0 }) await pipe.WriteAsync(payload);
         await pipe.FlushAsync();
     }
 }

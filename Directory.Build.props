@@ -1,0 +1,16 @@
+<Project>
+  <!-- Shared by every project in the solution (MSBuild picks this file up automatically
+       from the solution root). Change the version here and nowhere else.
+       libespmon/CMakeLists.txt reads EspmonVersion from this file too. -->
+  <PropertyGroup>
+    <EspmonVersion>5.0.0</EspmonVersion>
+
+    <Version>$(EspmonVersion)</Version>
+    <AssemblyVersion>$(EspmonVersion).0</AssemblyVersion>
+    <FileVersion>$(EspmonVersion).0</FileVersion>
+    <InformationalVersion>$(EspmonVersion)</InformationalVersion>
+    <!-- Keep the version as written, without "+<commit hash>" appended. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>Espmon</Product>
+  </PropertyGroup>
+</Project>

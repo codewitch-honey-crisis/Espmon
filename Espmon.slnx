@@ -3,9 +3,18 @@
     <Platform Name="x64" />
   </Configurations>
   <Folder Name="/Solution Items/">
+    <File Path=".gitignore" />
+    <File Path="build-esp32.ps1" />
+    <File Path="Directory.Build.props" />
+    <File Path="build-lib.ps1" />
+    <File Path="buffers_gen_cs12.py" />
     <File Path="espmon.screens.json" />
     <File Path="LICENSE.txt" />
+    <File Path="publish-payload.ps1" />
     <File Path="README.md" />
+  </Folder>
+  <Folder Name="/Solution Items/common/">
+    <File Path="common/interface.h" />
   </Folder>
   <Project Path="Espmon.Elevation.Interface/Espmon.Elevation.Interface.csproj">
     <Platform Project="x64" />
@@ -16,27 +25,32 @@
   <Project Path="Espmon.Json/Espmon.Json.csproj">
     <Platform Project="x64" />
   </Project>
-  <Project Path="Espmon.PortDispatcher/Espmon.PortDispatcher.csproj">
-    <Platform Project="x64" />
-  </Project>
-  <Project Path="Espmon.Service.Interface/Espmon.Service.Interface.csproj">
+  <Project Path="Espmon.Service.Client/Espmon.Service.Client.csproj">
     <Platform Project="x64" />
   </Project>
   <Project Path="Espmon.Service/Espmon.Service.csproj">
     <Platform Project="x64" />
   </Project>
   <Project Path="Espmon/Espmon.csproj">
+    <BuildDependency Project="Espmon.Elevation/Espmon.Elevation.csproj" />
+    <BuildDependency Project="Espmon.Service/Espmon.Service.csproj" />
     <Platform Project="x64" />
   </Project>
   <Project Path="HWKit/HWKit.csproj">
     <Platform Project="x64" />
   </Project>
+  <!-- The Installer's pre-build step publishes the payload projects in a separate MSBuild,
+       so the solution must finish building them first. It only builds in Release:
+       Espmon.zip doesn't exist in Debug. -->
   <Project Path="Installer/Installer.csproj">
+    <BuildDependency Project="Espmon/Espmon.csproj" />
+    <BuildDependency Project="Espmon.Elevation/Espmon.Elevation.csproj" />
+    <BuildDependency Project="Espmon.Service/Espmon.Service.csproj" />
+    <BuildDependency Project="Uninstall/Uninstall.csproj" />
+    <Build Solution="Debug|*" Project="false" />
     <Platform Project="x64" />
   </Project>
-  <Project Path="Scratch/Scratch.csproj" Id="3e7f66c2-4553-4f50-b913-45bd2cfe8788" />
   <Project Path="Uninstall/Uninstall.csproj">
     <Platform Project="x64" />
   </Project>
-   
 </Solution>

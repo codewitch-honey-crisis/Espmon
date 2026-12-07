@@ -1,23 +1,31 @@
-﻿<Project Sdk="Microsoft.NET.Sdk.Worker">
+<Project Sdk="Microsoft.NET.Sdk.Worker">
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <RootNamespace>Espmon.Service</RootNamespace>
     <UserSecretsId>dotnet-Espmon.Service-d382f45a-0315-4f10-a9e1-16ce5d74dbd6</UserSecretsId>
-    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
     <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <OutputType>exe</OutputType>
     <SelfContained>True</SelfContained>
     <PublishSingleFile>True</PublishSingleFile>
     <RollForward>LatestMinor</RollForward>
-    <PlatformTarget>x64</PlatformTarget>
-    <!--<RuntimeIdentifiers>win-x64</RuntimeIdentifiers>-->
+    <IsAotCompatible>True</IsAotCompatible>
+    <PublishAot>True</PublishAot>
     <AssemblyOriginatorKeyFile>..\Key.snk</AssemblyOriginatorKeyFile>
     <SignAssembly>True</SignAssembly>
+    <ApplicationIcon>..\espmon.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'">
+    <!-- writes <port>_log.txt with the raw serial traffic -->
+    <DefineConstants>$(DefineConstants);LOG_SERIAL</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -27,24 +35,49 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Espmon.Json\Espmon.Json.csproj" />
-    <ProjectReference Include="..\Espmon.PortDispatcher\Espmon.PortDispatcher.csproj" />
-    <ProjectReference Include="..\Espmon.Service.Interface\Espmon.Service.Interface.csproj" />
+    <ProjectReference Include="..\HWKit\HWKit.csproj" />
   </ItemGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <IsAotCompatible>True</IsAotCompatible>
-    <PublishAot>True</PublishAot>
-    <!-- the executable host -->
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <IsAotCompatible>True</IsAotCompatible>
-    <PublishAot>True</PublishAot>
-    <!-- the executable host -->
+
+  <!--
+    Firmware comes from ..\firmware\, written by build-esp32.ps1 / espmon-esp32\build_all.ps1:
+      boards.zip, boards.json      embedded; used for flashing (FirmwareEntry, SessionController)
+      FirmwareBuildTimestamp.cs    compiled in; devices are checked against it
+      esptool.exe                  copied next to the exe; runs the flash
+    Override with -p:FirmwareDir=... if the folder lives elsewhere.
+  -->
+  <PropertyGroup>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..'))</RepoRoot>
+    <FirmwareDir Condition="'$(FirmwareDir)' == ''">$(RepoRoot)\firmware</FirmwareDir>
   </PropertyGroup>
 
-  <!--<Target Name="PostBuild" AfterTargets="PostBuildEvent">
-    <ItemGroup>
-      <ServiceOutput Include="$(OutputPath)**\*.*" />
-    </ItemGroup>
-    <Copy SourceFiles="@(ServiceOutput)" DestinationFiles="@(ServiceOutput->'$(SolutionDir)Espmon\%(RecursiveDir)%(FileName)%(Extension)')" SkipUnchangedFiles="true" />
-  </Target>-->
+  <ItemGroup>
+    <EmbeddedResource Include="Controllers\providers.json" LogicalName="Espmon.Service.providers.json" />
+    <EmbeddedResource Include="Controllers\default.screen.json" LogicalName="Espmon.Service.default.screen.json" />
+    <EmbeddedResource Include="$(FirmwareDir)\boards.json" LogicalName="Espmon.Service.Firmware.boards.json" Link="Firmware\boards.json" />
+    <EmbeddedResource Include="$(FirmwareDir)\boards.zip" LogicalName="Espmon.Service.Firmware.boards.zip" Link="Firmware\boards.zip" />
+    <Compile Include="$(FirmwareDir)\FirmwareBuildTimestamp.cs" Link="Firmware\FirmwareBuildTimestamp.cs" />
+    <None Include="$(FirmwareDir)\esptool.exe" Link="esptool.exe" CopyToOutputDirectory="PreserveNewest" />
+    <None Remove="Controllers\*.json" />
+    <None Include="Protocol\*.h;Protocol\*.py" />
+    <None Remove="data\**" />
+  </ItemGroup>
+
+  <!-- Rebuilds the ESP32 firmware if its sources changed (needs ESP-IDF; skips itself when up to date).
+       Pass -p:SkipFirmwareBuild=true to use whatever is already in the firmware folder. -->
+  <Target Name="BuildFirmware" BeforeTargets="PreBuildEvent;BeforeBuild"
+          Condition="'$(SkipFirmwareBuild)' != 'true' And Exists('$(RepoRoot)\build-esp32.ps1')">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(RepoRoot)\build-esp32.ps1&quot;" />
+  </Target>
+
+  <Target Name="CheckFirmware" AfterTargets="BuildFirmware" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('$(FirmwareDir)\boards.zip') Or !Exists('$(FirmwareDir)\boards.json') Or !Exists('$(FirmwareDir)\FirmwareBuildTimestamp.cs')"
+           Text="Firmware not found in $(FirmwareDir). Run build-esp32.ps1 (needs ESP-IDF), or set FirmwareDir." />
+    <Warning Condition="!Exists('$(FirmwareDir)\esptool.exe')" Text="esptool.exe not found in $(FirmwareDir); flashing will fail at runtime." />
+  </Target>
+
+  <!-- Regenerates Protocol\*Buffers.cs from Protocol\service_protocol.h and ..\common\interface.h. The output is checked in,
+       so pass -p:SkipProtocolGeneration=true to build without python. -->
+  <Target Name="GenerateProtocol" AfterTargets="BuildFirmware" BeforeTargets="BeforeBuild" Condition="'$(SkipProtocolGeneration)' != 'true'">
+    <Exec Command="python &quot;$(MSBuildProjectDirectory)\Protocol\generate.py&quot;" />
+  </Target>
 </Project>

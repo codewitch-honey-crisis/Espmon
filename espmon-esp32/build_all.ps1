@@ -71,26 +71,121 @@ Write-Host "Max parallel jobs: $MaxParallel"
 Write-Host "========================================"
 Write-Host ""
 
-# Create firmware output directory
+# Create firmware output directory: <repo>\firmware. It ends up holding
+# boards.zip, boards.json and FirmwareBuildTimestamp.cs, which Espmon.Service
+# embeds/compiles to do its flashing.
 $firmwareDir = Join-Path $PSScriptRoot ".."
-$firmwareDir = Join-Path $firmwareDir "EspMon.PortDispatcher"
 $firmwareDir = Join-Path $firmwareDir "firmware"
+$firmwareDir = [System.IO.Path]::GetFullPath($firmwareDir)
 
 if (-not (Test-Path $firmwareDir)) {
     New-Item -ItemType Directory -Path $firmwareDir | Out-Null
 }
 
-# Start parallel builds
+# Runs a native command without $ErrorActionPreference = "Stop" turning its
+# stderr output into a terminating error. Returns output and exit code.
+function Invoke-Native([scriptblock]$Command) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $Command 2>&1 | Out-String
+        return @{ Output = $output; ExitCode = $LASTEXITCODE }
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+function Remove-BoardPath([string]$Name, [string]$Path) {
+    if (Test-Path $Path) {
+        Write-Host "  [$Name] Removing $Path" -ForegroundColor DarkYellow
+        Remove-Item $Path -Recurse -Force
+    }
+}
+
+function Get-BuildArgs([string]$Target, $Defines) {
+    return @("-DIDF_TARGET=$Target", "-DBUILD_TIMESTAMP_UTC=$buildTimestampUtc") + (@($Defines) | Where-Object { $_ } | ForEach-Object {
+        if ($_ -match '=') { "-D$_" } else { "-D$_=1" }
+    })
+}
+
+# Gets a board ready to compile: cleans up anything a previous failed run left
+# behind and downloads its managed components. This runs for one board at a
+# time. The boards share ESP-IDF's component cache, and when several of them
+# fetch the same component at once, one can get a half-copied component
+# ("Directory '...managed_components/...' does not contain a component").
+# Returns $null on success, otherwise an error message.
+function Initialize-Board([string]$Name, [string]$Slug, [string]$Target, $Defines) {
+    $boardDir = Join-Path (Join-Path $PSScriptRoot "boards") $Slug
+    $buildDir = Join-Path $boardDir "build"
+    $cmakeCache = Join-Path $buildDir "CMakeCache.txt"
+    $sdkconfig = Join-Path $boardDir "sdkconfig"
+    $managedDir = Join-Path $boardDir "managed_components"
+
+    # "idf.py set-target" is deliberately not used. It always runs fullclean
+    # first, which fails on a fresh board (nothing to clean) and leaves a build
+    # folder without a CMakeCache.txt. idf.py then refuses to touch that folder
+    # on every later run until it's deleted by hand. Instead the target is
+    # passed at configure time with -DIDF_TARGET, and the cleaning is done here.
+
+    # A build folder without CMakeCache.txt is debris from a failed configure.
+    if ((Test-Path $buildDir) -and -not (Test-Path $cmakeCache)) {
+        Write-Host "  [$Name] Build folder is incomplete (no CMakeCache.txt)." -ForegroundColor DarkYellow
+        Remove-BoardPath $Name $buildDir
+    }
+
+    # Configured for a different chip: start over. sdkconfig is regenerated
+    # from the tracked sdkconfig.defaults.
+    $configured = $null
+    if (Test-Path $cmakeCache) {
+        $m = Select-String -Path $cmakeCache -Pattern '^IDF_TARGET:STRING=(.+)$' | Select-Object -First 1
+        if ($m) { $configured = $m.Matches[0].Groups[1].Value.Trim() }
+    }
+    $sdkTarget = $null
+    if (Test-Path $sdkconfig) {
+        $m = Select-String -Path $sdkconfig -Pattern '^CONFIG_IDF_TARGET="(.+)"' | Select-Object -First 1
+        if ($m) { $sdkTarget = $m.Matches[0].Groups[1].Value.Trim() }
+    }
+    if (($configured -and $configured -ne $Target) -or ($sdkTarget -and $sdkTarget -ne $Target)) {
+        Write-Host "  [$Name] Target changing to $Target; cleaning..." -ForegroundColor Yellow
+        Remove-BoardPath $Name $buildDir
+        Remove-BoardPath $Name $sdkconfig
+    }
+
+    # A component folder without a CMakeLists.txt was only partly copied.
+    if (Test-Path $managedDir) {
+        $broken = @(Get-ChildItem $managedDir -Directory | Where-Object { -not (Test-Path (Join-Path $_.FullName "CMakeLists.txt")) })
+        if ($broken.Count -gt 0) {
+            Write-Host "  [$Name] Incomplete components: $(($broken | ForEach-Object Name) -join ', ')" -ForegroundColor DarkYellow
+            Remove-BoardPath $Name $managedDir
+        }
+    }
+
+    if ((Test-Path $cmakeCache) -and (Test-Path $managedDir)) {
+        Write-Host "  [$Name] Configured for $Target" -ForegroundColor DarkGray
+        return $null
+    }
+
+    $dArgs = Get-BuildArgs $Target $Defines
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        Write-Host "  [$Name] Configuring and fetching components..." -ForegroundColor Yellow
+        $r = Invoke-Native { idf.py -C $boardDir reconfigure @dArgs }
+        if ($r.ExitCode -eq 0) { return $null }
+        # Start the next attempt (or run) from a clean slate.
+        if (-not (Test-Path $cmakeCache)) { Remove-BoardPath $Name $buildDir }
+        Remove-BoardPath $Name $managedDir
+        if ($attempt -eq 1) { Write-Host "  [$Name] Configure failed; retrying once..." -ForegroundColor DarkYellow }
+    }
+    return "Configure failed: $($r.Output)"
+}
+
 $jobs = @()
+$prepareFailures = @()
+$pendingBuilds = @()
 $scriptRootForJobs = $PSScriptRoot  # Capture it first
 
 foreach ($board in $boards) {
-    # Wait if we have hit max parallel jobs
-    while ((Get-Job -State Running).Count -ge $MaxParallel) {
-        Start-Sleep -Milliseconds 100
-    }
-    
-    Write-Host "Starting build for: $($board.name)" -ForegroundColor Cyan
+    Write-Host "Preparing: $($board.name)" -ForegroundColor Cyan
 
     $boardName = $board.name
     $boardSlug = $board.slug
@@ -191,6 +286,22 @@ foreach ($board in $boards) {
         }
     }
 
+    $failure = Initialize-Board $boardName $boardSlug $boardTarget $board.defines
+    if ($failure) {
+        Write-Host "  [$boardName] $failure" -ForegroundColor Red
+        $prepareFailures += @{ Name = $boardName; Slug = $boardSlug; Success = $false; Error = $failure }
+        continue
+    }
+    $pendingBuilds += @{ Name = $boardName; Slug = $boardSlug; Target = $boardTarget; Defines = $board.defines }
+}
+
+# Compile in parallel. Nothing is downloaded at this point.
+foreach ($pending in $pendingBuilds) {
+    # Wait if we have hit max parallel jobs
+    while ((Get-Job -State Running).Count -ge $MaxParallel) {
+        Start-Sleep -Milliseconds 100
+    }
+    Write-Host "Starting build for: $($pending.Name)" -ForegroundColor Cyan
     $job = Start-Job -ScriptBlock {
         param($name, $slug, $target, $root, $buildTimestampUtc, $defines)
 
@@ -207,28 +318,36 @@ foreach ($board in $boards) {
             Write-Host "Slug: $slug" -ForegroundColor Cyan
             Write-Host "Target: $target" -ForegroundColor Cyan
             Write-Host ""
+        $cmakeCache = "$buildDir\CMakeCache.txt"
+
         try {
-            # Set target
-            Write-Host "[$name] Setting target to $target..." -ForegroundColor Yellow
-            $setTargetOutput = & idf.py.exe -C $boardDir set-target $target 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to set target: $setTargetOutput"
-            }
-            
-            # Build
-            Write-Host "[$name] Building..." -ForegroundColor Yellow
-            $dArgs = @("-DBUILD_TIMESTAMP_UTC=$buildTimestampUtc") + ($defines | ForEach-Object {
+            # Components were fetched and the target configured, one board at a
+            # time, by Initialize-Board. Here we only compile.
+            Write-Host "[$name] Building for $target..." -ForegroundColor Yellow
+            $dArgs = @("-DIDF_TARGET=$target", "-DBUILD_TIMESTAMP_UTC=$buildTimestampUtc") + (@($defines) | Where-Object { $_ } | ForEach-Object {
                 if ($_ -match '=') { "-D$_" } else { "-D$_=1" }
             })
             $buildOutput = & idf.py -C $boardDir build @dArgs 2>&1 | Out-String
             $buildExitCode = $LASTEXITCODE
             if ($buildExitCode -ne 0) {
-                throw "Build failed with exit code $buildExitCode : $buildOutput"
+                # If configure itself failed, don't leave a folder that would
+                # make the next run fail too.
+                if (-not (Test-Path $cmakeCache) -and (Test-Path $buildDir)) { Remove-Item $buildDir -Recurse -Force }
+                # idf.py only prints the tail of ninja's progress; the actual
+                # compiler errors are in build\log\idf_py_stderr_output_*.
+                $details = ""
+                $m = [regex]::Match($buildOutput, '(\S*idf_py_stderr_output_\d+)')
+                if ($m.Success -and (Test-Path $m.Groups[1].Value)) {
+                    $errLines = Get-Content $m.Groups[1].Value
+                    $failedAt = ($errLines | Select-String -Pattern 'FAILED:|error:|Error ' | Select-Object -First 1)
+                    $start = if ($failedAt) { [Math]::Max(0, $failedAt.LineNumber - 3) } else { [Math]::Max(0, $errLines.Count - 40) }
+                    $details = "`n--- $($m.Groups[1].Value) ---`n" + (($errLines | Select-Object -Skip $start -First 60) -join "`n")
+                }
+                throw "Build failed with exit code $buildExitCode : $buildOutput$details"
             }
-           
+
             Write-Host "[$name] Build completed, creating output directory..." -ForegroundColor Yellow
             $firmwareOutDir = Join-Path $root  ".."
-            $firmwareOutDir = Join-Path $firmwareOutDir "Espmon.PortDispatcher"
             $firmwareOutDir = Join-Path $firmwareOutDir "firmware"
             $firmwareOutDir = Join-Path $firmwareOutDir $slug
             if (-not (Test-Path $firmwareOutDir)) {
@@ -243,7 +362,7 @@ foreach ($board in $boards) {
             $appBin = Get-ChildItem "$buildDir\*.bin" -Exclude "*bootloader*","*partition*" | Select-Object -First 1
             Copy-Item $appBin.FullName -Destination "$firmwareOutDir\firmware.bin"
             Write-Host "[$name] Copied app binary" -ForegroundColor Yellow    
-                    
+                
             $result.Success = $true
             Write-Host "[$name] Build completed successfully!" -ForegroundColor Green
         }
@@ -251,16 +370,17 @@ foreach ($board in $boards) {
             $result.Error = $_.Exception.Message 
             Write-Host "[$name] Build failed: $($_.Exception.Message)" -ForegroundColor Red
         }
-    
+
         return $result
-    } -ArgumentList $boardName, $boardSlug, $boardTarget, $scriptRootForJobs, $buildTimestampUtc, $board.defines
+    } -ArgumentList $pending.Name, $pending.Slug, $pending.Target, $scriptRootForJobs, $buildTimestampUtc, $pending.Defines
     $jobs += $job
 }
 
 # Wait for all jobs to complete and collect results
 Write-Host ""
 Write-Host "Waiting for builds to complete..." -ForegroundColor Cyan
-$results = $jobs | Wait-Job | Receive-Job
+$results = @($prepareFailures)
+if ($jobs.Count -gt 0) { $results += @($jobs | Wait-Job | Receive-Job) }
 
 $jobs | Remove-Job
 
@@ -355,18 +475,17 @@ namespace Espmon
 }
 "@
 
-    $csOutputPath = Join-Path $firmwareDir ".."
-    $csOutputPath = Join-Path $csOutputPath "FirmwareBuildTimestamp.cs"
-    $csOutputPath = [System.IO.Path]::GetFullPath($csOutputPath)
+    $csOutputPath = Join-Path $firmwareDir "FirmwareBuildTimestamp.cs"
 
     Set-Content -Path $csOutputPath -Value $csContent -Encoding UTF8
     Write-Host "Written: $csOutputPath" -ForegroundColor Green
     Write-Host "  Timestamp (UTC): $buildTimestampUtc" -ForegroundColor Gray
 
     Write-Host ""
-    Write-Host "Firmware package available in: firmware/" -ForegroundColor Cyan
+    Write-Host "Firmware package available in: $firmwareDir" -ForegroundColor Cyan
     Write-Host "  - boards.zip (firmware binaries)" -ForegroundColor Cyan
     Write-Host "  - boards.json (metadata)" -ForegroundColor Cyan
+    Write-Host "  - FirmwareBuildTimestamp.cs (build stamp checked against devices)" -ForegroundColor Cyan
     exit 0
 }
 else {
