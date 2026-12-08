@@ -55,6 +55,7 @@ Several copies of the application can be open at once, for example on two user a
 Open `Espmon.slnx` in Visual Studio, right click on the Installer project, and click Publish to create a distribution (Installer.exe in the solution folder). See [Developer notes](#developer-notes) for details.
 
 ![Espmon 4 Application](espmon4app.jpg)
+![Espmon 4 Application (Device screen)](espmon4app2.jpg)
 ![Espmon 4 Firmware](espmon4.jpg)
 
 # Hardware Monitor Query Language — Reference
