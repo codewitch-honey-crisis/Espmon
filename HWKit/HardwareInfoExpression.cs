@@ -1,12 +1,6 @@
-﻿using System.Collections;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Linq.Expressions;
-using System.Runtime.CompilerServices;
+﻿using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
-
-using static System.Runtime.InteropServices.JavaScript.JSType;
 
 namespace HWKit
 {
@@ -51,7 +45,7 @@ namespace HWKit
     }
     public struct HardwareInfoFunction : IEquatable<HardwareInfoFunction>
     {
-        
+
         public string Name { get; }
         public int ParameterCount { get; }
         public bool IsReducer { get; }
@@ -146,21 +140,21 @@ namespace HWKit
         var (op, n) = Resolve(input);
         if (n >= 2) return [];
         return [new HardwareInfoEntry(() => op.Count, "", null)];
-    },true);
+    }, true);
 
         public static readonly HardwareInfoFunction First = new("first", 1,
             (IEnumerable<IEnumerable<HardwareInfoEntry>> input) =>
             {
                 var (op, n) = Resolve(input);
                 return n >= 2 || op.Count == 0 ? [] : [op[0]];
-            },true);
+            }, true);
 
         public static readonly HardwareInfoFunction Last = new("last", 1,
             (IEnumerable<IEnumerable<HardwareInfoEntry>> input) =>
             {
                 var (op, n) = Resolve(input);
                 return n >= 2 || op.Count == 0 ? [] : [op[^1]];
-            },true);
+            }, true);
 
         public static readonly HardwareInfoFunction Avg = new("avg", 1,
             (IEnumerable<IEnumerable<HardwareInfoEntry>> input) =>
@@ -168,7 +162,7 @@ namespace HWKit
                 var (op, n) = Resolve(input);
                 if (n != 1 || op.Count == 0) return [];
                 return [new HardwareInfoEntry(() => op.Average(p => p.Value), CommonUnit(op), null)];
-            },true);
+            }, true);
 
         public static readonly HardwareInfoFunction Sum = new("sum", 1,
             (IEnumerable<IEnumerable<HardwareInfoEntry>> input) =>
@@ -193,10 +187,10 @@ namespace HWKit
                 if (n != 1 || op.Count == 0) return [];
                 return [new HardwareInfoEntry(() => op.Max(p => p.Value), CommonUnit(op), null)];
             }, true);
-        public static readonly HardwareInfoFunction Round = new("round", 1, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnRound(input),false);
-        public static readonly HardwareInfoFunction Round1 = new("round1", 1, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnRound1(input),false);
-        public static readonly HardwareInfoFunction Past = new("past", 2, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnPast(input),false);
-        public static readonly HardwareInfoFunction Alt = new("alt", 2, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnAlt(input),false);
+        public static readonly HardwareInfoFunction Round = new("round", 1, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnRound(input), false);
+        public static readonly HardwareInfoFunction Round1 = new("round1", 1, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnRound1(input), false);
+        public static readonly HardwareInfoFunction Past = new("past", 2, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnPast(input), false);
+        public static readonly HardwareInfoFunction Alt = new("alt", 2, (IEnumerable<IEnumerable<HardwareInfoEntry>> input) => FnAlt(input), false);
 
     }
 
@@ -347,6 +341,7 @@ namespace HWKit
             {
                 throw new HardwareInfoParseException("Unknown parse error", new HardwareInfoLineInfo(position, line, column, text));
             }
+            ExpectEnd(cursor);
             return result;
         }
         public static HardwareInfoExpression Read(TextReader reader, string source = "<stream>", long position = 0, int line = 1, int column = 1, int tabWidth = 4)
@@ -358,7 +353,18 @@ namespace HWKit
             {
                 throw new HardwareInfoParseException("Unknown parse error", new HardwareInfoLineInfo(position, line, column, source));
             }
+            ExpectEnd(cursor);
             return result;
+        }
+        // After a whole expression, only whitespace may follow. Without this, the rest
+        // of the input was silently ignored, so "avg(x) )" or "1 2" parsed.
+        private static void ExpectEnd(Cursor cursor)
+        {
+            cursor.SkipWhitespace();
+            if (cursor.Codepoint != -1)
+            {
+                throw new HardwareInfoParseException($"Unexpected {cursor.Text} after the end of the expression", Mark(cursor));
+            }
         }
         private static HardwareInfoLineInfo Mark(Cursor cursor)
         {
@@ -658,39 +664,38 @@ namespace HWKit
         {
             cursor.SkipWhitespace();
             var mark = Mark(cursor);
-            long num = 0; long frac = 0; long exp = 0;
-            var neg = false;
-            var expNeg = false;
+            // The state machine only decides where the literal ends and collects its
+            // text; float.Parse does the conversion. (It used to build the value by hand,
+            // which negated twice, so -5 was 5, and dropped leading zeros in the
+            // fraction, so 1.05 was 1.5.)
+            var text = new StringBuilder();
+            var digits = false; // at least one digit before the exponent
             int state = 0;
             while (state != -1 && cursor.Codepoint != -1)
             {
                 switch (state)
                 {
                     case 0:
-                        if (cursor.Codepoint == '-')
+                        if (cursor.Codepoint == '-' || cursor.Codepoint == '+')
                         {
-                            neg = true;
-                            state = 1;
-                            cursor.Advance();
-                        }
-                        else if (cursor.Codepoint == '+')
-                        {
+                            text.Append((char)cursor.Codepoint);
                             state = 1;
                             cursor.Advance();
                         }
                         else
                         {
                             Expecting(cursor, mark, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
-                            num = cursor.Codepoint - '0';
+                            text.Append((char)cursor.Codepoint);
+                            digits = true;
                             state = 1;
                             cursor.Advance();
                         }
                         break;
                     case 1:
-                        if (cursor.Codepoint < 128 && "0123456789".Contains((char)cursor.Codepoint))
+                        if (cursor.Codepoint >= '0' && cursor.Codepoint <= '9')
                         {
-                            num *= 10;
-                            num += cursor.Codepoint - '0';
+                            text.Append((char)cursor.Codepoint);
+                            digits = true;
                             cursor.Advance();
                         }
                         else
@@ -699,96 +704,81 @@ namespace HWKit
                         }
                         break;
                     case 2:
-                        if (cursor.Codepoint == -1) continue; // exit
                         if (cursor.Codepoint == '.')
                         {
+                            text.Append('.');
                             state = 3;
                             cursor.Advance();
                         }
-                        else if (cursor.Codepoint == 'E' || cursor.Codepoint == 'e')
+                        else if (digits && (cursor.Codepoint == 'E' || cursor.Codepoint == 'e'))
                         {
+                            text.Append('e');
                             state = 4;
                             cursor.Advance();
                         }
                         else
                         {
-                            if (cursor.Codepoint < 0 || cursor.Codepoint >= 128 || !"Ee.".Contains((char)cursor.Codepoint))
-                            {
-                                state = -1;
-                                continue; // exit
-                            }
+                            state = -1;
                         }
                         break;
                     case 3:
-                        if (cursor.Codepoint < 128 && "0123456789".Contains((char)cursor.Codepoint))
+                        if (cursor.Codepoint >= '0' && cursor.Codepoint <= '9')
                         {
-                            frac *= 10;
-                            frac += cursor.Codepoint - '0';
+                            text.Append((char)cursor.Codepoint);
+                            digits = true;
+                            cursor.Advance();
+                        }
+                        else if (digits && (cursor.Codepoint == 'E' || cursor.Codepoint == 'e'))
+                        {
+                            text.Append('e');
+                            state = 4;
                             cursor.Advance();
                         }
                         else
                         {
-                            if (cursor.Codepoint == 'E' || cursor.Codepoint == 'e')
-                            {
-                                state = 4;
-                                cursor.Advance();
-                            }
-                            else
-                            {
-                                state = -1;
-                                continue; // exit
-                            }
+                            state = -1;
                         }
                         break;
                     case 4:
-                        if (cursor.Codepoint == '-')
+                        if (cursor.Codepoint == '-' || cursor.Codepoint == '+')
                         {
-                            expNeg = true;
-                            state = 5;
-                            cursor.Advance();
-                        }
-                        else if (cursor.Codepoint == '+')
-                        {
+                            text.Append((char)cursor.Codepoint);
                             state = 5;
                             cursor.Advance();
                         }
                         else
                         {
                             Expecting(cursor, mark, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
-                            exp = cursor.Codepoint - '0';
-                            cursor.Advance();
+                            text.Append((char)cursor.Codepoint);
                             state = 5;
+                            cursor.Advance();
                         }
                         break;
                     case 5:
-                        if (cursor.Codepoint < 128 && "0123456789".Contains((char)cursor.Codepoint))
+                        if (cursor.Codepoint >= '0' && cursor.Codepoint <= '9')
                         {
-                            exp *= 10;
-                            exp += cursor.Codepoint - '0';
+                            text.Append((char)cursor.Codepoint);
                             cursor.Advance();
                         }
                         else
                         {
                             state = -1;
-                            continue; // exit
                         }
                         break;
                 }
             }
-            if (neg) { num = -num; }
-            float result = neg ? -num : num;
-            float tmp = frac;
-            while (tmp >= 1) { tmp /= 10; }
-            if (neg) tmp = -tmp;
-            result += tmp;
-            if (!expNeg)
+            if (!digits)
             {
-                result = (float)(result * Math.Pow(10, exp));
+                // a sign with no number after it, as in "- 5" or "-avg(x)": there's no
+                // unary minus on expressions. This used to parse as 0.
+                throw new HardwareInfoParseException("Expecting a number", mark);
             }
-            else
+            if (state == 4 || (state == 5 && !char.IsDigit(text[text.Length - 1])))
             {
-                result = (float)(result / Math.Pow(10, exp));
+                // "1e" or "1e-" at the end of the input
+                throw new HardwareInfoParseException("Expecting an exponent", mark);
             }
+            var result = float.Parse(text.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
             return new HardwareInfoLiteralExpression(result);
         }
         private static HardwareInfoExpression ParseModifier(Cursor cursor, HardwareInfoExpression expr)
@@ -1454,9 +1444,9 @@ namespace HWKit
             get
             {
                 if (Function.IsReducer) return true;
-                if (Children.Count>=Function.ParameterCount)
+                if (Children.Count >= Function.ParameterCount)
                 {
-                    if(Function.Name=="past")
+                    if (Function.Name == "past")
                     {
                         return false;
                     }
@@ -1494,11 +1484,11 @@ namespace HWKit
             }
             throw new ArgumentException($"The unit \"{unit}\" was not recognized", nameof(unit));
         }
-        
+
         public override IEnumerable<HardwareInfoEntry> Evaluate(HardwareInfoCollection hardwareInfo)
         {
             // we handle tracking separately here
-            if (Function.Name.Equals("past",StringComparison.Ordinal))
+            if (Function.Name.Equals("past", StringComparison.Ordinal))
             {
                 var period = Children[0].Evaluate(hardwareInfo).Single();
                 var ms = TimeUnitToMs(period.Value, period.Unit);
@@ -1506,13 +1496,15 @@ namespace HWKit
                 {
                     yield return new HardwareInfoEntry(() => value.Value, value.Unit, null);
                 }
-            } else if(Function.Name.Equals("alt",StringComparison.Ordinal))
+            }
+            else if (Function.Name.Equals("alt", StringComparison.Ordinal))
             {
                 var target = Children[0].Evaluate(hardwareInfo);
-                if(target.All(p=>float.IsNaN(p.Value))) { 
+                if (target.All(p => float.IsNaN(p.Value)))
+                {
                     target = Children[1].Evaluate(hardwareInfo);
                 }
-                foreach(var value in target)
+                foreach (var value in target)
                 {
                     yield return value;
                 }
