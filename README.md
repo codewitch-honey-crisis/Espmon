@@ -278,7 +278,8 @@ round(avg('^/.+/gpu/[0-9]+/load$'))
 
 ---
 
-# Developer notes
+# Developer notes 
+### (if you're not interested in the source code, you can skip this section)
 
 ## Layout
 
@@ -360,14 +361,3 @@ Two mechanisms work together:
 - **Revisions** (a safety net). Screens, devices and providers each have a revision, taken from one service-wide counter seeded from the clock. Each change request carries the revision the client last saw; a mismatch gets `ResultConflict` with the current state. `0` means "overwrite unconditionally"; the application's live saves use it, since they hold the lock.
 
 A device's `screen_index` is runtime state (it changes when someone presses the button on the device), so it isn't locked or revisioned; use `CmdSessionSetScreen`. Renaming or deleting a screen updates every device that lists it.
-
-## Bugs fixed in this version
-
-- Service: the pipe write loop called `Channel.Reader.Count`, which single-reader channels don't support. The loop died silently after the first response, so a client never got a second reply.
-- Espmon.Elevation: the started/installed checks had a misplaced `else`, so "is it started?" could answer for "is it installed?". It also stayed running, elevated, indefinitely, and its pipe allowed Everyone; it now serves one connection and exits, and the pipe allows only authenticated local users.
-- Application: renaming a device validated against the wrong list index.
-- Application: long labels and value suffixes overflowed their buffers in the screen preview.
-- Application: the screen preview went blank after its page was unloaded and shown again, because the native handle wasn't recreated.
-- Installer: reinstalling wiped the whole install folder, which would now include the data folder; it keeps `data` now.
-- Uninstaller: didn't remove the shortcuts the installer creates.
-- Removed dead code: the old `PipeClient`, `CollectionUtility`, and a stale README in the app project.
