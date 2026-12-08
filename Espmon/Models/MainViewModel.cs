@@ -313,6 +313,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     void NotifySessionProperties()
     {
+        // The panels' visibility also depends on whether a port is selected, which
+        // DevicePanelIndex doesn't track: going from no selection to a closed port
+        // leaves the index at 0, so its setter never raised these and the panel
+        // stayed hidden.
+        Notify(nameof(DevicePanel1Visibility));
+        Notify(nameof(DevicePanel2Visibility));
+        Notify(nameof(DevicePanel3Visibility));
         Notify(nameof(SelectedSessionScreenMetrics));
         Notify(nameof(ConnectVisibility));
         Notify(nameof(SessionScreenListVisibility));

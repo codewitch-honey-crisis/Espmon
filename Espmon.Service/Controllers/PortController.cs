@@ -405,6 +405,10 @@ public sealed class PortController : IDisposable
             session.ResendScreen(); // clears the screen
             NotifySessionChanged(session);
         }
+        foreach (var session in _sessions.Where(s => s.CandidateDevice == device))
+        {
+            session.CandidateDevice = null;
+        }
         return device;
     }
 
@@ -426,6 +430,18 @@ public sealed class PortController : IDisposable
         {
             device.SerialNumbers = [.. device.SerialNumbers, session.SerialNumber];
             CommitDevice(device, device.Name);
+        }
+        if (PortEntry.IsLocationBasedSerial(session.SerialNumber))
+        {
+            // A location-based serial names a USB port, and this device is the one in
+            // it now. Take it off every other device, so a port only ever points at the
+            // last device confirmed there and the lists don't keep growing.
+            foreach (var other in _devices)
+            {
+                if (other == device || !other.SerialNumbers.Contains(session.SerialNumber)) continue;
+                other.SerialNumbers = other.SerialNumbers.Where(s => s != session.SerialNumber).ToArray();
+                CommitDevice(other, other.Name);
+            }
         }
         return device;
     }
@@ -480,7 +496,24 @@ public sealed class PortController : IDisposable
         foreach (var port in ports.Values)
         {
             var device = _devices.Find(d => d.SerialNumbers.Contains(port.SerialNumber, StringComparer.OrdinalIgnoreCase));
-            var session = new SessionController(this, port.PortName, port.SerialNumber, device);
+            SessionController session;
+            if (port.IsLocationBased)
+            {
+                // The serial only says which USB port this is, so any board in the port
+                // matches. Remember the device as a candidate to connect to, but don't
+                // show it as that device until its MAC confirms it.
+                // With no candidate it may still be a known device in a new port, so a
+                // USB one gets a single try (see TryConnectSessions).
+                session = new SessionController(this, port.PortName, port.SerialNumber, null)
+                {
+                    CandidateDevice = device,
+                    CanProbe = device == null && port.IsUsb
+                };
+            }
+            else
+            {
+                session = new SessionController(this, port.PortName, port.SerialNumber, device);
+            }
             _sessions.Add(session);
             SessionChanged?.Invoke(session);
         }
@@ -571,7 +604,17 @@ public sealed class PortController : IDisposable
     {
         foreach (var session in _sessions)
         {
-            if (session.Device == null || session.Device.MacAddress.All(b => b == 0)) continue;
+            // Nothing answered last time; wait for an unplug, a flash or an explicit connect.
+            if (session.IdentFailed) continue;
+            var device = session.Device ?? session.CandidateDevice;
+            if (device == null || device.MacAddress.All(b => b == 0))
+            {
+                // Unknown port: only a USB port with a location-based serial gets one
+                // try, since it may be a known device in a new port. If nothing answers,
+                // IdentFailed stops further tries until it is unplugged.
+                if (!session.CanProbe || session.Probed) continue;
+                session.Probed = true;
+            }
             if (session.Status is SessionStatus.Closed or SessionStatus.RequiresFlash)
             {
                 try { session.Connect(); } catch { }

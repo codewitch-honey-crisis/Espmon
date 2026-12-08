@@ -35,6 +35,25 @@ public sealed class SessionController : IDisposable
     public string PortName { get; }
     public string SerialNumber { get; }
     public DeviceController? Device { get; internal set; }
+    /// <summary>
+    /// For a port with a location-based serial number: the device last seen in this
+    /// port. It is only a guess, used to decide whether to connect; <see cref="Device"/>
+    /// stays null until the device's MAC confirms who it is.
+    /// </summary>
+    public DeviceController? CandidateDevice { get; internal set; }
+    /// <summary>
+    /// Set when nothing answered the ident. The port is released and the session is not
+    /// reconnected automatically until it is unplugged (which makes a new session),
+    /// flashed, or connected explicitly.
+    /// </summary>
+    internal bool IdentFailed { get; private set; }
+    /// <summary>
+    /// A USB port with a location-based serial number that matched no device. It may
+    /// still be a known device plugged into a new port, so it gets one automatic try.
+    /// </summary>
+    internal bool CanProbe { get; init; }
+    /// <summary>Set once the automatic try for a <see cref="CanProbe"/> port has been made.</summary>
+    internal bool Probed { get; set; }
     public SessionStatus Status { get; private set; } = SessionStatus.Closed;
     public int ScreenIndex { get; private set; } = -1;
     public ScreenController? Screen { get; private set; }
@@ -95,6 +114,7 @@ public sealed class SessionController : IDisposable
             case SessionStatus.Closed:
             case SessionStatus.RequiresFlash:
                 if (_transport.IsOpen) _transport.Close();
+                IdentFailed = false;
                 _dataReady = false;
                 _needScreen = ScreenIndex;
                 _startIdentTicks = 0;
@@ -293,6 +313,7 @@ public sealed class SessionController : IDisposable
 
             var device = Parent.AttachDevice(this, MacAddress);
             Device = device;
+            CandidateDevice = null;
             _dataReady = false;
             if (Upgrade == FirmwareUpgrade.Required)
             {
@@ -317,8 +338,12 @@ public sealed class SessionController : IDisposable
             else
             {
                 // No (or incompatible) firmware answered. Leave it to the
-                // application to offer a flash.
+                // application to offer a flash. Release the port so it isn't
+                // held (or re-opened every second) for something that isn't ours,
+                // and so other tools can use it.
                 _needsFlash = true;
+                IdentFailed = true;
+                if (_transport.IsOpen) _transport.Close();
                 SetStatus(SessionStatus.RequiresFlash);
             }
         }
@@ -343,7 +368,9 @@ public sealed class SessionController : IDisposable
         ObjectDisposedException.ThrowIf(_isDisposed, this);
         if (IsBusyFlashing) throw new InvalidOperationException("The session is already flashing or resetting.");
 
-        var wasOpen = _transport.IsOpen;
+        // A session whose ident failed had its port released; still reconnect it
+        // afterwards, as the port would have been open before that change.
+        var wasOpen = _transport.IsOpen || IdentFailed;
         if (wasOpen)
         {
             progress?.Report(("Closing...", -1));
@@ -401,7 +428,9 @@ public sealed class SessionController : IDisposable
     {
         ObjectDisposedException.ThrowIf(_isDisposed, this);
         if (IsBusyFlashing) throw new InvalidOperationException("The session is already flashing or resetting.");
-        var wasOpen = _transport.IsOpen;
+        // A session whose ident failed had its port released; still reconnect it
+        // afterwards, as the port would have been open before that change.
+        var wasOpen = _transport.IsOpen || IdentFailed;
         if (wasOpen)
         {
             progress?.Report(("Closing...", -1));

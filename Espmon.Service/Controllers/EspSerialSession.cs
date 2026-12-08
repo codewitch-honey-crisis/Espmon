@@ -9,14 +9,28 @@ using System.Runtime.Versioning;
 namespace Espmon.Service;
 public sealed class PortEntry
 {
-    public PortEntry(string portName, string serialNumber)
+    public PortEntry(string portName, string serialNumber, string instanceId = "")
     {
         PortName = portName;
         SerialNumber = serialNumber;
+        InstanceId = instanceId;
     }
     public string PortName { get; }
     public string SerialNumber { get; }
+    /// <summary>The full device instance ID, e.g. "USB\VID_1A86&amp;PID_7523\5&amp;2CF64626&amp;0&amp;7".</summary>
+    public string InstanceId { get; }
+    /// <summary>True for ports on the USB bus (not Bluetooth, PCI, virtual and so on).</summary>
+    public bool IsUsb => InstanceId.StartsWith(@"USB\", StringComparison.OrdinalIgnoreCase);
+    /// <summary>True when Windows made the serial number up from the USB port (see <see cref="IsLocationBasedSerial"/>).</summary>
+    public bool IsLocationBased => IsLocationBasedSerial(SerialNumber);
 
+    /// <summary>
+    /// Bridges with no USB serial number (CH340/CH341 and the like) get an instance ID
+    /// built from the hub and port they are plugged into, e.g. "5&amp;2CF64626&amp;0&amp;7".
+    /// Real serial numbers never contain '&amp;'. A location-based ID only says which
+    /// port a device is in, not which device it is.
+    /// </summary>
+    public static bool IsLocationBasedSerial(string serialNumber) => serialNumber.Contains('&');
 }
 public sealed class FrameReceivedEventArgs : EventArgs
 {
@@ -257,7 +271,7 @@ internal partial class EspSerialSession : IDisposable
                     if (!portName.StartsWith("COM", StringComparison.OrdinalIgnoreCase))
                         continue;
 
-                    result.Add(new PortEntry(portName, serial));
+                    result.Add(new PortEntry(portName, serial, instanceId));
                 }
                 finally
                 {

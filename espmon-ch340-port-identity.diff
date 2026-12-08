@@ -1,0 +1,162 @@
+diff --git a/Espmon.Service/Controllers/EspSerialSession.cs b/Espmon.Service/Controllers/EspSerialSession.cs
+index a52931b..c9a0ec2 100644
+--- a/Espmon.Service/Controllers/EspSerialSession.cs
++++ b/Espmon.Service/Controllers/EspSerialSession.cs
+@@ -16,7 +16,16 @@ public sealed class PortEntry
+     }
+     public string PortName { get; }
+     public string SerialNumber { get; }
++    /// <summary>True when Windows made the serial number up from the USB port (see <see cref="IsLocationBasedSerial"/>).</summary>
++    public bool IsLocationBased => IsLocationBasedSerial(SerialNumber);
+ 
++    /// <summary>
++    /// Bridges with no USB serial number (CH340/CH341 and the like) get an instance ID
++    /// built from the hub and port they are plugged into, e.g. "5&amp;2CF64626&amp;0&amp;7".
++    /// Real serial numbers never contain '&amp;'. A location-based ID only says which
++    /// port a device is in, not which device it is.
++    /// </summary>
++    public static bool IsLocationBasedSerial(string serialNumber) => serialNumber.Contains('&');
+ }
+ public sealed class FrameReceivedEventArgs : EventArgs
+ {
+diff --git a/Espmon.Service/Controllers/PortController.cs b/Espmon.Service/Controllers/PortController.cs
+index 8eb8701..06f9568 100644
+--- a/Espmon.Service/Controllers/PortController.cs
++++ b/Espmon.Service/Controllers/PortController.cs
+@@ -405,6 +405,10 @@ public sealed class PortController : IDisposable
+             session.ResendScreen(); // clears the screen
+             NotifySessionChanged(session);
+         }
++        foreach (var session in _sessions.Where(s => s.CandidateDevice == device))
++        {
++            session.CandidateDevice = null;
++        }
+         return device;
+     }
+ 
+@@ -427,6 +431,18 @@ public sealed class PortController : IDisposable
+             device.SerialNumbers = [.. device.SerialNumbers, session.SerialNumber];
+             CommitDevice(device, device.Name);
+         }
++        if (PortEntry.IsLocationBasedSerial(session.SerialNumber))
++        {
++            // A location-based serial names a USB port, and this device is the one in
++            // it now. Take it off every other device, so a port only ever points at the
++            // last device confirmed there and the lists don't keep growing.
++            foreach (var other in _devices)
++            {
++                if (other == device || !other.SerialNumbers.Contains(session.SerialNumber)) continue;
++                other.SerialNumbers = other.SerialNumbers.Where(s => s != session.SerialNumber).ToArray();
++                CommitDevice(other, other.Name);
++            }
++        }
+         return device;
+     }
+ 
+@@ -480,7 +496,18 @@ public sealed class PortController : IDisposable
+         foreach (var port in ports.Values)
+         {
+             var device = _devices.Find(d => d.SerialNumbers.Contains(port.SerialNumber, StringComparer.OrdinalIgnoreCase));
+-            var session = new SessionController(this, port.PortName, port.SerialNumber, device);
++            SessionController session;
++            if (port.IsLocationBased)
++            {
++                // The serial only says which USB port this is, so any board in the port
++                // matches. Remember the device as a candidate to connect to, but don't
++                // show it as that device until its MAC confirms it.
++                session = new SessionController(this, port.PortName, port.SerialNumber, null) { CandidateDevice = device };
++            }
++            else
++            {
++                session = new SessionController(this, port.PortName, port.SerialNumber, device);
++            }
+             _sessions.Add(session);
+             SessionChanged?.Invoke(session);
+         }
+@@ -571,7 +598,10 @@ public sealed class PortController : IDisposable
+     {
+         foreach (var session in _sessions)
+         {
+-            if (session.Device == null || session.Device.MacAddress.All(b => b == 0)) continue;
++            // Nothing answered last time; wait for an unplug, a flash or an explicit connect.
++            if (session.IdentFailed) continue;
++            var device = session.Device ?? session.CandidateDevice;
++            if (device == null || device.MacAddress.All(b => b == 0)) continue;
+             if (session.Status is SessionStatus.Closed or SessionStatus.RequiresFlash)
+             {
+                 try { session.Connect(); } catch { }
+diff --git a/Espmon.Service/Controllers/SessionController.cs b/Espmon.Service/Controllers/SessionController.cs
+index 9f932e3..f52bf4f 100644
+--- a/Espmon.Service/Controllers/SessionController.cs
++++ b/Espmon.Service/Controllers/SessionController.cs
+@@ -35,6 +35,18 @@ public sealed class SessionController : IDisposable
+     public string PortName { get; }
+     public string SerialNumber { get; }
+     public DeviceController? Device { get; internal set; }
++    /// <summary>
++    /// For a port with a location-based serial number: the device last seen in this
++    /// port. It is only a guess, used to decide whether to connect; <see cref="Device"/>
++    /// stays null until the device's MAC confirms who it is.
++    /// </summary>
++    public DeviceController? CandidateDevice { get; internal set; }
++    /// <summary>
++    /// Set when nothing answered the ident. The port is released and the session is not
++    /// reconnected automatically until it is unplugged (which makes a new session),
++    /// flashed, or connected explicitly.
++    /// </summary>
++    internal bool IdentFailed { get; private set; }
+     public SessionStatus Status { get; private set; } = SessionStatus.Closed;
+     public int ScreenIndex { get; private set; } = -1;
+     public ScreenController? Screen { get; private set; }
+@@ -95,6 +107,7 @@ public sealed class SessionController : IDisposable
+             case SessionStatus.Closed:
+             case SessionStatus.RequiresFlash:
+                 if (_transport.IsOpen) _transport.Close();
++                IdentFailed = false;
+                 _dataReady = false;
+                 _needScreen = ScreenIndex;
+                 _startIdentTicks = 0;
+@@ -293,6 +306,7 @@ public sealed class SessionController : IDisposable
+ 
+             var device = Parent.AttachDevice(this, MacAddress);
+             Device = device;
++            CandidateDevice = null;
+             _dataReady = false;
+             if (Upgrade == FirmwareUpgrade.Required)
+             {
+@@ -317,8 +331,12 @@ public sealed class SessionController : IDisposable
+             else
+             {
+                 // No (or incompatible) firmware answered. Leave it to the
+-                // application to offer a flash.
++                // application to offer a flash. Release the port so it isn't
++                // held (or re-opened every second) for something that isn't ours,
++                // and so other tools can use it.
+                 _needsFlash = true;
++                IdentFailed = true;
++                if (_transport.IsOpen) _transport.Close();
+                 SetStatus(SessionStatus.RequiresFlash);
+             }
+         }
+@@ -343,7 +361,9 @@ public sealed class SessionController : IDisposable
+         ObjectDisposedException.ThrowIf(_isDisposed, this);
+         if (IsBusyFlashing) throw new InvalidOperationException("The session is already flashing or resetting.");
+ 
+-        var wasOpen = _transport.IsOpen;
++        // A session whose ident failed had its port released; still reconnect it
++        // afterwards, as the port would have been open before that change.
++        var wasOpen = _transport.IsOpen || IdentFailed;
+         if (wasOpen)
+         {
+             progress?.Report(("Closing...", -1));
+@@ -401,7 +421,9 @@ public sealed class SessionController : IDisposable
+     {
+         ObjectDisposedException.ThrowIf(_isDisposed, this);
+         if (IsBusyFlashing) throw new InvalidOperationException("The session is already flashing or resetting.");
+-        var wasOpen = _transport.IsOpen;
++        // A session whose ident failed had its port released; still reconnect it
++        // afterwards, as the port would have been open before that change.
++        var wasOpen = _transport.IsOpen || IdentFailed;
+         if (wasOpen)
+         {
+             progress?.Report(("Closing...", -1));
