@@ -944,6 +944,8 @@ class espmon {
         m_top.value2.old_value = -1;
         m_bottom.value1.old_value = -1;
         m_bottom.value2.old_value = -1;
+        m_top.text[0] = '\0';
+        m_bottom.text[0] = '\0';
         m_screen.unregister_controls();
         int section_height_divisor = m_has_graph ? 4 : 2;
         m_screen.background_color(color_t::black);
