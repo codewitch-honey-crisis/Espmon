@@ -8,11 +8,12 @@ using System.Threading;
 
 namespace HWKit
 {
-    // Single native hardware provider covering /cpu, /ram, and /disk. Replaces the
+    // Single native hardware provider covering /cpu, /ram, /disk, and /net (the network
+    // half lives in Win32Provider.Net.cs). Replaces the
     // separate CimCpuProvider / CimRamProvider / CimDiskProvider. No CIM/WMI.
     //
-    // One background sampler serves CPU and disk; each domain parks on its own idle
-    // timer, so accessing one doesn't force refreshes of the other. RAM is read inline
+    // One background sampler serves CPU, disk, and network; each domain parks on its own
+    // idle timer, so accessing one doesn't force refreshes of the others. RAM is read inline
     // (GlobalMemoryStatusEx is sub-microsecond) and needs no worker.
     //
     // Metric conventions:
@@ -50,12 +51,14 @@ namespace HWKit
         int[]? _procToPackage;   // logical processor -> package index (group 0 only)
 
         // Disk state
-        PhysicalDiskInfo[]? _disks;
+        PhysicalDiskInfo[]? _disks;     // one per published slot; swapped under _gate
+        DiskSlot[]? _diskSlots;         // worker-thread only: identity + I/O counter history
+        int _systemDiskSlot = -1;       // slot holding the Windows volume, set at Start
 
         protected override string GetDisplayName() => "Windows Native Hardware Provider";
         protected override string GetIdentifier() => "win32";
         protected override string GetDescription()
-            => "Provides CPU, RAM, and disk metrics via native Win32/NT APIs";
+            => "Provides CPU, RAM, disk, and network metrics via native Win32/NT APIs";
         protected override HardwareInfoProviderStatus GetState()
             => _started ? HardwareInfoProviderStatus.Started : HardwareInfoProviderStatus.Stopped;
 
@@ -484,6 +487,19 @@ namespace HWKit
         // ========================================================================
         class PhysicalDiskInfo
         {
+            // False when the drive that owned this slot at Start can't be found; every
+            // value then reads NaN rather than showing some other drive's numbers.
+            public bool Present { get; set; } = true;
+            // Throughput in MB/s (1024*1024, same scale as the disk sizes), operations
+            // per second, and active time %. NaN until two samples exist.
+            public float ReadRate { get; set; } = float.NaN;
+            public float WriteRate { get; set; } = float.NaN;
+            public float ReadOps { get; set; } = float.NaN;
+            public float WriteOps { get; set; } = float.NaN;
+            public float Active { get; set; } = float.NaN;
+            // Highest ReadRate / WriteRate seen since Start.
+            public float ReadPeak { get; set; } = float.NaN;
+            public float WritePeak { get; set; } = float.NaN;
             public ulong Size { get; set; }
             public ushort? HealthStatus { get; set; }
             public ushort? MediaType { get; set; }
@@ -500,6 +516,8 @@ namespace HWKit
 
         sealed class DiskAccessor
         {
+            // Pass as the index to follow whichever slot holds the system drive.
+            public const int SystemSlot = -2;
             readonly Win32Provider _owner;
             readonly int _index;
             public DiskAccessor(Win32Provider owner, int index)
@@ -524,9 +542,11 @@ namespace HWKit
                 lock (_owner._gate)
                 {
                     var entries = _owner._disks;
-                    if (entries == null || _index < 0 || _index >= entries.Length)
+                    int index = _index == SystemSlot ? _owner._systemDiskSlot : _index;
+                    if (entries == null || index < 0 || index >= entries.Length)
                         return float.NaN;
-                    try { return selector(entries[_index]); } catch { return float.NaN; }
+                    if (!entries[index].Present) return float.NaN;
+                    try { return selector(entries[index]); } catch { return float.NaN; }
                 }
             }
             public float Load => Read(d => // used %
@@ -545,8 +565,15 @@ namespace HWKit
             public float Health => Read(d => ValueOrNaN(d.HealthStatus));
             public float Type => Read(d => ValueOrNaN(d.MediaType));
             public float Size => Read(d => ValueOrZero(d.Size) / (1024.0f * 1024.0f));
-            public float PhysicalSectorSize => Read(d => ValueOrZero(d.PhysicalSectorSize) / (1024.0f * 1024.0f));
-            public float LogicalSectorSize => Read(d => ValueOrZero(d.LogicalSectorSize) / (1024.0f * 1024.0f));
+            public float PhysicalSectorSize => Read(d => ValueOrNaN(d.PhysicalSectorSize)); // bytes
+            public float LogicalSectorSize => Read(d => ValueOrNaN(d.LogicalSectorSize)); // bytes
+            public float ReadRate => Read(d => d.ReadRate);
+            public float WriteRate => Read(d => d.WriteRate);
+            public float ReadOps => Read(d => d.ReadOps);
+            public float WriteOps => Read(d => d.WriteOps);
+            public float Active => Read(d => d.Active);
+            public float ReadPeak => Read(d => d.ReadPeak);
+            public float WritePeak => Read(d => d.WritePeak);
         }
 
         sealed class VolumeAccessor
@@ -717,6 +744,72 @@ namespace HWKit
             return true;
         }
 
+        const uint IOCTL_DISK_PERFORMANCE = 0x00070020; // FILE_ANY_ACCESS, so the 0-access handle works
+        const int StorageDeviceProperty = 0;
+
+        // Cumulative counters from the partition manager (DISK_PERFORMANCE). All times
+        // are 100ns units. Requires disk performance counters to be enabled, which is
+        // the default on Windows 8 and later ("diskperf -y" if not).
+        private struct DiskPerf
+        {
+            public long BytesRead;
+            public long BytesWritten;
+            public long IdleTime;
+            public long QueryTime;
+            public uint ReadCount;
+            public uint WriteCount;
+        }
+
+        static unsafe bool TryGetDiskPerformance(SafeFileHandle h, out DiskPerf perf)
+        {
+            perf = default;
+            // DISK_PERFORMANCE is 88 bytes; read by offset like the other descriptors here.
+            byte* buf = stackalloc byte[128];
+            uint ret;
+            bool ok = DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, null, 0, buf, 128, &ret, IntPtr.Zero);
+            if (!ok || ret < 64) return false;
+            perf.BytesRead = *(long*)(buf + 0);
+            perf.BytesWritten = *(long*)(buf + 8);
+            // ReadTime @16, WriteTime @24 unused
+            perf.IdleTime = *(long*)(buf + 32);
+            perf.ReadCount = *(uint*)(buf + 40);
+            perf.WriteCount = *(uint*)(buf + 44);
+            // QueueDepth @48, SplitCount @52
+            perf.QueryTime = *(long*)(buf + 56);
+            return true;
+        }
+
+        static unsafe string ReadDescriptorString(byte* buf, uint length, uint offset)
+        {
+            if (offset == 0 || offset >= length) return "";
+            int end = (int)offset;
+            while (end < length && buf[end] != 0) end++;
+            return System.Text.Encoding.ASCII.GetString(buf + offset, end - (int)offset).Trim();
+        }
+
+        // Vendor|product|serial from STORAGE_DEVICE_DESCRIPTOR. Used only to recognise
+        // the same drive across refreshes, never published.
+        static unsafe bool TryGetIdentity(SafeFileHandle h, out string identity)
+        {
+            identity = "";
+            var q = new STORAGE_PROPERTY_QUERY
+            {
+                PropertyId = StorageDeviceProperty,
+                QueryType = PropertyStandardQuery
+            };
+            const uint cap = 1024;
+            byte* buf = stackalloc byte[(int)cap];
+            uint ret;
+            bool ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
+                &q, (uint)sizeof(STORAGE_PROPERTY_QUERY), buf, cap, &ret, IntPtr.Zero);
+            if (!ok || ret < 28) return false;
+            string vendor = ReadDescriptorString(buf, ret, *(uint*)(buf + 12));
+            string product = ReadDescriptorString(buf, ret, *(uint*)(buf + 16));
+            string serial = ReadDescriptorString(buf, ret, *(uint*)(buf + 24));
+            identity = $"{vendor}|{product}|{serial}";
+            return true;
+        }
+
         static unsafe uint[] GetVolumeDiskNumbers(string volumeGuidPath)
         {
             string dev = volumeGuidPath.TrimEnd('\\');
@@ -740,6 +833,24 @@ namespace HWKit
         }
 
         static unsafe string ReadVolumeName(char* buf) => new string(buf);
+
+        [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool GetVolumeNameForVolumeMountPointW(
+            string lpszVolumeMountPoint, char* lpszVolumeName, uint cchBufferLength);
+
+        // PhysicalDrive number holding the Windows volume (its first extent), or null.
+        static unsafe uint? GetSystemDiskNumber()
+        {
+            string? root = System.IO.Path.GetPathRoot(Environment.SystemDirectory);
+            if (string.IsNullOrEmpty(root)) return null;
+            if (!root.EndsWith('\\')) root += "\\";
+            const int cap = 260;
+            char* buf = stackalloc char[cap];
+            if (!GetVolumeNameForVolumeMountPointW(root, buf, cap)) return null;
+            var numbers = GetVolumeDiskNumbers(new string(buf));
+            return numbers.Length > 0 ? numbers[0] : null;
+        }
 
         private struct VolumeRec
         {
@@ -794,11 +905,71 @@ namespace HWKit
             return vols;
         }
 
-        void RunDiskQuery()
+        // A published /disk/{i} slot. Slots are fixed at Start, in PhysicalDriveN order.
+        // Each refresh matches the drives currently present back to their slots by
+        // identity, so a slot keeps following its own drive even if Windows renumbers
+        // PhysicalDriveN after a removable drive comes or goes, and a slot whose drive
+        // has disappeared reads NaN instead of quietly showing a different drive.
+        sealed class DiskSlot
+        {
+            public string Identity = "";
+            public uint DiskNumber;
+            public bool HasPrev;
+            public DiskPerf Prev;
+            public float ReadPeak = float.NaN;
+            public float WritePeak = float.NaN;
+        }
+
+        const float BytesPerMB = 1024f * 1024f;
+        // Samples shorter than this don't feed the peaks: the 120ms seed sample at Start
+        // would otherwise record short bursts that a 1s sample can never reach.
+        const long MinPeakIntervalTicks = 5_000_000; // 500ms in 100ns units
+
+        static float MaxOrNaN(float peak, float value)
+            => float.IsNaN(peak) ? value : (float.IsNaN(value) ? peak : Math.Max(peak, value));
+
+        static void ApplyPerf(DiskSlot slot, PhysicalDiskInfo info, bool hasPerf, in DiskPerf cur)
+        {
+            if (!hasPerf)
+            {
+                slot.HasPrev = false;
+                return;
+            }
+            if (slot.HasPrev)
+            {
+                var prev = slot.Prev;
+                long dt = cur.QueryTime - prev.QueryTime;
+                long dRead = cur.BytesRead - prev.BytesRead;
+                long dWrite = cur.BytesWritten - prev.BytesWritten;
+                // A counter going backwards means the device was reset; skip one sample.
+                if (dt > 0 && dRead >= 0 && dWrite >= 0)
+                {
+                    double sec = dt / 10_000_000.0;
+                    info.ReadRate = (float)(dRead / sec / BytesPerMB);
+                    info.WriteRate = (float)(dWrite / sec / BytesPerMB);
+                    info.ReadOps = (float)(unchecked(cur.ReadCount - prev.ReadCount) / sec);
+                    info.WriteOps = (float)(unchecked(cur.WriteCount - prev.WriteCount) / sec);
+                    double idle = (double)(cur.IdleTime - prev.IdleTime) / dt;
+                    info.Active = (float)Math.Clamp(100.0 * (1.0 - idle), 0.0, 100.0);
+                    if (dt >= MinPeakIntervalTicks)
+                    {
+                        slot.ReadPeak = MaxOrNaN(slot.ReadPeak, info.ReadRate);
+                        slot.WritePeak = MaxOrNaN(slot.WritePeak, info.WriteRate);
+                    }
+                }
+            }
+            slot.Prev = cur;
+            slot.HasPrev = true;
+        }
+
+        void RunDiskQuery(bool initial = false)
         {
             var volumes = EnumerateVolumes();
 
             var result = new List<PhysicalDiskInfo>();
+            var numbers = new List<uint>();
+            var identities = new List<string>();
+            var perfs = new List<(bool Ok, DiskPerf Perf)>();
             var diskNumberToIndex = new Dictionary<uint, int>();
 
             for (uint n = 0; n < MAX_PHYSICAL_DRIVE; n++)
@@ -820,8 +991,16 @@ namespace HWKit
                 if (TryGetHealth(h, out var health))
                     info.HealthStatus = health;
 
+                // Size is part of the identity so drives with no serial number (some
+                // USB bridges) still have a fair chance of being told apart.
+                TryGetIdentity(h, out var identity);
+                bool perfOk = TryGetDiskPerformance(h, out var perf);
+
                 diskNumberToIndex[n] = result.Count;
                 result.Add(info);
+                numbers.Add(n);
+                identities.Add($"{identity}|{info.Size}");
+                perfs.Add((perfOk, perf));
             }
 
             foreach (var vr in volumes)
@@ -837,7 +1016,64 @@ namespace HWKit
                 }
             }
 
-            var arr = result.ToArray();
+            DiskSlot[]? slots;
+            if (initial)
+            {
+                slots = new DiskSlot[result.Count];
+                for (int i = 0; i < slots.Length; i++)
+                    slots[i] = new DiskSlot { Identity = identities[i], DiskNumber = numbers[i] };
+                _diskSlots = slots;
+
+                int systemSlot = -1;
+                uint? systemDisk = null;
+                try { systemDisk = GetSystemDiskNumber(); } catch { }
+                if (systemDisk != null)
+                    systemSlot = numbers.IndexOf(systemDisk.Value);
+                lock (_gate) { _systemDiskSlot = systemSlot; }
+            }
+            else
+            {
+                slots = _diskSlots;
+                if (slots == null) return;
+            }
+
+            // Match each slot to a drive found this pass: same identity at the same
+            // PhysicalDrive number first, then same identity anywhere.
+            var arr = new PhysicalDiskInfo[slots.Length];
+            var claimed = new bool[result.Count];
+            for (int s = 0; s < slots.Length; s++)
+            {
+                var slot = slots[s];
+                int match = -1;
+                for (int f = 0; f < result.Count && match < 0; f++)
+                    if (!claimed[f] && numbers[f] == slot.DiskNumber && identities[f] == slot.Identity)
+                        match = f;
+                for (int f = 0; f < result.Count && match < 0; f++)
+                    if (!claimed[f] && identities[f] == slot.Identity)
+                        match = f;
+
+                if (match < 0)
+                {
+                    slot.HasPrev = false;
+                    arr[s] = new PhysicalDiskInfo { Present = false };
+                    continue;
+                }
+                claimed[match] = true;
+
+                if (slot.DiskNumber != numbers[match])
+                {
+                    // Counters belong to the old device object; start the delta over.
+                    slot.DiskNumber = numbers[match];
+                    slot.HasPrev = false;
+                }
+
+                var info = result[match];
+                ApplyPerf(slot, info, perfs[match].Ok, perfs[match].Perf);
+                info.ReadPeak = slot.ReadPeak;
+                info.WritePeak = slot.WritePeak;
+                arr[s] = info;
+            }
+
             lock (_gate) { _disks = arr; }
         }
 
@@ -854,10 +1090,12 @@ namespace HWKit
                     long now = Environment.TickCount64;
                     bool cpuActive = now - Volatile.Read(ref _cpuLastAccess) < IdleMs;
                     bool diskActive = now - Volatile.Read(ref _diskLastAccess) < IdleMs;
-                    if (!cpuActive && !diskActive) break; // park
+                    bool netActive = now - Volatile.Read(ref _netLastAccess) < IdleMs;
+                    if (!cpuActive && !diskActive && !netActive) break; // park
 
                     if (cpuActive) { try { RunCpuSample(); } catch { } }
                     if (diskActive) { try { RunDiskQuery(); } catch { } }
+                    if (netActive) { try { RunNetSample(); } catch { } }
 
                     if (_stop.Wait(1000)) break;
                 }
@@ -871,17 +1109,21 @@ namespace HWKit
             _stop.Reset();
             _started = true;
 
-            // CPU: baseline + second sample after a short interval so load is real at once.
+            // CPU and disk: baseline, then a second sample after a short interval so
+            // load and disk rates are real at once. The initial disk pass also fixes
+            // the set of published disk slots.
             SeedCpuStatic();
+            RunDiskQuery(initial: true);
+            try { RunNetSample(initial: true); } catch { }
             Thread.Sleep(SeedIntervalMs);
             RunCpuSample();
-
-            // Disk: initial enumeration.
             RunDiskQuery();
+            try { RunNetSample(); } catch { }
 
             // No accessor activity yet -> stay parked until something reads.
             Volatile.Write(ref _cpuLastAccess, 0);
             Volatile.Write(ref _diskLastAccess, 0);
+            Volatile.Write(ref _netLastAccess, 0);
 
             // ---- publish CPU ----
             var cpuSnapshot = _cpuEntries;
@@ -930,15 +1172,14 @@ namespace HWKit
             var disks = _disks;
             if (disks != null)
             {
+                // /disk/system mirrors the slot holding the Windows volume. It isn't
+                // numeric, so the '/disk/[0-9]+/' patterns never count it twice.
+                if (_systemDiskSlot >= 0)
+                    PublishDisk("system", new DiskAccessor(this, DiskAccessor.SystemSlot));
+
                 for (int i = 0; i < disks.Length; i++)
                 {
-                    var acc = new DiskAccessor(this, i);
-                    Publish($"/disk/{i}/health", "STAT", new Func<float>(() => acc.Health));
-                    Publish($"/disk/{i}/type", "", new Func<float>(() => acc.Type));
-                    Publish($"/disk/{i}/load", "%", new Func<float>(() => acc.Load));
-                    Publish($"/disk/{i}/total", "MB", new Func<float>(() => acc.Size));
-                    Publish($"/disk/{i}/sector_size", "bytes", new Func<float>(() => acc.PhysicalSectorSize));
-                    Publish($"/disk/{i}/logical_sector_size", "bytes", new Func<float>(() => acc.LogicalSectorSize));
+                    PublishDisk(i.ToString(System.Globalization.CultureInfo.InvariantCulture), new DiskAccessor(this, i));
 
                     var vols = disks[i].Volumes;
                     for (int j = 0; j < vols.Length; j++)
@@ -952,8 +1193,29 @@ namespace HWKit
                 }
             }
 
+            // ---- publish NET ----
+            PublishNet();
+
             _worker = new Thread(Worker) { IsBackground = true, Name = "win32_hw_refresh" };
             _worker.Start();
+        }
+
+        void PublishDisk(string name, DiskAccessor acc)
+        {
+            string b = $"/disk/{name}";
+            Publish($"{b}/health", "STAT", new Func<float>(() => acc.Health));
+            Publish($"{b}/type", "", new Func<float>(() => acc.Type));
+            Publish($"{b}/load", "%", new Func<float>(() => acc.Load));
+            Publish($"{b}/total", "MB", new Func<float>(() => acc.Size));
+            Publish($"{b}/sector_size", "bytes", new Func<float>(() => acc.PhysicalSectorSize));
+            Publish($"{b}/logical_sector_size", "bytes", new Func<float>(() => acc.LogicalSectorSize));
+            Publish($"{b}/read", "MB/s", new Func<float>(() => acc.ReadRate));
+            Publish($"{b}/write", "MB/s", new Func<float>(() => acc.WriteRate));
+            Publish($"{b}/read/peak", "MB/s", new Func<float>(() => acc.ReadPeak));
+            Publish($"{b}/write/peak", "MB/s", new Func<float>(() => acc.WritePeak));
+            Publish($"{b}/reads", "/s", new Func<float>(() => acc.ReadOps));
+            Publish($"{b}/writes", "/s", new Func<float>(() => acc.WriteOps));
+            Publish($"{b}/active", "%", new Func<float>(() => acc.Active));
         }
 
         protected override void OnStop()
@@ -972,7 +1234,10 @@ namespace HWKit
                 _prevPerf = null;
                 _procToPackage = null;
                 _disks = null;
+                _systemDiskSlot = -1;
             }
+            _diskSlots = null;
+            ClearNet();
         }
 
         private static readonly object _allThreadClocksKey = new object();
@@ -1095,6 +1360,88 @@ namespace HWKit
                 D("Disk","Fullest disk",
                   "Retrieves the load of the most heavily used physical disk as a percentage",
                   "max('^/win32/disk/[0-9]+/load$')"),
+
+                // ---- DISK: activity ----
+                D("Disk activity","Disk read rates",
+                  "Retrieves the rate data is being read from each physical disk in MB/s",
+                  "'^/win32/disk/[0-9]+/read$'"),
+                D("Disk activity","Disk write rates",
+                  "Retrieves the rate data is being written to each physical disk in MB/s",
+                  "'^/win32/disk/[0-9]+/write$'"),
+                D("Disk activity","Peak disk read rates",
+                  "Retrieves the highest read rate seen on each physical disk since the provider started, in MB/s",
+                  "'^/win32/disk/[0-9]+/read/peak$'"),
+                D("Disk activity","Peak disk write rates",
+                  "Retrieves the highest write rate seen on each physical disk since the provider started, in MB/s",
+                  "'^/win32/disk/[0-9]+/write/peak$'"),
+                D("Disk activity","Disk read operations",
+                  "Retrieves the read operations per second on each physical disk",
+                  "'^/win32/disk/[0-9]+/reads$'"),
+                D("Disk activity","Disk write operations",
+                  "Retrieves the write operations per second on each physical disk",
+                  "'^/win32/disk/[0-9]+/writes$'"),
+                D("Disk activity","Disk active time",
+                  "Retrieves the proportion of time each physical disk was busy as a percentage",
+                  "'^/win32/disk/[0-9]+/active$'"),
+                D("Disk activity","Busiest disk",
+                  "Retrieves the active time of the busiest physical disk as a percentage",
+                  "max('^/win32/disk/[0-9]+/active$')"),
+                D("Disk activity","System disk read rate",
+                  "Retrieves the rate data is being read from the disk holding Windows in MB/s",
+                  "/win32/disk/system/read"),
+                D("Disk activity","System disk write rate",
+                  "Retrieves the rate data is being written to the disk holding Windows in MB/s",
+                  "/win32/disk/system/write"),
+                D("Disk activity","Total disk read rate",
+                  "Retrieves the combined read rate across all physical disks in MB/s",
+                  "sum('^/win32/disk/[0-9]+/read$')"),
+                D("Disk activity","Total disk write rate",
+                  "Retrieves the combined write rate across all physical disks in MB/s",
+                  "sum('^/win32/disk/[0-9]+/write$')"),
+
+                // ---- NET ----
+                D("Network","Download rate",
+                  "Retrieves the download rate of the adapter carrying the default route in Mb/s",
+                  "/win32/net/default/down"),
+                D("Network","Upload rate",
+                  "Retrieves the upload rate of the adapter carrying the default route in Mb/s",
+                  "/win32/net/default/up"),
+                D("Network","Download link speed",
+                  "Retrieves the negotiated receive speed of the adapter carrying the default route in Mb/s",
+                  "/win32/net/default/down/max"),
+                D("Network","Upload link speed",
+                  "Retrieves the negotiated transmit speed of the adapter carrying the default route in Mb/s",
+                  "/win32/net/default/up/max"),
+                D("Network","Peak download rate",
+                  "Retrieves the highest download rate seen on the default route since the provider started, in Mb/s",
+                  "/win32/net/default/down/peak"),
+                D("Network","Peak upload rate",
+                  "Retrieves the highest upload rate seen on the default route since the provider started, in Mb/s",
+                  "/win32/net/default/up/peak"),
+                D("Network","Wired download rate",
+                  "Retrieves the download rate of the first connected wired adapter in Mb/s",
+                  "/win32/net/wired/down"),
+                D("Network","Wired upload rate",
+                  "Retrieves the upload rate of the first connected wired adapter in Mb/s",
+                  "/win32/net/wired/up"),
+                D("Network","Wireless download rate",
+                  "Retrieves the download rate of the first connected wireless adapter in Mb/s",
+                  "/win32/net/wireless/down"),
+                D("Network","Wireless upload rate",
+                  "Retrieves the upload rate of the first connected wireless adapter in Mb/s",
+                  "/win32/net/wireless/up"),
+                D("Network","Adapter download rates",
+                  "Retrieves the download rate of every physical adapter in Mb/s",
+                  "'^/win32/net/(?!default/|wired/|wireless/)[^/]+/down$'"),
+                D("Network","Adapter upload rates",
+                  "Retrieves the upload rate of every physical adapter in Mb/s",
+                  "'^/win32/net/(?!default/|wired/|wireless/)[^/]+/up$'"),
+                D("Network","Total download rate",
+                  "Retrieves the combined download rate across all physical adapters in Mb/s",
+                  "sum('^/win32/net/(?!default/|wired/|wireless/)[^/]+/down$')"),
+                D("Network","Total upload rate",
+                  "Retrieves the combined upload rate across all physical adapters in Mb/s",
+                  "sum('^/win32/net/(?!default/|wired/|wireless/)[^/]+/up$')"),
 
                 // ---- DISK: volumes ----
                 D("Volume","Volume capacities",

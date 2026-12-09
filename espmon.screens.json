@@ -151,5 +151,42 @@
                 }
             }
         }
+    },
+    {
+        "name": "Traffic",
+        "definition": {
+            "top": {
+                "label": "Net Up/Dn",
+                "color": "deep-sky-blue",
+                "value1": {
+                    "value": "round1(/win32/net/default/up)",
+                    "max": "max(/win32/net/default/up/peak | 1)",
+                    "min": 0,
+                    "color": "#4FC3F7"
+                },
+                "value2": {
+                    "value": "round1(/win32/net/default/down)",
+                    "max": "max(/win32/net/default/down/peak | 1)",
+                    "min": 0,
+                    "color": "#66BB6A"
+                }
+            },
+            "bottom": {
+                "label": "Disk R/W",
+                "color": "orange",
+                "value1": {
+                    "value": "round1(/win32/disk/system/read)",
+                    "max": "max(/win32/disk/system/read/peak | 1)",
+                    "min": 0,
+                    "color": "#FFB74D"
+                },
+                "value2": {
+                    "value": "round1(/win32/disk/system/write)",
+                    "max": "max(/win32/disk/system/write/peak | 1)",
+                    "min": 0,
+                    "color": "#E57373"
+                }
+            }
+        }
     }
 ]

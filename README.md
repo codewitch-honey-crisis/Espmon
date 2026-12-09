@@ -1,6 +1,6 @@
 # Espmon 5
 
-This is a fully programmable hardware monitor application that can display things like frame rates, and CPU temperatures (if CoreTemp is installed) or other hardware metrics on attached/supported ESP32s.
+This is a fully programmable hardware monitor application that can display things like frame rates, CPU temperatures (if CoreTemp is installed), disk and network throughput, or other hardware metrics on attached/supported ESP32s.
 
 It currently supports windows 10/11 on the PC side. In terms of ESP32 kits, the following are supported:
 

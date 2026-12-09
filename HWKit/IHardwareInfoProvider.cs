@@ -22,7 +22,9 @@
         {
             Provider = provider;
             InternalPath = internalPath;
-            Path = $"{Provider.Identifier}{InternalPath}";
+            // Must match HardwareInfoProviderPublishedEventArgs.Path exactly (leading '/'),
+            // or HardwareInfoCollection can't find the entry to revoke.
+            Path = $"/{Provider.Identifier}{InternalPath}";
         }
         public IHardwareInfoProvider Provider { get; }
         public string InternalPath { get; }
