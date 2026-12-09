@@ -4,7 +4,7 @@ This is a fully programmable hardware monitor application that can display thing
 
 It currently supports windows 10/11 on the PC side. In terms of ESP32 kits, the following are supported:
 
-- Makerfabs/Matouch ESP Parellel Display models in 3.5, 4 and 4.3 inch models
+- Makerfabs/Matouch ESP Parellel Display models in 3.5, 4 and 4.3, and (1024x600 UHD) 7 inch models
 - Lilygo "TTGO" T1 Display v1.1 
 - Cheap Yellow Display 2432S028
 - M5 Stack Core2
