@@ -1,4 +1,43 @@
-﻿[
+[
+    {
+        "name": "CoreTemp",
+        "definition": {
+            "top": {
+                "label": "CPU",
+                "color": "#4BE64E",
+                "value1": {
+                    "value": "round(avg('^/coretemp/cpu/[0-9]+/core/[0-9]+/load$'))",
+                    "max": 100,
+                    "min": 0,
+                    "color": "#3D8047"
+                },
+                "value2": {
+                    "value": "round(max('^/coretemp/cpu/[0-9]+/core/[0-9]+/temperature$'))",
+                    "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), 5GHz)",
+                    "min": 0,
+                    "color": "#FF1F87",
+                    "has_gradient": true
+                }
+            },
+            "bottom": {
+                "label": "GPU",
+                "color": "#FFA68E",
+                "value1": {
+                    "value": "round(avg('^/.+/gpu/[0-9]+/load$'))",
+                    "max": 100,
+                    "min": 0,
+                    "color": "#41F1FF"
+                },
+                "value2": {
+                    "value": "round(max('^/.+/gpu/[0-9]+/temperature$'))",
+                    "max": 90,
+                    "min": 0,
+                    "color": "#805077",
+                    "has_gradient": true
+                }
+            }
+        }
+    },
     {
         "name": "Default",
         "definition": {
@@ -9,13 +48,13 @@
                     "value": "alt(round(avg('^/coretemp/cpu/[0-9]+/core/[0-9]+/load$')), round(avg('^/win32/cpu/[0-9]+/thread/[0-9]+/load$')))",
                     "max": 100,
                     "min": 0,
-                    "color": "green"
+                    "color": "#078012"
                 },
                 "value2": {
                     "value": "alt(round(max('^/coretemp/cpu/[0-9]+/core/[0-9]+/temperature$')), (round1(avg('^/win32/cpu/[0-9]+/thread/[0-9]+/clock$') / 1000))GHz)",
                     "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), 5GHz)",
                     "min": 0,
-                    "color": "orange",
+                    "color": "#FFAA47",
                     "has_gradient": true
                 }
             },
@@ -59,7 +98,7 @@
             },
             "bottom": {
                 "label": "Min/Max",
-                "color": "light-sea-green",
+                "color": "#025FB2",
                 "value1": {
                     "value": "round1(/dxgi/maxrender)",
                     "max": 1000,
@@ -185,6 +224,43 @@
                     "max": "max(/win32/disk/system/write/peak | 1)",
                     "min": 0,
                     "color": "#E57373"
+                }
+            }
+        }
+    },
+    {
+        "name": "Network",
+        "definition": {
+            "top": {
+                "label": "peak/down",
+                "color": "#4F51E6",
+                "value1": {
+                    "value": "/win32/net/default/down",
+                    "max": "/win32/net/default/down/max",
+                    "min": 0,
+                    "color": "#34BFBC"
+                },
+                "value2": {
+                    "value": "/win32/net/default/down/peak",
+                    "max": "/win32/net/default/down/max",
+                    "min": 0,
+                    "color": "#2FA2FF"
+                }
+            },
+            "bottom": {
+                "label": "peak/up",
+                "color": "light-salmon",
+                "value1": {
+                    "value": "/win32/net/default/up",
+                    "max": "/win32/net/default/up/max",
+                    "min": 0,
+                    "color": "#5E0616"
+                },
+                "value2": {
+                    "value": "/win32/net/default/up/peak",
+                    "max": 90,
+                    "min": 0,
+                    "color": "#BF2666"
                 }
             }
         }
