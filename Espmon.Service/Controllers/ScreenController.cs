@@ -46,6 +46,14 @@ public sealed class ScreenController
 
     public ScreenData GetData() => new() { Top = Top.GetData(), Bottom = Bottom.GetData() };
 
+    /// <summary>
+    /// The units of the four values, in wire order, as of the last <see cref="GetData"/>.
+    /// These become the suffixes in <see cref="GetFormat"/>; compare two of these to
+    /// tell whether a device's unit labels have gone stale.
+    /// </summary>
+    internal (string, string, string, string) GetUnits() =>
+        (Top.Value1.Unit, Top.Value2.Unit, Bottom.Value1.Unit, Bottom.Value2.Unit);
+
     // ---- JSON ------------------------------------------------------------
 
     public static ScreenController FromJson(PortController parent, string name, JsonObject json)
@@ -186,20 +194,22 @@ public sealed class ScreenValueController
 
     PortController Port => Parent.Parent.Parent;
 
-    /// <summary>The unit of the current value, falling back to the expression's base unit.</summary>
-    public string Unit
-    {
-        get
-        {
-            var unit = Port.EvaluateFirstUnit(ValueExpression);
-            return string.IsNullOrEmpty(unit) ? Port.GetUnit(ValueExpression) : unit;
-        }
-    }
+    string? _sampledUnit;
+
+    /// <summary>
+    /// The unit of the current value, falling back to the expression's base unit.
+    /// After a <see cref="Sample"/> this is the unit of the sampled value, which can
+    /// change from sample to sample (e.g. when alt() switches to its other operand).
+    /// </summary>
+    public string Unit => _sampledUnit ?? ResolveUnit(Port.EvaluateFirstUnit(ValueExpression));
+
+    string ResolveUnit(string unit) => string.IsNullOrEmpty(unit) ? Port.GetUnit(ValueExpression) : unit;
 
     /// <summary>Evaluates value, min and max once each and returns (value, scaled).</summary>
     public ScreenValue Sample()
     {
-        var value = Port.EvaluateFirstValue(ValueExpression);
+        var (value, unit) = Port.EvaluateFirst(ValueExpression);
+        _sampledUnit = ResolveUnit(unit);
         var min = Port.EvaluateFirstValue(MinExpression);
         var max = Port.EvaluateFirstValue(MaxExpression);
         return new ScreenValue { Value = value, Scaled = (value - min) / (max - min) };

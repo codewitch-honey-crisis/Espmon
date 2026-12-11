@@ -27,6 +27,8 @@ public sealed class SessionController : IDisposable
     int _identRetries;
     int _needScreen = -1;
     bool _dataReady;
+    // The value units the device was last sent as the screen's suffixes.
+    (string, string, string, string)? _sentUnits;
     bool _needsFlash;
     RequestIdent _ident;
     bool _isDisposed;
@@ -182,6 +184,7 @@ public sealed class SessionController : IDisposable
     void SendScreen()
     {
         _dataReady = false;
+        _sentUnits = null;
         if (_transport.IsOpen)
         {
             TrySend(Command.CmdClear, []);
@@ -189,13 +192,48 @@ public sealed class SessionController : IDisposable
         Parent.NotifySessionClear(this);
         if (Screen == null) return;
         var format = Screen.GetFormat(ScreenIndex);
-        var packet = ToDevice(format);
-        Span<byte> tmp = stackalloc byte[ResponseScreen.StructMaxSize];
-        if (packet.TryWrite(tmp, out var written) && TrySend(Command.CmdScreen, tmp[..written]))
+        if (WriteScreen(format))
         {
             _dataReady = false;
         }
+        _sentUnits = Screen.GetUnits();
         Parent.NotifySessionScreen(this, format);
+    }
+
+    /// <summary>
+    /// Firmware 4.1 and later apply a CMD_SCREEN for the screen already showing in place
+    /// when no CMD_CLEAR came first: only what changed repaints, and the graph keeps its history.
+    /// Older firmware resets every value label to "---" instead, so it gets a full resend.
+    /// </summary>
+    bool SupportsInPlaceScreenUpdate => VersionMajor > 4 || (VersionMajor == 4 && VersionMinor >= 1);
+
+    /// <summary>
+    /// The unit labels are part of the screen, not the data, but a value's unit can change
+    /// from sample to sample (alt() switching operands, say). Call after sampling: if any
+    /// unit changed, resends the screen so the device relabels (and re-lays out) its units.
+    /// Returns false if the screen had to be resent from scratch and data should wait.
+    /// </summary>
+    bool SyncUnits(ScreenController screen)
+    {
+        var units = screen.GetUnits();
+        if (_sentUnits is { } sent && sent == units) return true;
+        if (!SupportsInPlaceScreenUpdate)
+        {
+            SendScreen();
+            return false;
+        }
+        var format = screen.GetFormat(ScreenIndex);
+        WriteScreen(format); // no CMD_CLEAR: the device updates in place
+        _sentUnits = units;
+        Parent.NotifySessionScreen(this, format);
+        return true;
+    }
+
+    bool WriteScreen(ScreenFormat format)
+    {
+        var packet = ToDevice(format);
+        Span<byte> tmp = stackalloc byte[ResponseScreen.StructMaxSize];
+        return packet.TryWrite(tmp, out var written) && TrySend(Command.CmdScreen, tmp[..written]);
     }
 
     void SendData()
@@ -203,6 +241,7 @@ public sealed class SessionController : IDisposable
         var screen = Screen;
         if (screen == null) return;
         var data = screen.GetData();
+        if (!SyncUnits(screen)) return;
         var packet = ToDevice(data);
         Span<byte> tmp = stackalloc byte[ResponseData.StructMaxSize];
         if (packet.TryWrite(tmp, out var written) && TrySend(Command.CmdData, tmp[..written]))

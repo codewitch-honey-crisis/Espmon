@@ -146,6 +146,21 @@ public sealed class PortController : IDisposable
         catch { return string.Empty; }
     }
 
+    /// <summary>
+    /// Evaluates once and returns the first entry's value and unit together, so the
+    /// unit always belongs to the value (alt() can switch sources between evaluations).
+    /// NaN and "" if the query fails or yields nothing.
+    /// </summary>
+    public (float Value, string Unit) EvaluateFirst(HardwareInfoExpression expression)
+    {
+        try
+        {
+            var entry = expression.Evaluate(_hardwareInfo).FirstOrDefault(HardwareInfoEntry.Empty);
+            return (entry.Value, entry.Unit);
+        }
+        catch { return (float.NaN, string.Empty); }
+    }
+
     // ---- providers ----------------------------------------------------------
 
     void LoadProviders()

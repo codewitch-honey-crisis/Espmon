@@ -892,12 +892,17 @@ class espmon {
     bool m_is_monochrome;
     bool m_is_screen_populated;
     bool m_is_connected;
+    // Set when the next CMD_SCREEN must be applied as a brand new screen
+    // (after a clear, a reconnect or a layout change). Otherwise a CMD_SCREEN
+    // for the current index is an in-place update: only what changed repaints.
+    bool m_screen_needs_full;
     gfx::size16 m_display_size;
     screen_t m_screen;
     screen_t m_disconnected_screen;
     typedef struct {
         char value_buffer[16];
         float old_value;
+        bool has_value;  // a data packet has been shown since the last clear
         char suffix_buffer[12];
         bar_t bar;
         size_t index;
@@ -940,10 +945,19 @@ class espmon {
         m_disconnected_screen.register_control(m_disconnected_label);
     }
     void init_screen() {
+        m_screen_needs_full = true;
         m_top.value1.old_value = -1;
+        m_top.value1.has_value = false;
+        m_top.value1.suffix_buffer[0] = '\0';
         m_top.value2.old_value = -1;
+        m_top.value2.has_value = false;
+        m_top.value2.suffix_buffer[0] = '\0';
         m_bottom.value1.old_value = -1;
+        m_bottom.value1.has_value = false;
+        m_bottom.value1.suffix_buffer[0] = '\0';
         m_bottom.value2.old_value = -1;
+        m_bottom.value2.has_value = false;
+        m_bottom.value2.suffix_buffer[0] = '\0';
         m_top.text[0] = '\0';
         m_bottom.text[0] = '\0';
         m_screen.unregister_controls();
@@ -1199,27 +1213,57 @@ class espmon {
         }
         return result;
     }
-    void set_screen_value_entry(value_entry_t& entry, size_t index, bool vert, const response_screen_value_entry_t& rentry) {
+    // Writes the value label's text: the number, plus the unit when the unit
+    // is shown inline (horizontal) rather than in the vertical suffix label.
+    void format_value_label(value_entry_t& entry, float value) {
+        format_float(value, entry.value_buffer, sizeof(entry.value_buffer));
+        if (!entry.vsuffix.visible()) {
+            size_t len = strlen(entry.value_buffer);
+            strncpy(entry.value_buffer + len, entry.suffix_buffer, sizeof(entry.value_buffer) - len - 1);
+            entry.value_buffer[sizeof(entry.value_buffer) - 1] = '\0';
+        }
+        entry.label.text(entry.value_buffer);
+    }
+    // Applies one value's unit, color and unit placement.
+    // full: a brand new screen; resets the value and lays everything out.
+    // !full: an in-place update (e.g. alt() switched sources and the unit
+    //   changed); only controls whose state actually changes are touched, so
+    //   only they invalidate and repaint.
+    void set_screen_value_entry(value_entry_t& entry, size_t index, bool vert, const response_screen_value_entry_t& rentry, bool full) {
+        const bool suffix_changed = 0 != strncmp(entry.suffix_buffer, rentry.suffix, sizeof(entry.suffix_buffer) - 1);
+        const bool vert_changed = vert != entry.vsuffix.visible();
         entry.index = index;
-        entry.bar.value(0);
-        entry.label.text("---");
-        strncpy(entry.suffix_buffer, rentry.suffix, sizeof(entry.suffix_buffer));
-        if (vert) {
+        if (suffix_changed) {
+            strncpy(entry.suffix_buffer, rentry.suffix, sizeof(entry.suffix_buffer) - 1);
+            entry.suffix_buffer[sizeof(entry.suffix_buffer) - 1] = '\0';
+        }
+        if (full) {
+            entry.bar.value(0);
+            entry.label.text("---");
+            entry.has_value = false;  // so the next data packet rewrites the label
+        }
+        if (full || vert_changed) {
             gfx::srect16 b = entry.label.bounds();
             gfx::srect16 bv = entry.vsuffix.bounds();
-            entry.label.bounds(gfx::srect16(b.x1, b.y1, bv.x1 - 2, b.y2));
-            entry.vsuffix.visible(true);
+            if (vert) {
+                entry.label.bounds(gfx::srect16(b.x1, b.y1, bv.x1 - 2, b.y2));
+                entry.vsuffix.visible(true);
+            } else {
+                entry.label.bounds(gfx::srect16(b.x1, b.y1, bv.x2 - 2, b.y2));
+                entry.vsuffix.text("");
+                entry.vsuffix.visible(false);
+            }
+        }
+        if (vert && (full || vert_changed || suffix_changed)) {
             entry.vsuffix.text(entry.suffix_buffer);
-        } else {
-            gfx::srect16 b = entry.label.bounds();
-            gfx::srect16 bv = entry.vsuffix.bounds();
-            entry.label.bounds(gfx::srect16(b.x1, b.y1, bv.x2 - 2, b.y2));
-            entry.vsuffix.text("");
-            entry.vsuffix.visible(false);
+        }
+        if (!full && entry.has_value && (suffix_changed || vert_changed)) {
+            // the inline unit (or its absence) is part of the value text
+            format_value_label(entry, entry.old_value);
         }
         auto col = to_color(rentry.color);
-        entry.bar.color(col);
-        if (m_has_graph) {
+        entry.bar.color(col);  // bar setters only invalidate on change
+        if (m_has_graph && (full || m_graph.get_line(entry.index) != col)) {
             m_graph.set_line(entry.index, col);
         }
         if (!m_is_monochrome) {
@@ -1228,11 +1272,28 @@ class espmon {
             entry.bar.back_color(uix_color_t::black);
         }
     }
-    void set_gradients(const response_screen_t& rscr) {
-        m_top.value1.bar.is_gradient((rscr.header.flags & (1 << 0)));
-        m_top.value2.bar.is_gradient((rscr.header.flags & (1 << 1)));
-        m_bottom.value1.bar.is_gradient((rscr.header.flags & (1 << 2)));
-        m_bottom.value2.bar.is_gradient((rscr.header.flags & (1 << 3)));
+    // Applies one value from a data packet.
+    void set_value_entry_data(value_entry_t& entry, size_t index, const response_value_t& data) {
+        float v = data.scaled;
+        if (isnan(v)) {
+            v = 0.f;
+        }
+        if (m_has_graph) {
+            m_graph.add_data(index, v);
+        }
+        if (!entry.has_value || roundf(data.value * 1000) != roundf(entry.old_value * 1000)) {
+            format_value_label(entry, data.value);
+        }
+        entry.old_value = data.value;
+        entry.has_value = true;
+        entry.bar.value(v);
+        entry.bar.invalidate();
+    }
+    void set_gradients(uint8_t flags) {
+        m_top.value1.bar.is_gradient((flags & (1 << 0)));
+        m_top.value2.bar.is_gradient((flags & (1 << 1)));
+        m_bottom.value1.bar.is_gradient((flags & (1 << 2)));
+        m_bottom.value2.bar.is_gradient((flags & (1 << 3)));
     }
     void set_screen_entry(screen_entry_t& entry, const response_screen_entry_t& rentry) {
         if (0 != strcmp(entry.text, rentry.label)) {
@@ -1252,6 +1313,7 @@ class espmon {
         m_has_graph = true;
         m_is_monochrome = false;
         m_is_screen_populated = false;
+        m_screen_needs_full = true;
         m_screen_index = -1;
         m_allocator = allocator;
         m_deallocator = deallocator;
@@ -1335,16 +1397,22 @@ class espmon {
     void clear_data() {
         m_graph.clear_data();
         m_top.value1.old_value = -1;
+        m_top.value1.has_value = false;
         m_top.value1.bar.clear();
         m_top.value2.old_value = -1;
+        m_top.value2.has_value = false;
         m_top.value2.bar.clear();
         m_bottom.value1.old_value = -1;
+        m_bottom.value1.has_value = false;
         m_bottom.value1.bar.clear();
         m_bottom.value2.old_value = -1;
+        m_bottom.value2.has_value = false;
         m_bottom.value2.bar.clear();
+        // The host clears before every new screen, so the next CMD_SCREEN is
+        // a new screen even if its index matches the current one.
+        m_screen_needs_full = true;
     }
     void accept_packet(command_t cmd, const response_t& resp, bool refresh = true) {
-        float v;
         if (!m_is_connected) {
             m_display.active_screen(m_screen);
             m_is_connected = true;
@@ -1353,15 +1421,22 @@ class espmon {
             }
             m_is_screen_populated = false;
         }
-        if (cmd == CMD_SCREEN) {  // new screen
+        if (cmd == CMD_SCREEN) {
             const response_screen_t& scr = resp.screen;
-
+            // A CMD_SCREEN for the screen already showing, with no clear in
+            // between, is an update (the host resends it when a value's unit
+            // changes, e.g. when alt() switches sources). Apply it in place so
+            // only the affected controls repaint and the bars/graph keep their data.
+            const bool full = m_screen_needs_full || !m_is_screen_populated || scr.header.index != m_screen_index;
             m_screen_index = scr.header.index;
             uint8_t flags = scr.header.flags;
             if (m_is_monochrome) {
                 flags &= 0xF0;  // turn off gradients for monochrome displays
             }
 
+            // Units are shown vertically beside the value when any unit is
+            // longer than vlen characters; then every unit longer than one
+            // character goes vertical. One unit changing can flip them all.
             static const size_t vlen = 2;
             bool is_vert;
             size_t vert[] = {
@@ -1370,106 +1445,35 @@ class espmon {
                 utf8_len(scr.bottom.value1.suffix),
                 utf8_len(scr.bottom.value2.suffix)};
             is_vert = (vert[0] > vlen) || (vert[1] > vlen) || (vert[2] > vlen) || (vert[3] > vlen);
-            m_screen_index = scr.header.index;
 
             set_screen_entry(m_top, scr.top);
-            set_screen_value_entry(m_top.value1, 0, is_vert && (vert[0] > 1), scr.top.value1);
-            set_screen_value_entry(m_top.value2, 1, is_vert && (vert[1] > 1), scr.top.value2);
+            set_screen_value_entry(m_top.value1, 0, is_vert && (vert[0] > 1), scr.top.value1, full);
+            set_screen_value_entry(m_top.value2, 1, is_vert && (vert[1] > 1), scr.top.value2, full);
 
             set_screen_entry(m_bottom, scr.bottom);
-            set_screen_value_entry(m_bottom.value1, 2, is_vert && (vert[2] > 1), scr.bottom.value1);
-            set_screen_value_entry(m_bottom.value2, 3, is_vert && (vert[3] > 1), scr.bottom.value2);
+            set_screen_value_entry(m_bottom.value1, 2, is_vert && (vert[2] > 1), scr.bottom.value1, full);
+            set_screen_value_entry(m_bottom.value2, 3, is_vert && (vert[3] > 1), scr.bottom.value2, full);
 
-            set_gradients(scr);
-            if (!m_is_screen_populated) {
-                clear_data();
+            set_gradients(flags);
+            if (full) {
+                if (!m_is_screen_populated) {
+                    clear_data();
+                }
+                m_is_screen_populated = true;
+                m_screen.validate_all();
+                m_screen.invalidate();
             }
-            m_is_screen_populated = true;
-
-            m_graph.set_line(0, to_color(scr.top.value1.color));
-            m_graph.set_line(1, to_color(scr.top.value2.color));
-            m_graph.set_line(2, to_color(scr.bottom.value1.color));
-            m_graph.set_line(3, to_color(scr.bottom.value2.color));
-            m_screen.validate_all();
-            m_screen.invalidate();
+            m_screen_needs_full = false;
             if (refresh) {
                 refresh_display();
             }
         }
         if (cmd == CMD_DATA) {  // screen data
             const response_data_t& data = resp.data;
-            v = data.top.value1.scaled;
-            if (isnan(v)) {
-                v = 0.f;
-            }
-            if (m_has_graph) {
-                m_graph.add_data(0, v);
-            }
-            if (roundf(data.top.value1.value * 1000) != roundf(m_top.value1.old_value * 1000)) {
-                format_float(data.top.value1.value, m_top.value1.value_buffer, sizeof(m_top.value1.value_buffer));
-                if (!m_top.value1.vsuffix.visible()) {
-                    size_t len = strlen(m_top.value1.value_buffer);
-                    strncpy(m_top.value1.value_buffer + len, m_top.value1.suffix_buffer, sizeof(m_top.value1.value_buffer) - len);
-                }
-                m_top.value1.label.text(m_top.value1.value_buffer);
-            }
-            m_top.value1.old_value = data.top.value1.value;
-            m_top.value1.bar.value(v);
-            m_top.value1.bar.invalidate();
-            v = data.top.value2.scaled;
-            if (isnan(v)) {
-                v = 0.f;
-            }
-            if (m_has_graph) {
-                m_graph.add_data(1, v);
-            }
-            if (roundf(data.top.value2.value * 1000) != roundf(m_top.value2.old_value * 1000)) {
-                format_float(data.top.value2.value, m_top.value2.value_buffer, sizeof(m_top.value2.value_buffer));
-                if (!m_top.value2.vsuffix.visible()) {
-                    size_t len = strlen(m_top.value2.value_buffer);
-                    strncpy(m_top.value2.value_buffer + len, m_top.value2.suffix_buffer, sizeof(m_top.value2.value_buffer) - len);
-                }
-                m_top.value2.label.text(m_top.value2.value_buffer);
-            }
-            m_top.value2.old_value = data.top.value2.value;
-            m_top.value2.bar.value(v);
-            m_top.value2.bar.invalidate();
-            v = data.bottom.value1.scaled;
-            if (isnan(v)) {
-                v = 0.f;
-            }
-            if (m_has_graph) {
-                m_graph.add_data(2, v);
-            }
-            if (roundf(data.bottom.value1.value * 1000) != roundf(m_bottom.value1.old_value * 1000)) {
-                format_float(data.bottom.value1.value, m_bottom.value1.value_buffer, sizeof(m_bottom.value1.value_buffer));
-                if (!m_bottom.value1.vsuffix.visible()) {
-                    size_t len = strlen(m_bottom.value1.value_buffer);
-                    strncpy(m_bottom.value1.value_buffer + len, m_bottom.value1.suffix_buffer, sizeof(m_bottom.value1.value_buffer) - len);
-                }
-                m_bottom.value1.label.text(m_bottom.value1.value_buffer);
-            }
-            m_bottom.value1.old_value = data.bottom.value1.value;
-            m_bottom.value1.bar.value(v);
-            m_bottom.value1.bar.invalidate();
-            v = data.bottom.value2.scaled;
-            if (isnan(v)) {
-                v = 0.f;
-            }
-            if (m_has_graph) {
-                m_graph.add_data(3, v);
-            }
-            if (roundf(data.bottom.value2.value * 1000) != roundf(m_bottom.value2.old_value * 1000)) {
-                format_float(data.bottom.value2.value, m_bottom.value2.value_buffer, sizeof(m_bottom.value2.value_buffer));
-                if (!m_bottom.value2.vsuffix.visible()) {
-                    size_t len = strlen(m_bottom.value2.value_buffer);
-                    strncpy(m_bottom.value2.value_buffer + len, m_bottom.value2.suffix_buffer, sizeof(m_bottom.value2.value_buffer) - len);
-                }
-                m_bottom.value2.label.text(m_bottom.value2.value_buffer);
-            }
-            m_bottom.value2.old_value = data.bottom.value2.value;
-            m_bottom.value2.bar.value(v);
-            m_bottom.value2.bar.invalidate();
+            set_value_entry_data(m_top.value1, 0, data.top.value1);
+            set_value_entry_data(m_top.value2, 1, data.top.value2);
+            set_value_entry_data(m_bottom.value1, 2, data.bottom.value1);
+            set_value_entry_data(m_bottom.value2, 3, data.bottom.value2);
             if (refresh) {
                 refresh_display();
             }

@@ -1,7 +1,5 @@
-# Build artifacts
-boards/*/build/
-boards/*/sdkconfig
-boards/*/sdkconfig.old
+# Per-board projects, generated from boards.json by build_all.ps1, and their build output
+boards/
 
 # Generated firmware
 firmware/

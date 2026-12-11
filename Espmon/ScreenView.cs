@@ -117,7 +117,16 @@ public partial class ScreenView : Canvas
     /// <summary>Shows a screen layout: what a device is sent when its screen changes.</summary>
     public void ShowScreen(ScreenFormat format)
     {
+        // The same screen again without a Clear() in between is an in-place update
+        // (e.g. a value's unit changed): like a device, the renderer repaints only
+        // what changed and the graph keeps its history.
+        bool inPlace = _screenInitialized && _format is { } shown && shown.Index == format.Index;
         _format = format;
+        if (inPlace)
+        {
+            UpdateScreen();
+            return;
+        }
         _screenInitialized = false;
         _requiresClear = true;
         RefreshScreen();
@@ -208,7 +217,22 @@ public partial class ScreenView : Canvas
         if (_screenInitialized || _format == null) return;
         if (_handle == IntPtr.Zero || !EnsureBitmap() || _bitmap == null)
             return;
-        Abi.ClearData(_handle);
+        Abi.ClearData(_handle); // also tells the renderer the next screen is a new one
+        RenderScreen();
+        _screenInitialized = true;
+    }
+
+    /// <summary>Sends the current format to the renderer without clearing it first.</summary>
+    private void UpdateScreen()
+    {
+        if (_format == null || _handle == IntPtr.Zero || !EnsureBitmap() || _bitmap == null)
+            return;
+        RenderScreen();
+    }
+
+    private void RenderScreen()
+    {
+        if (_bitmap == null) return;
         BuildResponseScreen();
 
         uint bufferBytes = (uint)(_bitmap.PixelWidth * _bitmap.PixelHeight * 4);
@@ -240,7 +264,6 @@ public partial class ScreenView : Canvas
         }
 
         _bitmap.Invalidate();
-        _screenInitialized = true;
     }
 
     private void RefreshValues()

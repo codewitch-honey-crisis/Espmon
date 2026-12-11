@@ -167,11 +167,13 @@ sealed class RequestHandler
                         var screen = string.IsNullOrWhiteSpace(req.Json)
                             ? _port.GetScreen(req.Name)
                             : GetDraft(client, req.Name, req.Json);
+                        // Sample first: the format's units come from the sampled values.
+                        var data = screen.GetData();
                         return One(cmd, id, new ScreenEvaluateResponse
                         {
                             Status = ServiceFrame.Ok,
                             Format = screen.GetFormat(0),
-                            Data = screen.GetData()
+                            Data = data
                         });
                     }
 

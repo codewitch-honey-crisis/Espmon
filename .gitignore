@@ -367,13 +367,9 @@ FodyWeavers.xsd
 /Espmon.zip
 /Installer.exe
 
-# ESP-IDF per-board output (rebuilt by build-esp32.ps1)
-espmon-esp32/boards/*/build/
-espmon-esp32/boards/*/managed_components/
-espmon-esp32/boards/*/sdkconfig
-espmon-esp32/boards/*/sdkconfig.old
-espmon-esp32/boards/*/dependencies.lock
-espmon-esp32/boards/*/main/idf_component.yml
+# ESP-IDF per-board projects: generated from espmon-esp32/boards.json by
+# espmon-esp32/build_all.ps1 (run by build-esp32.ps1), along with their build output
+espmon-esp32/boards/
 
 # Loose per-board binaries before build-esp32.ps1 zips them
 firmware/*/

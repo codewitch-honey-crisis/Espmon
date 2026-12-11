@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 #define ESPMON_VERSION_MAJOR 4
-#define ESPMON_VERSION_MINOR 0
+#define ESPMON_VERSION_MINOR 1
 // all packet structs are preceded on the wire by a 1 byte command
 typedef enum {
     CMD_NONE,
