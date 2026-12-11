@@ -313,6 +313,10 @@ buffers_gen_cs12.py               htcw_buffers C# generator
 
 ## Building
 
+To build the solution, you need Visual Studio 2026 with C# and C++ workloads installed. You also need Python on your PATH and ESP-IDF 5.x installed.
+
+In order to build the complete solution, you simply need to publish the Installer project. That will build everything else as needed, and create the Installer.exe and a zip file with all the other binaries.
+
 - `Espmon.Service` runs `Protocol/generate.py` before each build (python on the PATH). The generated files are checked in, so `-p:SkipProtocolGeneration=true` builds without python.
 - `Espmon.Service` also runs `build-esp32.ps1`, which rebuilds the firmware only when `espmon-esp32` or `common` changed (that needs ESP-IDF). `-p:SkipFirmwareBuild=true` uses what's already in `firmware/`; `-p:FirmwareDir=<path>` embeds firmware from elsewhere. The checked-in `firmware/` matches the current sources, so you only need ESP-IDF if you change them.
 
