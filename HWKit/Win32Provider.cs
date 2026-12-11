@@ -83,7 +83,9 @@ namespace HWKit
         // that package's total elapsed CPU time.
         private struct CpuEntry
         {
-            public float MaxFrequency;
+            public float MaxFrequency;     // rated base clock (no turbo)
+            public float RatedBoost;       // CPUID 0x16 max frequency, NaN if unavailable
+            public float PeakFrequency;    // highest effective clock observed on a busy thread
             public float Load;             // busy % == Privileged + User
             public float Idle;
             public float Privileged;      // kernel time with idle removed
@@ -91,11 +93,16 @@ namespace HWKit
             public float Dpc;              // subset of Privileged
             public float Interrupt;        // subset of Privileged
             public float InterruptRate;    // interrupts/sec
-            public CpuEntry(float maxFrequency)
+            public CpuEntry(float maxFrequency, float ratedBoost)
             {
                 MaxFrequency = maxFrequency;
+                RatedBoost = ratedBoost;
+                PeakFrequency = float.NaN;
                 Load = Idle = Privileged = User = Dpc = Interrupt = InterruptRate = float.NaN;
             }
+            // Never below base, the rated boost, or anything we've actually seen.
+            public readonly float BoostFrequency
+                => MaxIgnoringNaN(MaxIgnoringNaN(MaxFrequency, RatedBoost), PeakFrequency);
         }
 
         private struct CpuCoreEntry
@@ -165,6 +172,7 @@ namespace HWKit
                 }
             }
             public float MaxFrequency => Read(e => e.MaxFrequency);
+            public float BoostFrequency => Read(e => e.BoostFrequency);
             public float Load => Read(e => e.Load);
             public float Idle => Read(e => e.Idle);
             public float Privileged => Read(e => e.Privileged);
@@ -267,6 +275,7 @@ namespace HWKit
 
             var packages = CpuTopology.GetPackages();
             var power = ReadPowerInfo(_procCount);
+            float ratedBoost = ReadCpuidMaxMhz(_procCount);
 
             var cpuEntries = new CpuEntry[packages.Count];
             for (int pi = 0; pi < packages.Count; pi++)
@@ -274,8 +283,11 @@ namespace HWKit
                 int firstProc = FirstProcessorOf(packages[pi]);
                 float maxMhz = (firstProc >= 0 && firstProc < power.Length)
                     ? power[firstProc].MaxMhz : float.NaN;
-                cpuEntries[pi] = new CpuEntry(maxMhz);
+                cpuEntries[pi] = new CpuEntry(maxMhz, ratedBoost);
             }
+
+            // Baseline for the turbo-aware effective clock (rate counter).
+            OpenClockCounters();
 
             // Map each logical processor to its package. Group 0 only, matching the
             // scope of both FirstProcessorOf and SystemProcessorPerformanceInformation.
@@ -298,6 +310,7 @@ namespace HWKit
         {
             int n = _procCount;
             var power = ReadPowerInfo(n);
+            var perfPct = ReadProcessorPerformance(n);   // null -> fall back to CurrentMhz
             var prev = _prevPerf;
             var map = _procToPackage;
 
@@ -317,6 +330,8 @@ namespace HWKit
             var aIntr = new long[pkgCount];
             var aCount = new long[pkgCount];
             var aTotal = new long[pkgCount];
+            var aPeak = new float[pkgCount];
+            Array.Fill(aPeak, float.NaN);
 
             for (int p = 0; p < count; p++)
             {
@@ -324,7 +339,7 @@ namespace HWKit
                 {
                     CpuIndex = (map != null && p < map.Length) ? map[p] : 0,
                     ThreadIndex = p,
-                    Frequency = (p < power.Length) ? power[p].CurrentMhz : float.NaN,
+                    Frequency = EffectiveMhz(p, power, perfPct),
                     Load = float.NaN,
                     Idle = float.NaN,
                     Privileged = float.NaN,
@@ -370,6 +385,13 @@ namespace HWKit
                         aIntr[k] += dIntr;
                         aCount[k] += dCount;
                         aTotal[k] += total;
+
+                        // Peak tracking: only from threads busy enough for the reading
+                        // to mean something.
+                        float f = e.Frequency;
+                        if (e.Load >= PeakMinLoadPct && float.IsFinite(f)
+                            && f > 0 && f <= MaxPlausibleMhz)
+                            aPeak[k] = MaxIgnoringNaN(aPeak[k], f);
                     }
                 }
 
@@ -399,6 +421,7 @@ namespace HWKit
                         cpus[k].InterruptRate = t > 0
                             ? (float)(aCount[k] / (t / 10_000_000.0))
                             : float.NaN;
+                        cpus[k].PeakFrequency = MaxIgnoringNaN(cpus[k].PeakFrequency, aPeak[k]);
                     }
                 }
             }
@@ -1133,6 +1156,7 @@ namespace HWKit
                 {
                     var acc = new CpuEntryAccessor(this, i);
                     Publish($"/cpu/{i}/maxclock", "MHz", new Func<float>(() => acc.MaxFrequency));
+                    Publish($"/cpu/{i}/boostclock", "MHz", new Func<float>(() => acc.BoostFrequency));
                     Publish($"/cpu/{i}/load", "%", new Func<float>(() => acc.Load));
                     Publish($"/cpu/{i}/idle", "%", new Func<float>(() => acc.Idle));
                     Publish($"/cpu/{i}/privileged", "%", new Func<float>(() => acc.Privileged));
@@ -1234,6 +1258,7 @@ namespace HWKit
                 _prevPerf = null;
                 _procToPackage = null;
                 _disks = null;
+                CloseClockCounters();
                 _systemDiskSlot = -1;
             }
             _diskSlots = null;
@@ -1282,6 +1307,9 @@ namespace HWKit
                 D("CPU","Maximum CPU frequency",
                   "Retrieves the highest of the CPUs' rated maximum frequencies in MHz, not including turbo frequencies",
                   "max('^/win32/cpu/[0-9]+/maxclock$')"),
+                D("CPU","Maximum CPU boost frequency",
+                  "Retrieves the highest CPU boost/turbo frequency in MHz: the rated maximum where the CPU reports one (Intel), raised to the highest clock observed under load since startup",
+                  "max('^/win32/cpu/[0-9]+/boostclock$')"),
                 D("CPU","Busiest CPU",
                   "Retrieves the load of the most heavily loaded CPU as a percentage",
                   "max('^/win32/cpu/[0-9]+/load$')"),

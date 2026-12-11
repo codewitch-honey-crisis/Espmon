@@ -13,7 +13,7 @@
                 },
                 "value2": {
                     "value": "round(max('^/coretemp/cpu/[0-9]+/core/[0-9]+/temperature$'))",
-                    "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), 5GHz)",
+                    "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), (max('^/win32/cpu/[0-9]+/boostclock$') / 1000)GHz)",
                     "min": 0,
                     "color": "#FF1F87",
                     "has_gradient": true
@@ -52,7 +52,7 @@
                 },
                 "value2": {
                     "value": "alt(round(max('^/coretemp/cpu/[0-9]+/core/[0-9]+/temperature$')), (round1(avg('^/win32/cpu/[0-9]+/thread/[0-9]+/clock$') / 1000))GHz)",
-                    "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), 5GHz)",
+                    "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), (max('^/win32/cpu/[0-9]+/boostclock$') / 1000)GHz)",
                     "min": 0,
                     "color": "#FFAA47",
                     "has_gradient": true
@@ -128,7 +128,7 @@
                 },
                 "value2": {
                     "value": "max(past(5m, alt(round(max('^/coretemp/cpu/[0-9]+/core/[0-9]+/temperature$')), (round1(avg('^/win32/cpu/[0-9]+/thread/[0-9]+/clock$') / 1000))GHz)))",
-                    "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), 5GHz)",
+                    "max": "alt(min('^/coretemp/cpu/[0-9]+/tjmax$'), (max('^/win32/cpu/[0-9]+/boostclock$') / 1000)GHz)",
                     "min": 0,
                     "color": "#FF7F21",
                     "has_gradient": true

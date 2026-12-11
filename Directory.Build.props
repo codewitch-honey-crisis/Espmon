@@ -3,7 +3,7 @@
        from the solution root). Change the version here and nowhere else.
        libespmon/CMakeLists.txt reads EspmonVersion from this file too. -->
   <PropertyGroup>
-    <EspmonVersion>5.2.0</EspmonVersion>
+    <EspmonVersion>5.3.0</EspmonVersion>
 
     <Version>$(EspmonVersion)</Version>
     <AssemblyVersion>$(EspmonVersion).0</AssemblyVersion>
