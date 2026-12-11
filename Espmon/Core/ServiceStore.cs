@@ -34,6 +34,10 @@ public sealed class ServiceStore
     public EspmonServiceClient Client { get; }
 
     public ObservableCollection<ScreenListEntry> Screens { get; } = [];
+    /// <summary>
+    /// Attached ports, followed by remembered devices that aren't plugged in
+    /// (<see cref="SessionEntry.IsOffline"/>), which <see cref="SyncOfflineDevices"/> keeps current.
+    /// </summary>
     public ObservableCollection<SessionEntry> Sessions { get; } = [];
     public ObservableCollection<ProviderEntry> Providers { get; } = [];
     public FirmwareBoard[] Firmware { get; private set; } = [];
@@ -68,7 +72,10 @@ public sealed class ServiceStore
         }
 
         Sessions.Clear();
-        foreach (var s in (await Client.GetSessionsAsync()).Select(i => new SessionEntry(i)).OrderBy(e => e))
+        var sessions = (await Client.GetSessionsAsync()).Select(i => new SessionEntry(i)).ToList();
+        var online = OnlineDeviceNames(sessions);
+        sessions.AddRange(_devices.Keys.Where(n => !online.Contains(n)).Select(SessionEntry.ForOfflineDevice));
+        foreach (var s in sessions.OrderBy(e => e))
         {
             Sessions.Add(s);
         }
@@ -88,7 +95,12 @@ public sealed class ServiceStore
 
     public ScreenListEntry? FindScreen(string name) => Screens.FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
-    public SessionEntry? FindSession(string serialNumber) => Sessions.FirstOrDefault(s => s.SerialNumber.Equals(serialNumber, StringComparison.OrdinalIgnoreCase));
+    public SessionEntry? FindSession(string serialNumber) => Sessions.FirstOrDefault(s => !s.IsOffline && s.SerialNumber.Equals(serialNumber, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The entry showing a device: its port if it's plugged in, otherwise its offline entry.</summary>
+    public SessionEntry? FindDeviceEntry(string deviceName)
+        => Sessions.FirstOrDefault(s => !s.IsOffline && s.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase))
+           ?? Sessions.FirstOrDefault(s => s.IsOffline && s.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase));
 
     public DeviceInfo? FindDevice(string name) => _devices.TryGetValue(name, out var d) ? d : null;
 
@@ -153,28 +165,74 @@ public sealed class ServiceStore
 
     void OnDeviceChanged(DeviceChangedEvent e)
     {
-        if (e.OldName.Length > 0 && !e.OldName.Equals(e.Device.Name, StringComparison.OrdinalIgnoreCase)) _devices.Remove(e.OldName);
+        if (e.OldName.Length > 0)
+        {
+            // Removing first also picks up a change of case only (the dictionary would keep the old key).
+            _devices.Remove(e.OldName);
+            // Rename in place, so a selected offline device stays selected.
+            Sessions.FirstOrDefault(s => s.IsOffline && s.DeviceName.Equals(e.OldName, StringComparison.OrdinalIgnoreCase))?.RenameOffline(e.Device.Name);
+        }
         _devices[e.Device.Name] = e.Device;
+        SyncOfflineDevices();
         DeviceUpdated?.Invoke(e.OldName.Length > 0 ? e.OldName : null, e.Device);
     }
 
     void OnDeviceRemoved(string name)
     {
         _devices.Remove(name);
+        SyncOfflineDevices();
         DeviceDeleted?.Invoke(name);
     }
 
     void OnSessionChanged(SessionInfo info)
     {
         var entry = FindSession(info.SerialNumber);
-        if (entry == null) Sessions.Add(new SessionEntry(info));
+        if (entry == null) InsertOnline(new SessionEntry(info));
         else entry.Update(info);
+        SyncOfflineDevices();
     }
 
     void OnSessionRemoved(string serialNumber)
     {
         var entry = FindSession(serialNumber);
         if (entry != null) Sessions.Remove(entry);
+        SyncOfflineDevices();
+    }
+
+    // ---- remembered devices that aren't plugged in --------------------------------
+
+    static HashSet<string> OnlineDeviceNames(IEnumerable<SessionEntry> entries)
+        => entries.Where(s => !s.IsOffline && s.HasDevice).Select(s => s.DeviceName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Keeps exactly one offline entry for each remembered device no port is showing:
+    /// adds one when a device is unplugged or created, and removes it once the device
+    /// answers on a port (that port's entry then shows it) or is forgotten.
+    /// </summary>
+    void SyncOfflineDevices()
+    {
+        var online = OnlineDeviceNames(Sessions);
+        for (var i = Sessions.Count - 1; i >= 0; --i)
+        {
+            var s = Sessions[i];
+            if (s.IsOffline && (online.Contains(s.DeviceName) || !_devices.ContainsKey(s.DeviceName))) Sessions.RemoveAt(i);
+        }
+        var shown = Sessions.Where(s => s.IsOffline).Select(s => s.DeviceName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in _devices.Keys.Where(n => !online.Contains(n) && !shown.Contains(n)).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            var entry = SessionEntry.ForOfflineDevice(name);
+            var index = Sessions.Count;
+            while (index > 0 && Sessions[index - 1].IsOffline && Sessions[index - 1].CompareTo(entry) > 0) --index;
+            Sessions.Insert(index, entry);
+        }
+    }
+
+    /// <summary>New ports go above the offline devices.</summary>
+    void InsertOnline(SessionEntry entry)
+    {
+        var index = 0;
+        while (index < Sessions.Count && !Sessions[index].IsOffline) ++index;
+        Sessions.Insert(index, entry);
     }
 
     void OnProviderChanged(ProviderInfo info)

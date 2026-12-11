@@ -4461,7 +4461,7 @@ public partial struct DeviceChangedEvent
 [StructLayout(LayoutKind.Auto)]
 public partial struct SessionInfo
 {
-    public const int StructMaxSize = 526;
+    public const int StructMaxSize = 530;
 
     private ServiceProtocolInlineByteLength64 _serial_number;
     public string SerialNumber
@@ -4532,6 +4532,8 @@ public partial struct SessionInfo
     public float Dpi;
     public float PixelSize;
     public DeviceInput Input;
+    public ushort UsbVid;
+    public ushort UsbPid;
 
     public int SizeOfStruct
     {
@@ -4558,6 +4560,8 @@ public partial struct SessionInfo
             size += 4;
             size += 4;
             size += 1;
+            size += 2;
+            size += 2;
             return size;
         }
     }
@@ -4653,6 +4657,12 @@ public partial struct SessionInfo
         if (span.Length - offset < 1) { bytesRead = 0; return false; }
         result.Input = (DeviceInput)(span[offset]);
         offset += 1;
+        if (span.Length - offset < 2) { bytesRead = 0; return false; }
+        result.UsbVid = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset));
+        offset += 2;
+        if (span.Length - offset < 2) { bytesRead = 0; return false; }
+        result.UsbPid = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset));
+        offset += 2;
         bytesRead = offset;
         return true;
     }
@@ -4727,6 +4737,10 @@ public partial struct SessionInfo
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(offset), PixelSize); offset += 4;
         if (span.Length - offset < 1) { bytesWritten = 0; return false; }
         span[offset] = (byte)Input; offset += 1;
+        if (span.Length - offset < 2) { bytesWritten = 0; return false; }
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), UsbVid); offset += 2;
+        if (span.Length - offset < 2) { bytesWritten = 0; return false; }
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), UsbPid); offset += 2;
         bytesWritten = offset;
         return true;
     }
@@ -4757,7 +4771,7 @@ public partial struct SessionInfo
 [StructLayout(LayoutKind.Auto)]
 public partial struct SessionListResponse
 {
-    public const int StructMaxSize = 33927;
+    public const int StructMaxSize = 34183;
 
     public Status Status;
     private ServiceProtocolInlineSessionInfoLength64 _sessions;
@@ -4848,7 +4862,7 @@ public partial struct SessionListResponse
 [StructLayout(LayoutKind.Auto)]
 public partial struct SessionResponse
 {
-    public const int StructMaxSize = 785;
+    public const int StructMaxSize = 789;
 
     public Status Status;
     public SessionInfo Session;

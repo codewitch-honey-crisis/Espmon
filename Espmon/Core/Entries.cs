@@ -38,7 +38,11 @@ public sealed partial class ScreenListEntry : ObservableEntry
     public override string ToString() => _name;
 }
 
-/// <summary>An attached serial port and, once it has answered, its device.</summary>
+/// <summary>
+/// An attached serial port and, once it has answered, its device. Also used for a
+/// remembered device that isn't plugged in (<see cref="IsOffline"/>): that entry has
+/// no port, only the device's name, so its screen list can still be edited.
+/// </summary>
 public sealed partial class SessionEntry : ObservableEntry, IComparable<SessionEntry>
 {
     SessionInfo _info;
@@ -48,7 +52,29 @@ public sealed partial class SessionEntry : ObservableEntry, IComparable<SessionE
         _info = info;
     }
 
+    /// <summary>An entry for a remembered device with no port attached.</summary>
+    public static SessionEntry ForOfflineDevice(string deviceName) => new(new SessionInfo
+    {
+        DeviceName = deviceName,
+        Status = SessionStatus.Closed,
+        ScreenIndex = -1,
+        Upgrade = FirmwareUpgrade.NotRequired
+    })
+    { IsOffline = true };
+
     public SessionInfo Info => _info;
+
+    /// <summary>A remembered device that isn't plugged in.</summary>
+    public bool IsOffline { get; private init; }
+
+    /// <summary>Renames an offline entry when its device is renamed.</summary>
+    internal void RenameOffline(string deviceName)
+    {
+        if (!IsOffline) return;
+        var info = _info;
+        info.DeviceName = deviceName;
+        Update(info);
+    }
 
     internal void Update(SessionInfo info)
     {
@@ -73,7 +99,13 @@ public sealed partial class SessionEntry : ObservableEntry, IComparable<SessionE
     public bool IsClosed => Status == SessionStatus.Closed;
     public bool IsFlashing => Status is SessionStatus.Flashing or SessionStatus.Resetting;
     public bool IsReady => HasDevice && Status is SessionStatus.Busy or SessionStatus.ReadyForData or SessionStatus.NeedScreen;
-    public bool CanFlash => !HasDevice || Upgrade != FirmwareUpgrade.NotRequired;
+    public bool CanFlash => !IsOffline && (!HasDevice || Upgrade != FirmwareUpgrade.NotRequired);
+
+    /// <summary>The USB bridge chip (or native USB) behind the port, from its VID/PID.</summary>
+    public UsbBridge Bridge => UsbBridges.Identify(_info.UsbVid, _info.UsbPid);
+    /// <summary>Show the bridge only for a port no device has answered on yet.</summary>
+    public bool ShowBridge => !IsOffline && !HasDevice && Bridge.IsKnown;
+    public string BridgeToolTip => UsbBridges.ToolTip(_info.UsbVid, _info.UsbPid);
 
     public string ScreenMetrics
     {
@@ -91,7 +123,13 @@ public sealed partial class SessionEntry : ObservableEntry, IComparable<SessionE
         _ => "None"
     }}";
 
-    public int CompareTo(SessionEntry? other) => other == null ? 1 : string.CompareOrdinal(Name, other.Name);
+    /// <summary>Attached ports first, then remembered devices that aren't plugged in, each by name.</summary>
+    public int CompareTo(SessionEntry? other)
+    {
+        if (other == null) return 1;
+        if (IsOffline != other.IsOffline) return IsOffline ? 1 : -1;
+        return string.CompareOrdinal(Name, other.Name);
+    }
 }
 
 /// <summary>A HWKit provider in the Providers list.</summary>

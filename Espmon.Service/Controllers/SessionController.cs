@@ -37,6 +37,10 @@ public sealed class SessionController : IDisposable
     public string PortName { get; }
     public string SerialNumber { get; }
     public DeviceController? Device { get; internal set; }
+    /// <summary>USB vendor ID of the port's USB device (identifies the UART bridge), 0 if not USB.</summary>
+    public ushort UsbVid { get; init; }
+    /// <summary>USB product ID of the port's USB device, 0 if not USB.</summary>
+    public ushort UsbPid { get; init; }
     /// <summary>
     /// For a port with a location-based serial number: the device last seen in this
     /// port. It is only a guess, used to decide whether to connect; <see cref="Device"/>

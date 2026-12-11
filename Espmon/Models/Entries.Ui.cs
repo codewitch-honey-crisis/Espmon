@@ -16,8 +16,20 @@ public sealed partial class ScreenListEntry
 public sealed partial class SessionEntry
 {
     public Color TextColor => IsOpen ? Colors.White : Colors.LightGray;
+    /// <summary>Remembered devices that aren't plugged in are grayed out.</summary>
+    public double NameOpacity => IsOffline ? 0.45 : 1.0;
+    public string? NameToolTip => IsOffline ? "Not plugged in" : null;
     public Visibility ReadyVisibility => IsReady ? Visibility.Visible : Visibility.Collapsed;
     public Visibility WaitingVisibility => !IsReady ? Visibility.Visible : Visibility.Collapsed;
+    public string WaitingText => IsOffline
+        ? "This device isn't plugged in. Changes to its screens apply the next time it's connected."
+        : "Waiting for device...";
     public Visibility DeleteVisibility => HasDevice ? Visibility.Visible : Visibility.Collapsed;
     public Visibility CanFlashVisibility => CanFlash ? Visibility.Visible : Visibility.Collapsed;
+
+    // The bridge badge: a USB glyph for native USB, the chip's name for a bridge.
+    public Visibility BridgeVisibility => ShowBridge ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility BridgeTextVisibility => ShowBridge && !Bridge.IsNative ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility BridgeGlyphVisibility => ShowBridge && Bridge.IsNative ? Visibility.Visible : Visibility.Collapsed;
+    public string BridgeLabel => Bridge.Label;
 }

@@ -522,12 +522,18 @@ public sealed class PortController : IDisposable
                 session = new SessionController(this, port.PortName, port.SerialNumber, null)
                 {
                     CandidateDevice = device,
-                    CanProbe = device == null && port.IsUsb
+                    CanProbe = device == null && port.IsUsb,
+                    UsbVid = port.UsbVid,
+                    UsbPid = port.UsbPid
                 };
             }
             else
             {
-                session = new SessionController(this, port.PortName, port.SerialNumber, device);
+                session = new SessionController(this, port.PortName, port.SerialNumber, device)
+                {
+                    UsbVid = port.UsbVid,
+                    UsbPid = port.UsbPid
+                };
             }
             _sessions.Add(session);
             SessionChanged?.Invoke(session);

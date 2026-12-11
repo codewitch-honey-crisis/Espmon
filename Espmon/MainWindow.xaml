@@ -97,7 +97,8 @@
                                             <ColumnDefinition Width="Auto"/>
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" x:Name="deviceNameDisplay" Text="{x:Bind Name, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0" DoubleTapped="deviceNameDisplay_DoubleTapped">
+                                        <TextBlock Grid.Column="0" x:Name="deviceNameDisplay" Text="{x:Bind Name, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0" DoubleTapped="deviceNameDisplay_DoubleTapped"
+                                                   Opacity="{x:Bind NameOpacity, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind NameToolTip, Mode=OneWay}">
                                             <TextBlock.Foreground>
                                                 <SolidColorBrush Color="{x:Bind TextColor, Mode=OneWay}"/>
                                             </TextBlock.Foreground>
@@ -112,6 +113,23 @@
                                                 Visibility="Collapsed"
                                                 />
                                         </Grid>
+                                        <!-- USB bridge badge for a port no device has answered on yet:
+                                             the chip's name, or a USB glyph for the ESP32's native USB -->
+                                        <Border Grid.Column="1" Visibility="{x:Bind BridgeVisibility, Mode=OneWay}"
+                                                ToolTipService.ToolTip="{x:Bind BridgeToolTip, Mode=OneWay}"
+                                                MinWidth="44" Height="18" Padding="4,0" Margin="0,0,4,0" VerticalAlignment="Center"
+                                                CornerRadius="9" BorderThickness="1"
+                                                BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
+                                                Background="{ThemeResource ControlFillColorSecondaryBrush}">
+                                            <Grid>
+                                                <TextBlock Text="{x:Bind BridgeLabel, Mode=OneWay}" Visibility="{x:Bind BridgeTextVisibility, Mode=OneWay}"
+                                                           FontSize="10" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                <FontIcon Glyph="&#xE88E;" FontSize="12" Visibility="{x:Bind BridgeGlyphVisibility, Mode=OneWay}"
+                                                          HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                            </Grid>
+                                        </Border>
                                         <Button Grid.Column="2" x:Name="deviceDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Forget this device" Click="deviceDeleteButton_Click" Visibility="{x:Bind DeleteVisibility, Mode=OneWay}">
                                             <FontIcon Glyph="&#xE74D;" FontSize="14"/>
                                         </Button>
@@ -144,7 +162,7 @@
                         <!-- live view: draws what the service sends the device -->
                         <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel2Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
                             <local:ScreenView x:Name="currentScreenView" ScalingMode="DpiAware" Width="{x:Bind ViewModel.SelectedSessionEntry.HorizontalResolution, Mode=OneWay}" Height="{x:Bind ViewModel.SelectedSessionEntry.VerticalResolution, Mode=OneWay}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}" />
-                            <TextBlock Text="Waiting for device..." HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.WaitingVisibility, Mode=OneWay}"/>
+                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.WaitingText, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360" Visibility="{x:Bind ViewModel.SelectedSessionEntry.WaitingVisibility, Mode=OneWay}"/>
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.DisplayName, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionScreenMetrics, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.Input, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>

@@ -56,6 +56,8 @@ static class ProtocolMapper
         IsMonochrome = session.IsMonochrome,
         Dpi = session.Dpi,
         PixelSize = session.PixelSize,
-        Input = session.Input
+        Input = session.Input,
+        UsbVid = session.UsbVid,
+        UsbPid = session.UsbPid
     };
 }

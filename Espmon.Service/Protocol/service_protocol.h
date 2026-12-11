@@ -51,7 +51,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define SERVICE_PROTOCOL_VERSION 2
+#define SERVICE_PROTOCOL_VERSION 3
 
 enum frame_flags {
     FrameFlagNone = 0,
@@ -480,6 +480,8 @@ typedef struct {
     float dpi;
     float pixel_size;
     device_input_t input;
+    uint16_t usb_vid;       // USB vendor ID of the port's USB device, 0 if not USB
+    uint16_t usb_pid;       // USB product ID, 0 if not USB
 } session_info_t;
 
 typedef struct {

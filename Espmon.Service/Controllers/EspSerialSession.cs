@@ -31,6 +31,29 @@ public sealed class PortEntry
     /// port a device is in, not which device it is.
     /// </summary>
     public static bool IsLocationBasedSerial(string serialNumber) => serialNumber.Contains('&');
+
+    /// <summary>USB vendor ID from the instance ID, or 0 if it has none.</summary>
+    public ushort UsbVid => ParseUsbIds(InstanceId).Vid;
+    /// <summary>USB product ID from the instance ID, or 0 if it has none.</summary>
+    public ushort UsbPid => ParseUsbIds(InstanceId).Pid;
+
+    /// <summary>
+    /// Pulls the VID and PID out of a device instance ID. Most drivers use
+    /// "USB\VID_1A86&amp;PID_7523\...", but FTDI's VCP driver enumerates its ports
+    /// under its own bus as "FTDIBUS\VID_0403+PID_6001+...", so both separators
+    /// are accepted. Returns (0, 0) when there are no IDs (Bluetooth, PCI and so on).
+    /// </summary>
+    public static (ushort Vid, ushort Pid) ParseUsbIds(string instanceId)
+    {
+        var vi = instanceId.IndexOf("VID_", StringComparison.OrdinalIgnoreCase);
+        if (vi < 0 || vi + 13 > instanceId.Length) return (0, 0);
+        var sep = instanceId[vi + 8];
+        if ((sep != '&' && sep != '+') || !instanceId.AsSpan(vi + 9, 4).Equals("PID_", StringComparison.OrdinalIgnoreCase)) return (0, 0);
+        if (vi + 17 > instanceId.Length) return (0, 0);
+        if (!ushort.TryParse(instanceId.AsSpan(vi + 4, 4), System.Globalization.NumberStyles.AllowHexSpecifier, null, out var vid)) return (0, 0);
+        if (!ushort.TryParse(instanceId.AsSpan(vi + 13, 4), System.Globalization.NumberStyles.AllowHexSpecifier, null, out var pid)) return (0, 0);
+        return (vid, pid);
+    }
 }
 public sealed class FrameReceivedEventArgs : EventArgs
 {

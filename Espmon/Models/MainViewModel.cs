@@ -31,6 +31,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     DeviceEditController? _deviceEditor;
     ScreenListEntry? _selectedScreen;
     SessionEntry? _selectedSession;
+    // The device the selection was on when its entry went away (unplugged, or
+    // plugged in and moved from its offline entry to its port). The selection
+    // follows it to its new entry, even if the list clears its own selection
+    // when the old entry is removed.
+    string? _followDevice;
     ProviderEntry? _selectedProvider;
     int _devicePanelIndex;
     bool _flashInProgress;
@@ -76,7 +81,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         QuerySelector.Client = client;
 
         var previousScreen = _selectedScreen?.Name;
-        var previousSession = _selectedSession?.SerialNumber;
+        var previousSession = _selectedSession is { IsOffline: false } ps ? ps.SerialNumber : null;
+        var previousDevice = _selectedSession is { HasDevice: true } pd ? pd.DeviceName : null;
 
         _screenEditor = new ScreenEditController(store);
         _screenEditor.Deleted += (_, _) => { _selectedScreen = null; Notify(nameof(SelectedScreenEntry)); };
@@ -89,8 +95,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
         client.SessionChanged += info => { if (IsSelectedSession(info.SerialNumber)) OnSelectedSessionChanged(); };
         store.Sessions.CollectionChanged += (_, _) =>
         {
-            // The selected port was unplugged.
-            if (_selectedSession != null && !store.Sessions.Contains(_selectedSession)) SelectedSessionEntry = null;
+            if (_selectedSession != null && !store.Sessions.Contains(_selectedSession))
+            {
+                // The selected entry went away: a port was unplugged, or a device that
+                // wasn't plugged in now is. Stay on the same device if it's still listed.
+                _followDevice = _selectedSession.HasDevice ? _selectedSession.DeviceName : null;
+                SelectedSessionEntry = _followDevice != null ? store.FindDeviceEntry(_followDevice) : null;
+            }
+            else if (_selectedSession == null && _followDevice != null && store.FindDeviceEntry(_followDevice) is { } follow)
+            {
+                // Its new entry arrived after the old one went.
+                SelectedSessionEntry = follow;
+            }
         };
 
         _selectedScreen = null;
@@ -102,6 +118,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var screen = (previousScreen != null ? store.FindScreen(previousScreen) : null) ?? store.Screens.FirstOrDefault();
         if (screen != null) SelectedScreenEntry = screen;
         if (previousSession != null) SelectedSessionEntry = store.FindSession(previousSession);
+        if (_selectedSession == null && previousDevice != null) SelectedSessionEntry = store.FindDeviceEntry(previousDevice);
         return true;
     }
 
@@ -247,7 +264,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
         get => _selectedSession;
         set
         {
-            if (value == _selectedSession) return;
+            // The list drops its selection when the selected entry is removed; if that
+            // device has another entry now, stay on it.
+            var redirected = false;
+            if (value == null && _followDevice != null && _store?.FindDeviceEntry(_followDevice) is { } follow)
+            {
+                value = follow;
+                redirected = true;
+            }
+            if (value == _selectedSession)
+            {
+                // Put the list's selection back (after it has finished changing it).
+                if (redirected) Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()?.TryEnqueue(() => Notify(nameof(SelectedSessionEntry)));
+                return;
+            }
             _ = SelectSessionAsync(value);
         }
     }
@@ -256,6 +286,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         var previous = _selectedSession;
         _selectedSession = entry;
+        // Choosing anything other than the followed device stops following it.
+        if (entry != null && !(entry.HasDevice && entry.DeviceName.Equals(_followDevice, StringComparison.OrdinalIgnoreCase))) _followDevice = null;
         Notify(nameof(SelectedSessionEntry));
         if (_deviceEditor != null && !await _deviceEditor.SelectAsync(entry is { HasDevice: true } ? entry.DeviceName : null))
         {
@@ -281,7 +313,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     bool IsSelectedSession(string serialNumber)
-        => _selectedSession != null && _selectedSession.SerialNumber.Equals(serialNumber, StringComparison.OrdinalIgnoreCase);
+        => _selectedSession is { IsOffline: false } && _selectedSession.SerialNumber.Equals(serialNumber, StringComparison.OrdinalIgnoreCase);
 
     void OnSelectedSessionChanged()
     {
@@ -334,6 +366,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (_flashInProgress) return;
         var s = _selectedSession;
         if (s == null) { DevicePanelIndex = 0; return; }
+        // Not plugged in: the live view panel, which shows its screen list.
+        if (s.IsOffline) { DevicePanelIndex = 1; return; }
         switch (s.Status)
         {
             case SessionStatus.RequiresFlash:
@@ -367,8 +401,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public Visibility DevicePanel1Visibility => _devicePanelIndex == 0 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility DevicePanel2Visibility => _devicePanelIndex == 1 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility DevicePanel3Visibility => _devicePanelIndex == 2 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility ConnectVisibility => _selectedSession is { IsClosed: true } ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility SessionScreenListVisibility => _selectedSession is { IsReady: true } ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ConnectVisibility => _selectedSession is { IsClosed: true, IsOffline: false } ? Visibility.Visible : Visibility.Collapsed;
+    // A device that isn't plugged in can still have its screen list edited.
+    public Visibility SessionScreenListVisibility => _selectedSession is { IsReady: true } or { IsOffline: true } ? Visibility.Visible : Visibility.Collapsed;
 
     public string? SelectedSessionScreenMetrics
         => _selectedSession == null ? null : $"{_selectedSession.HorizontalResolution}x{_selectedSession.VerticalResolution} @ {Math.Round(_selectedSession.Info.Dpi)} dpi";
@@ -380,7 +415,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         set
         {
             var s = _selectedSession;
-            if (s == null || _store == null || value < 0 || value == s.ScreenIndex) return;
+            if (s == null || s.IsOffline || _store == null || value < 0 || value == s.ScreenIndex) return;
             _ = Run(() => _store.Client.SetSessionScreenAsync(s.SerialNumber, value), m => DevicesMessage = m);
         }
     }
@@ -417,7 +452,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public async Task ConnectSelectedAsync()
     {
         var s = _selectedSession;
-        if (s == null || _store == null) return;
+        if (s == null || s.IsOffline || _store == null) return;
         ConnectMessage = string.Empty;
         try
         {
@@ -432,14 +467,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public void ShowFlashPanel()
     {
-        if (_selectedSession != null) DevicePanelIndex = 2;
+        if (_selectedSession is { IsOffline: false }) DevicePanelIndex = 2;
     }
 
     /// <summary>Flashes the selected port, retrying twice as the old app did (esptool can be flaky).</summary>
     public async Task FlashSelectedAsync(FirmwareItem board)
     {
         var s = _selectedSession;
-        if (s == null || _store == null || _flashInProgress) return;
+        if (s == null || s.IsOffline || _store == null || _flashInProgress) return;
         _flashInProgress = true;
         FlashMessage = string.Empty;
         DevicePanelIndex = 2;
@@ -480,7 +515,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public async Task ResetSelectedAsync()
     {
         var s = _selectedSession;
-        if (s == null || _store == null || _flashInProgress) return;
+        if (s == null || s.IsOffline || _store == null || _flashInProgress) return;
         _flashInProgress = true;
         FlashMessage = string.Empty;
         Log.Clear();
@@ -513,7 +548,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public bool IsDeviceNameTaken(SessionEntry entry, string name)
         => SessionEntries.Any(s => s != entry && s.HasDevice && s.DeviceName.Equals(name, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Forgets the device; its port stays listed and can be connected again.</summary>
+    /// <summary>
+    /// Forgets the device. If it's plugged in, its port stays listed and can be connected
+    /// again; if it isn't, it leaves the list.
+    /// </summary>
     public async Task DeleteDeviceAsync(SessionEntry entry)
     {
         if (_store == null || !entry.HasDevice) return;

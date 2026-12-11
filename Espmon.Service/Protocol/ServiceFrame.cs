@@ -9,7 +9,7 @@ namespace Espmon.Service;
 public static class ServiceFrame
 {
     public const string PipeName = "Espmon.Service";
-    public const int ProtocolVersion = 2;
+    public const int ProtocolVersion = 3;
     /// <summary>Upper bound on a payload; larger frames are treated as corruption.</summary>
     public const int MaxPayload = 1024 * 1024;
 
