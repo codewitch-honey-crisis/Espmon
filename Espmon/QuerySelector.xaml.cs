@@ -209,6 +209,11 @@ namespace Espmon
                 ShowValidation(null, empty: true);
                 SyncProjections([]);
                 NotifyResults();
+                // A blank box is never queried (Refresh/Apply skip it), so nothing else
+                // would refresh the suggestion menu for it. Fetch the blank-text
+                // suggestions here, or the menu keeps offering the old text's entries
+                // (e.g. "Union w/ ...").
+                FetchSuggestions(_pathPattern);
             }
             UpdatePolling();
         }
@@ -332,7 +337,19 @@ namespace Espmon
             {
                 _fetchingSuggestions = false;
             }
-            if (_suggestionsText != _pathPattern && !string.IsNullOrWhiteSpace(_pathPattern)) FetchSuggestions(_pathPattern);
+            // The text moved on while this request was in flight (including to blank):
+            // ask again for what's in the box now.
+            // (Compared with the requested text, not the cache, so a failed request
+            // doesn't retry in a loop.)
+            if (text != _pathPattern)
+            {
+                FetchSuggestions(_pathPattern);
+            }
+            else if (ChevronFlyout.IsOpen)
+            {
+                // The menu opened before this answer arrived; replace its placeholder.
+                PopulateFlyout();
+            }
         }
 
         // ---- event handlers -----------------------------------------------------------
@@ -417,8 +434,23 @@ namespace Espmon
 
         private void ChevronFlyout_Opening(object sender, object e)
         {
-            ChevronFlyout.Items.Clear();
             if (_suggestionsText != _pathPattern) FetchSuggestions(_pathPattern);
+            PopulateFlyout();
+        }
+
+        /// <summary>
+        /// Fills the menu from the cached suggestions, but only if they were fetched for
+        /// the text currently in the box. Otherwise it shows a placeholder, and
+        /// <see cref="FetchSuggestions"/> calls this again when the answer arrives.
+        /// </summary>
+        private void PopulateFlyout()
+        {
+            ChevronFlyout.Items.Clear();
+            if (_suggestionsText != _pathPattern)
+            {
+                ChevronFlyout.Items.Add(new MenuFlyoutItem { Text = "Loading suggestions...", IsEnabled = false });
+                return;
+            }
 
             // The service lists suggestions group by group, in menu order: each
             // provider, the expression transforms (no header), then the unions.
