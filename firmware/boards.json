@@ -2,7 +2,7 @@
     "dependencies": [
         {
             "id": "codewitch-honey-crisis/htcw_uix",
-            "version": "1.21.2"
+            "version": "1.21.4"
         },
         {
             "id": "codewitch-honey-crisis/htcw_esp_panel",

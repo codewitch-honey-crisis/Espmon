@@ -116,13 +116,13 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
             m_label_text_dirty = false;
         }
     }
-    virtual void on_paint(control_surface_type& destination, const gfx::srect16& clip) {
+    virtual void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
         if (m_background_color.opacity() != 0) {
             gfx::draw::filled_rectangle(destination, destination.bounds(), m_background_color);
         }
         base_type::on_paint(destination, clip);
     }
-    virtual void on_paint(gfx::canvas& destination, const gfx::srect16& clip) override {
+    virtual void on_paint(gfx::canvas& destination, const gfx::srect16& /*clip*/) override {
         gfx::canvas_style si = destination.style();
         si.fill_paint_type = gfx::paint_type::solid;
         si.stroke_paint_type = gfx::paint_type::none;
@@ -345,7 +345,7 @@ class graph : public uix::control<ControlSurfaceType> {
     }
     template <typename Destination>
     void render_line_smooth(Destination& destination, data_line* entry,
-                            int ax1, int ay1, int ax2, int ay2,
+                            int ax1, int ay1, int ax2, int /*ay2*/,
                             int aw, int ah, int cap,
                             size_t j_start, const gfx::srect16& clip) {
         const size_t n = entry->buffer->size();
@@ -734,7 +734,7 @@ class bar : public uix::control<ControlSurfaceType> {
     }
 
    protected:
-    virtual void on_paint(control_surface_type& destination, const gfx::srect16& clip) {
+    virtual void on_paint(control_surface_type& destination, const gfx::srect16& /*clip*/) {
         typename control_surface_type::pixel_type scr_bg;
         destination.point({0, 0}, &scr_bg);
         uint16_t x_end = roundf(m_value * destination.dimensions().width - 1);
@@ -1174,19 +1174,51 @@ class espmon {
     static uix::uix_pixel to_color(const response_color_t& col) {
         return uix::uix_pixel(col.r, col.g, col.b, col.a);
     }
-    static void format_float(float expr, char* buffer, size_t size) {
-        memset(buffer, 0, size);
-        if (isnan(expr)) {
-            if (size > 4) size = 4;
-            for (int i = 0; i < size - 1; ++i) {
-                buffer[i] = '-';
-            }
-            // buffer[size]=0;
+    // copies a label into a field that can be shorter than the label. when it
+    // doesn't fit, the cut is moved back to the end of the last whole UTF-8
+    // character so a partial multibyte sequence never ends up on screen.
+    static void copy_label(char* dst, size_t dst_size, const char* src) {
+        if (dst == nullptr || dst_size == 0) {
             return;
         }
-        snprintf(buffer, size - 1, "%0.2f", expr);
-        size_t len = strlen(buffer);
-        buffer[len] = 0;
+        const int n = snprintf(dst, dst_size, "%s", src);
+        if (n < 0 || (size_t)n < dst_size) {
+            return;
+        }
+        size_t end = dst_size - 1;  // bytes kept
+        size_t cont = 0;            // continuation bytes at the end
+        while (cont < end && (((uint8_t)dst[end - 1 - cont]) & 0xC0) == 0x80) {
+            ++cont;
+        }
+        if (cont < end) {
+            const uint8_t lead = (uint8_t)dst[end - 1 - cont];
+            const size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+            if (need != cont + 1) {
+                end -= cont + 1;
+            }
+        }
+        dst[end] = '\0';
+    }
+    static void format_float(float expr, char* buffer, size_t size) {
+        if (buffer == nullptr || size == 0) {
+            return;
+        }
+        memset(buffer, 0, size);
+        if (isnan(expr)) {
+            // up to three dashes, leaving room for the terminator
+            const size_t dashes = size - 1 < 3 ? size - 1 : 3;
+            for (size_t i = 0; i < dashes; ++i) {
+                buffer[i] = '-';
+            }
+            return;
+        }
+        snprintf(buffer, size, "%0.2f", expr);
+        const size_t len = strlen(buffer);
+        // only trim when the decimal point made it into the buffer, or a
+        // truncated large number like "1000000" would lose its zeros
+        if (len == 0 || strchr(buffer, '.') == nullptr) {
+            return;
+        }
         for (size_t i = len - 1; i > 0; --i) {
             char ch = buffer[i];
             if (ch == '0' || ch == '.') {
@@ -1297,7 +1329,7 @@ class espmon {
     }
     void set_screen_entry(screen_entry_t& entry, const response_screen_entry_t& rentry) {
         if (0 != strcmp(entry.text, rentry.label)) {
-            strncpy(entry.text, rentry.label, sizeof(entry.text) - 1);
+            copy_label(entry.text, sizeof(entry.text), rentry.label);
             entry.label.text(entry.text);
             entry.hlabel.text(entry.text);
         }

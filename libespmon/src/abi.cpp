@@ -51,7 +51,7 @@ void Update(espmon_handle_t handle, uint8_t cmd, const response_t* response, esp
     st.in_dirties_buffer = in_dirties_buffer;
     st.in_out_dirties_count = in_out_dirties_count;
     st.dirt_next = 0;
-    ths->set_flush_callback([](const uix::rect16& bounds, const void* bmp, void* state) {
+    ths->set_flush_callback([](const uix::rect16& bounds, const void* /*bmp*/, void* state) {
         state_t& st = *(state_t*)state;
         if (st.in_dirties_buffer != nullptr && st.in_out_dirties_count != nullptr && *st.in_out_dirties_count) {
             if (st.dirt_next == 1) {
@@ -63,8 +63,15 @@ void Update(espmon_handle_t handle, uint8_t cmd, const response_t* response, esp
                 }
             }
             if (st.dirt_next >= *st.in_out_dirties_count) {
+                // out of room: collapse to one rect covering the whole screen
+                // (the check above then skips the rest of this update's flushes)
                 st.dirt_next = 1;
                 espmon_rect_t& r = *(espmon_rect_t*)st.in_dirties_buffer;
+                size16 dim = st.ths->dimensions();
+                r.x = 0;
+                r.y = 0;
+                r.width = dim.width;
+                r.height = dim.height;
                 *st.in_out_dirties_count = 1;
             } else {
                 espmon_rect_t r;

@@ -10,6 +10,6 @@ namespace Espmon
     {
         public static readonly ushort VersionMajor = 4;
         public static readonly ushort VersionMinor = 1;
-        public static readonly ulong Timestamp = (ulong)1796951912;
+        public static readonly ulong Timestamp = (ulong)1797069312;
     }
 }
