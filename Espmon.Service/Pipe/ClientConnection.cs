@@ -4,7 +4,8 @@ using System.Threading.Channels;
 namespace Espmon.Service;
 
 /// <summary>
-/// One connected application. Reads request frames, hands them to the
+/// One connected client: the application over the named pipe, or a browser
+/// over a WebSocket (see <see cref="IsBrowser"/>). Reads request frames, hands them to the
 /// <see cref="RequestHandler"/> and writes responses and subscribed events
 /// through a single outgoing queue, so a slow client never blocks the
 /// controller thread.
@@ -15,18 +16,25 @@ sealed class ClientConnection : IAsyncDisposable
     const int MaxQueuedFrames = 4096;
     static int _nextId;
 
-    readonly PipeStream _pipe;
+    readonly Stream _pipe;
     readonly RequestHandler _handler;
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
     readonly CancellationTokenSource _cts = new();
     int _queued;
     volatile int _events;
 
-    public ClientConnection(PipeStream pipe, RequestHandler handler)
+    public ClientConnection(Stream pipe, RequestHandler handler, bool isBrowser = false)
     {
         _pipe = pipe;
         _handler = handler;
+        IsBrowser = isBrowser;
     }
+
+    /// <summary>
+    /// A browser (the web UI). It may only use the few commands the web UI needs;
+    /// see <see cref="RequestHandler"/>.
+    /// </summary>
+    public bool IsBrowser { get; }
 
     /// <summary>Identifies this connection to other clients (e.g. as a lock holder). Never 0.</summary>
     public uint Id { get; } = (uint)Interlocked.Increment(ref _nextId);
@@ -60,7 +68,7 @@ sealed class ClientConnection : IAsyncDisposable
         var writer = WriteLoopAsync(ct);
         try
         {
-            while (!ct.IsCancellationRequested && _pipe.IsConnected)
+            while (!ct.IsCancellationRequested && (_pipe is not PipeStream pipe || pipe.IsConnected))
             {
                 var (header, payload) = await ServiceFrame.ReadAsync(_pipe, ct);
                 // Dispatch synchronously so requests reach the controller thread in

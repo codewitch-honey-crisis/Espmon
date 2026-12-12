@@ -4,7 +4,7 @@
   service_protocol.h -> ServiceProtocolBuffers.cs + ServiceMessages.cs (app <-> service, public)
   ../../common/interface.h -> InterfaceBuffers.cs (service <-> ESP32, internal; the same header the firmware uses)
   both               -> Buffers.cs (shared htcw_buffers support code)
-  both               -> ../Web/protocol/*.js (the same wire code for the browser UI, plus buffers.js)
+  both               -> ../Web/lib/protocol/*.js (the same wire code for the browser UI, plus buffers.js)
 
 Runs as a pre-build step of Espmon.Service.csproj.
 """
@@ -17,7 +17,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 # One copy of the htcw_buffers generator, at the solution root.
 gen = os.path.normpath(os.path.join(here, "..", "..", "buffers_gen_cs12.py"))
 gen_js = os.path.normpath(os.path.join(here, "..", "..", "buffers_gen_js.py"))
-web_protocol = os.path.normpath(os.path.join(here, "..", "Web", "protocol"))
+web_protocol = os.path.normpath(os.path.join(here, "..", "Web", "lib", "protocol"))
 
 
 def run(namespace, header, public):

@@ -1,116 +1,21 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Espmon preview (WASM test)</title>
-<style>
-  body { background:#222; color:#ccc; font:14px system-ui, sans-serif; margin:16px; }
-  canvas { display:block; image-rendering:pixelated; border:1px solid #444; }
-  #status { margin-top:8px; }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<!-- The service fills in its path (e.g. /espmon/), so the links below work from
+     /espmon/Traffic, /espmon/screens/Traffic and so on. -->
+<base href="%BASE%">
+<title>Espmon</title>
+<link rel="stylesheet" href="lib/app.css">
+<link rel="icon" href="lib/espmon.ico">
 </head>
 <body>
-<canvas id="screen"></canvas>
-<div id="status">loading…</div>
-<script type="module">
-import createLibEspmon from './libespmon.js';
-
-
-const params = new URLSearchParams(location.search);
-const W = +(params.get('w') || 800), H = +(params.get('h') || 480);
-const graph = params.get('graph') !== '0';
-const ticks = +(params.get('ticks') || 0); // 0 = run forever at 10 Hz
-
-const M = await createLibEspmon();
-const canvas = document.getElementById('screen');
-canvas.width = W; canvas.height = H;
-const ctx = canvas.getContext('2d');
-
-// --- response_t layout (wasm32, matches common/interface.h) ---
-// response_screen_t: header{int8 index, uint8 flags} @0, top @2, bottom @54 (entry = 52 bytes)
-// entry: label[16] @0, color{a,r,g,b} @16, value1{color,suffix[12]} @20, value2 @36
-// response_data_t: top{v1{value,scaled},v2{...}} @0, bottom @16 (floats)
-const RESP_SIZE = 108;
-const resp = M._malloc(RESP_SIZE);
-const enc = new TextEncoder();
-function putStr(off, s, max) {
-  const b = enc.encode(s).subarray(0, max - 1);
-  M.HEAPU8.fill(0, off, off + max);
-  M.HEAPU8.set(b, off);
-}
-function putColor(off, [r, g, b, a = 255]) {
-  M.HEAPU8.set([a, r, g, b], off);
-}
-function putEntry(off, e) {
-  putStr(off, e.label, 16);
-  putColor(off + 16, e.color);
-  putColor(off + 20, e.v1.color); putStr(off + 24, e.v1.suffix, 12);
-  putColor(off + 36, e.v2.color); putStr(off + 40, e.v2.suffix, 12);
-}
-function writeScreen(s) {
-  M.HEAPU8.fill(0, resp, resp + RESP_SIZE);
-  new DataView(M.HEAPU8.buffer).setInt8(resp, s.index);
-  M.HEAPU8[resp + 1] = s.flags;
-  putEntry(resp + 2, s.top);
-  putEntry(resp + 54, s.bottom);
-}
-function writeData(vals) { // 4 x [value, scaled]
-  const dv = new DataView(M.HEAPU8.buffer);
-  vals.flat().forEach((f, i) => dv.setFloat32(resp + i * 4, f, true));
-}
-
-// --- renderer setup ---
-const h = M._Create();
-M._SetDimensions(h, W, H);
-M._SetGraph(h, graph ? 1 : 0);
-const bytes = W * H * 4;
-const pix = M._malloc(bytes);  // persistent: Update only redraws dirty areas
-M.HEAPU8.fill(0, pix, pix + bytes);
-const MAX_DIRTY = 32;
-const dirties = M._malloc(MAX_DIRTY * 16);
-const countPtr = M._malloc(4);
-
-function update(cmd) {
-  M._SetTransfer(h, pix, bytes);
-  M.HEAPU32[countPtr >> 2] = MAX_DIRTY;
-  M._Update(h, cmd, resp, dirties, countPtr);
-  const n = M.HEAPU32[countPtr >> 2];
-  const rects = [];
-  for (let i = 0; i < n; ++i) {
-    const o = (dirties >> 2) + i * 4;
-    rects.push([M.HEAP32[o], M.HEAP32[o + 1], M.HEAP32[o + 2], M.HEAP32[o + 3]]);
-  }
-  // HEAPU8 may be replaced on memory growth: always re-read it
-  const img = new ImageData(new Uint8ClampedArray(M.HEAPU8.buffer, pix, bytes).slice(), W, H);
-  if (rects.length === 0) ctx.putImageData(img, 0, 0);
-  else for (const [x, y, w, hh] of rects) ctx.putImageData(img, 0, 0, x, y, w, hh);
-  return rects;
-}
-
-writeScreen({
-  index: 0, flags: 0b0101,
-  top:    { label: 'CPU', color: [255, 0, 0],
-            v1: { color: [255, 0, 0],   suffix: '%' },
-            v2: { color: [255, 160, 0], suffix: '°C' } },
-  bottom: { label: 'GPU', color: [0, 0, 255],
-            v1: { color: [0, 0, 255],   suffix: '%' },
-            v2: { color: [0, 200, 0],   suffix: '°C' } },
-});
-const screenRects = update(1 /* CMD_SCREEN */);
-
-let t = 0, last = [];
-function tick() {
-  const s = (p, a) => 0.5 + 0.45 * Math.sin(t / p + a);
-  const cpu = s(7, 0), cpuT = s(13, 1), gpu = s(5, 2), gpuT = s(11, 3);
-  writeData([[cpu * 100, cpu], [30 + cpuT * 60, cpuT], [gpu * 100, gpu], [30 + gpuT * 60, gpuT]]);
-  last = update(2 /* CMD_DATA */);
-  ++t;
-  document.getElementById('status').textContent =
-    `${W}x${H} tick ${t}; screen dirties ${screenRects.length}; last data dirties ${last.length}: ` +
-    last.map(r => r.join(',')).join(' | ');
-}
-if (ticks > 0) { for (let i = 0; i < ticks; ++i) tick(); document.title = 'done'; }
-else setInterval(tick, 100);
-</script>
+<main id="columns"></main>
+<nav id="dots" aria-label="Columns" hidden></nav>
+<div id="toast" role="status" hidden></div>
+<div id="connection" role="status" hidden>Connecting…</div>
+<script type="module" src="lib/app.js"></script>
 </body>
 </html>

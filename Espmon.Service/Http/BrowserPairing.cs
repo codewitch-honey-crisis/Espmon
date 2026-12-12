@@ -36,6 +36,9 @@ public sealed class BrowserPairing
     /// <summary>The code, the address or the number of paired browsers changed. Raised on the thread that changed it.</summary>
     public event Action? Changed;
 
+    /// <summary>Every browser was unpaired; connected ones should be dropped.</summary>
+    public event Action? Forgotten;
+
     /// <summary>Where the browser UI is listening (e.g. http://heavy/espmon/), or null when it isn't. Set by the web server.</summary>
     public string? Url
     {
@@ -120,6 +123,7 @@ public sealed class BrowserPairing
             _code = NewCode();
             _wrongGuesses = 0;
         }
+        Forgotten?.Invoke();
         Changed?.Invoke();
     }
 

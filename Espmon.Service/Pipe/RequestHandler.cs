@@ -24,6 +24,18 @@ sealed class RequestHandler
     // draft keeps its expression objects (and their history) between polls.
     readonly Dictionary<ClientConnection, Dictionary<string, (string Json, ScreenController Screen)>> _drafts = [];
 
+    // What a browser (the web UI) may do: look at screens, devices and sessions, and
+    // change which screen a device shows. Nothing that edits, flashes or changes settings.
+    static readonly HashSet<ServiceCommand> BrowserCommands =
+    [
+        CmdHello, CmdSubscribe,
+        CmdScreenList, CmdScreenGet, CmdScreenEvaluate,
+        CmdDeviceList, CmdDeviceGet,
+        CmdSessionList, CmdSessionSetScreen
+    ];
+    const ServiceEvents BrowserEvents = ServiceEvents.EventsScreens | ServiceEvents.EventsDevices
+        | ServiceEvents.EventsSessions | ServiceEvents.EventsSessionData;
+
     public RequestHandler(PortController port, ControllerThread thread, EditLocks locks, ServiceSettings settings, BrowserPairing pairing, CancellationToken stopping)
     {
         _port = port;
@@ -51,6 +63,11 @@ sealed class RequestHandler
     {
         var cmd = header.Command;
         var id = header.RequestID;
+        if (client.IsBrowser && !BrowserCommands.Contains(cmd))
+        {
+            client.Send(Error(cmd, id, ServiceResult.ResultUnknownCommand, "Not available from a browser."));
+            return;
+        }
         var work = cmd is CmdSessionFlash or CmdSessionReset
             ? _thread.InvokeAsync(() => HandleLongRunningAsync(cmd, id, payload))
             : _thread.InvokeAsync(() => Handle(client, cmd, id, payload));
@@ -75,7 +92,7 @@ sealed class RequestHandler
                 case CmdHello:
                     {
                         var req = ServiceFrame.Decode<HelloRequest>(payload);
-                        client.Name = req.ClientName;
+                        if (!client.IsBrowser) client.Name = req.ClientName; // a browser is named by where it connected from
                         return One(cmd, id, new HelloResponse
                         {
                             Status = req.ProtocolVersion == ServiceFrame.ProtocolVersion
@@ -89,7 +106,8 @@ sealed class RequestHandler
                         });
                     }
                 case CmdSubscribe:
-                    client.Subscriptions = (ServiceEvents)(byte)(ServiceFrame.Decode<SubscribeRequest>(payload).Events & (uint)ServiceEvents.EventsAll);
+                    client.Subscriptions = (ServiceEvents)(byte)(ServiceFrame.Decode<SubscribeRequest>(payload).Events
+                        & (uint)(client.IsBrowser ? BrowserEvents : ServiceEvents.EventsAll));
                     return Ok(cmd, id);
 
                 case CmdHardwareEvaluate:
@@ -168,6 +186,10 @@ sealed class RequestHandler
                 case CmdScreenEvaluate:
                     {
                         var req = ServiceFrame.Decode<ScreenEvaluateRequest>(payload);
+                        if (client.IsBrowser && !string.IsNullOrWhiteSpace(req.Json))
+                        {
+                            throw new ServiceException(ServiceResult.ResultInvalid, "A browser can only evaluate saved screens.");
+                        }
                         var screen = string.IsNullOrWhiteSpace(req.Json)
                             ? _port.GetScreen(req.Name)
                             : GetDraft(client, req.Name, req.Json);

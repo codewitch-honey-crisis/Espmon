@@ -16,6 +16,9 @@ public static class Program
         var dataPath = EspmonService.ResolveDataPath();
         builder.Services.AddSingleton(new ServiceSettings(dataPath));
         builder.Services.AddSingleton(new BrowserPairing(dataPath));
+        var browsers = new BrowserSessionsHub();
+        builder.Services.AddSingleton(browsers);
+        builder.Services.AddSingleton<IBrowserSessions>(browsers);
         builder.Services.AddHostedService<EspmonService>();
         builder.Services.AddHostedService<WebServer>();
         builder.Build().Run();
@@ -32,13 +35,15 @@ public sealed class EspmonService : BackgroundService
 {
     readonly ServiceSettings _settings;
     readonly BrowserPairing _pairing;
+    readonly BrowserSessionsHub _browsers;
     ControllerThread? _thread;
     PortController? _port;
 
-    public EspmonService(ServiceSettings settings, BrowserPairing pairing)
+    public EspmonService(ServiceSettings settings, BrowserPairing pairing, BrowserSessionsHub browsers)
     {
         _settings = settings;
         _pairing = pairing;
+        _browsers = browsers;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -57,6 +62,7 @@ public sealed class EspmonService : BackgroundService
             return port;
         });
         var server = new PipeServer(_port, _thread, _settings, _pairing);
+        _browsers.Server = server;
         try
         {
             await server.RunAsync(stoppingToken);

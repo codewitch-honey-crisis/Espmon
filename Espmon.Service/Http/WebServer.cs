@@ -18,10 +18,19 @@ namespace Espmon.Service;
 /// private networks; keep its port list in step with appsettings.json.
 ///
 /// Only a paired browser (see <see cref="BrowserPairing"/>) gets anything but the pairing pages:
-///   GET pair.html         the form to enter the code (paired browsers are sent on to the start page)
-///   GET pair?code=NNNNNN  pairs this browser and sets its cookie
-///   GET api/paired        204 if this browser is paired, 401 if not
-/// Any other page sends an unpaired browser to pair.html; anything else answers 401.
+///   pair.html         the form to enter the code (paired browsers are sent on to the start page)
+///   pair?code=NNNNNN  pairs this browser and sets its cookie
+///   api/paired        204 if this browser is paired, 401 if not
+/// An unpaired browser opening any other page is sent to pair.html; anything else answers 401.
+///
+/// For a paired browser:
+///   ws                the WebSocket: the service protocol, as the application speaks it over
+///                     the pipe, limited to what <see cref="RequestHandler"/> allows browsers
+///   lib/...           the page's scripts, the protocol code and libespmon (WebAssembly)
+///   any other page    index.html, the web UI, which reads the path itself: "Traffic" and
+///                     "screens/Traffic" are the screen Traffic (devices/ comes later)
+/// So a screen named like one of these (screens, devices, lib, api, pair, pair.html, ws,
+/// index.html) is reached with screens/ in front of its name.
 /// </summary>
 [SupportedOSPlatform("windows")]
 sealed class WebServer : BackgroundService
@@ -36,14 +45,24 @@ sealed class WebServer : BackgroundService
     readonly int _port;
     readonly int _fallbackPort;
     readonly string _path;
+    readonly IBrowserSessions _browsers;
     readonly object _signalSync = new();
     TaskCompletionSource _settingsChanged = NewSignal();
+    // Cancelled when every browser is forgotten, to drop the connected ones
+    CancellationTokenSource _forgotten = new();
+    WebFile? _indexPage;
 
-    public WebServer(IConfiguration config, ILogger<WebServer> log, ServiceSettings settings, BrowserPairing pairing)
+    public WebServer(IConfiguration config, ILogger<WebServer> log, ServiceSettings settings, BrowserPairing pairing, IBrowserSessions browsers)
     {
         _log = log;
         _settings = settings;
         _pairing = pairing;
+        _browsers = browsers;
+        _pairing.Forgotten += () =>
+        {
+            var old = Interlocked.Exchange(ref _forgotten, new CancellationTokenSource());
+            old.Cancel();
+        };
         // Read by key rather than with configuration binding, which relies on reflection
         _port = ReadPort(config["Web:Port"], 80);
         _fallbackPort = ReadPort(config["Web:FallbackPort"], 8765);
@@ -137,7 +156,7 @@ sealed class WebServer : BackgroundService
                     _log.LogWarning("Web UI accept failed: {Message}", ex.Message);
                     continue;
                 }
-                _ = Task.Run(() => Handle(context), CancellationToken.None);
+                _ = Task.Run(() => HandleAsync(context, ct), CancellationToken.None);
             }
         }
     }
@@ -165,7 +184,7 @@ sealed class WebServer : BackgroundService
         return (listener, address);
     }
 
-    void Handle(HttpListenerContext context)
+    async Task HandleAsync(HttpListenerContext context, CancellationToken ct)
     {
         var request = context.Request;
         var response = context.Response;
@@ -208,7 +227,8 @@ sealed class WebServer : BackgroundService
                 response.Headers["Cache-Control"] = "no-store";
                 return;
             }
-            var isPage = relative.Length == 0 || relative.EndsWith('/') || relative.EndsWith(".html", StringComparison.OrdinalIgnoreCase);
+            // A page is anything the browser navigates to (as opposed to a script or image it loads)
+            var isPage = request.AcceptTypes?.Any(t => t.StartsWith("text/html", StringComparison.OrdinalIgnoreCase)) == true;
             var isPairPage = relative.Equals("pair.html", StringComparison.OrdinalIgnoreCase);
             if (!paired && !isPairPage)
             {
@@ -223,9 +243,21 @@ sealed class WebServer : BackgroundService
                 response.Redirect(root + "/");
                 return;
             }
-            if (paired && isPage) SetCookie(response, root, token!); // keeps it from expiring while in use
 
-            if (!WebResources.TryGet(relative, out var file))
+            if (relative.Equals("ws", StringComparison.OrdinalIgnoreCase))
+            {
+                await ServeWebSocketAsync(context, ct);
+                return;
+            }
+
+            WebFile? file;
+            if (isPage)
+            {
+                if (paired) SetCookie(response, root, token!); // keeps it from expiring while in use
+                // Every page but pair.html is the web UI, which reads the path itself
+                file = isPairPage && WebResources.TryGet(relative, out var pairPage) ? pairPage : IndexPage(root);
+            }
+            else if (!WebResources.TryGet(relative, out file))
             {
                 response.StatusCode = 404;
                 return;
@@ -240,7 +272,7 @@ sealed class WebServer : BackgroundService
                 return;
             }
             response.ContentLength64 = file.Data.Length;
-            if (request.HttpMethod == "GET") response.OutputStream.Write(file.Data);
+            if (request.HttpMethod == "GET") await response.OutputStream.WriteAsync(file.Data, ct);
         }
         catch (Exception ex)
         {
@@ -250,6 +282,61 @@ sealed class WebServer : BackgroundService
         finally
         {
             try { response.Close(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// index.html with its base address filled in, so its relative links work from any
+    /// path (/espmon/Traffic, /espmon/screens/Traffic, ...).
+    /// </summary>
+    WebFile IndexPage(string root)
+    {
+        if (_indexPage is { } page) return page;
+        if (!WebResources.TryGet("index.html", out var index)) throw new InvalidProgramException("index.html is not embedded");
+        var html = System.Text.Encoding.UTF8.GetString(index.Data).Replace("%BASE%", root + "/", StringComparison.Ordinal);
+        var data = System.Text.Encoding.UTF8.GetBytes(html);
+        var etag = "\"" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data), 0, 16).ToLowerInvariant() + "\"";
+        return _indexPage = new WebFile("index.html", data, index.ContentType, etag);
+    }
+
+    /// <summary>
+    /// The browser's live connection. Already known to be paired (the cookie came with
+    /// the upgrade request); checked here to come from our own page, since browsers send
+    /// cookies with WebSocket requests from any site.
+    /// </summary>
+    async Task ServeWebSocketAsync(HttpListenerContext context, CancellationToken ct)
+    {
+        var request = context.Request;
+        var response = context.Response;
+        if (!request.IsWebSocketRequest)
+        {
+            response.StatusCode = 400;
+            return;
+        }
+        var origin = request.Headers["Origin"];
+        var host = request.Headers["Host"];
+        if (string.IsNullOrEmpty(origin) || string.IsNullOrEmpty(host)
+            || !string.Equals(origin, "http://" + host, StringComparison.OrdinalIgnoreCase))
+        {
+            _log.LogWarning("Refused a WebSocket from {Origin} (expected http://{Host})", origin, host);
+            response.StatusCode = 403;
+            return;
+        }
+        if (!_browsers.IsReady)
+        {
+            response.StatusCode = 503; // the service is still starting; the page retries
+            return;
+        }
+        var socket = await context.AcceptWebSocketAsync(subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(20));
+        var name = $"Browser ({request.RemoteEndPoint?.Address})";
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _forgotten.Token);
+        await using var stream = new WebSocketFrameStream(socket.WebSocket);
+        try
+        {
+            await _browsers.ServeBrowserAsync(stream, name, linked.Token);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Net.WebSockets.WebSocketException)
+        {
         }
     }
 

@@ -1,0 +1,155 @@
+:root {
+  color-scheme: dark;
+  --text: #e6e6e6;
+  --muted: #9a9a9a;
+  --accent: #2b6cd4;
+}
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  color: var(--text);
+  font: 15px system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+/* Columns side by side: swipe left and right between them */
+#columns {
+  display: flex;
+  height: 100svh;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+#columns::-webkit-scrollbar { display: none; }
+
+/* Panels stacked in a column: swipe up and down between them, one at a time */
+.column {
+  flex: 0 0 100vw;
+  height: 100svh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-snap-type: y mandatory;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  scrollbar-width: none;
+}
+.column::-webkit-scrollbar { display: none; }
+
+.panel {
+  height: 100svh;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  position: relative;
+  box-sizing: border-box;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.panel canvas { display: block; }
+/* Device columns draw at the device's own resolution; keep its pixels sharp */
+.device .panel canvas { image-rendering: pixelated; cursor: pointer; }
+.device .panel.live canvas { cursor: default; }
+
+.panel .title {
+  display: flex;
+  gap: .6em;
+  align-items: baseline;
+  max-width: 92vw;
+  font-weight: 600;
+}
+.panel .title .where:empty { display: none; }
+.panel .title .where { color: var(--muted); font-weight: 500; }
+.panel .title .where::after { content: " ·"; }
+.panel .title .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel .title .position { color: var(--muted); font-weight: 400; font-size: .85em; }
+
+.panel .action {
+  font: inherit;
+  font-weight: 600;
+  padding: .55em 1.2em;
+  border-radius: 999px;
+  border: 0;
+  background: var(--accent);
+  color: white;
+}
+.panel .action:disabled { background: #2a2a2a; color: var(--muted); }
+.panel.live .action:disabled { background: #173a1f; color: #7fdc92; } /* "On Desk" */
+
+/* Sideways: the screen fills the display, the title and button float over the
+   corners least likely to matter (the graph, or the bars' far end) */
+@media (orientation: landscape) {
+  .panel { gap: 0; }
+  .panel .title, .panel .action {
+    position: absolute;
+    right: calc(env(safe-area-inset-right) + 10px);
+    font-size: 13px;
+  }
+  .panel .title {
+    bottom: calc(env(safe-area-inset-bottom) + 6px);
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: rgb(0 0 0 / .55);
+    opacity: .85;
+    pointer-events: none;
+  }
+  .panel .action { top: calc(env(safe-area-inset-top) + 8px); opacity: .9; }
+}
+
+.empty {
+  margin: 0;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 0 2em;
+  color: var(--muted);
+  box-sizing: border-box;
+}
+
+/* Which column you're in */
+#dots {
+  position: fixed;
+  bottom: calc(env(safe-area-inset-bottom) + 14px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 10px;
+  z-index: 1;
+}
+#dots[hidden] { display: none; }
+#dots .dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #555;
+}
+#dots .dot.current { background: var(--text); }
+
+#toast, #connection {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgb(40 40 40 / .92);
+  color: var(--text);
+  font-size: 14px;
+  max-width: 90vw;
+  text-align: center;
+  z-index: 2;
+}
+#toast { bottom: calc(env(safe-area-inset-bottom) + 40px); }
+#connection { top: calc(env(safe-area-inset-top) + 12px); }
+#toast[hidden], #connection[hidden] { display: none; }
+
+/* Sideways the screen fills the display; the dots would sit on it */
+@media (orientation: landscape) {
+  #dots { display: none; }
+}

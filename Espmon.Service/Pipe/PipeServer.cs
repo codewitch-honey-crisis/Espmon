@@ -63,6 +63,19 @@ sealed class PipeServer
         await Task.WhenAll(running);
     }
 
+    /// <summary>True once <see cref="RunAsync"/> is accepting clients.</summary>
+    public bool IsReady => _handler != null;
+
+    /// <summary>
+    /// Serves a browser (the web UI's WebSocket, already authenticated) like a pipe
+    /// client, limited to what <see cref="RequestHandler"/> allows browsers.
+    /// </summary>
+    public Task ServeBrowserAsync(Stream stream, string name, CancellationToken cancellationToken)
+    {
+        var handler = _handler ?? throw new InvalidOperationException("The service is still starting.");
+        return ServeAsync(new ClientConnection(stream, handler, isBrowser: true) { Name = name }, cancellationToken);
+    }
+
     async Task ServeAsync(ClientConnection client, CancellationToken stoppingToken)
     {
         _clients.TryAdd(client, 0);
