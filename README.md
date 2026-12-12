@@ -58,6 +58,65 @@ Open `Espmon.slnx` in Visual Studio, right click on the Installer project, and c
 ![Espmon 4 Application (Device screen)](espmon4app2.jpg)
 ![Espmon 4 Firmware](espmon4.jpg)
 
+# Web access (phones and other PCs)
+
+The Espmon service also serves a web page, so you can look at your screens and switch what your devices show from a phone, a tablet or another PC on your home network. The application doesn't need to be running.
+
+### Opening it
+
+Open **Settings** (the gear at the bottom of the application's menu). With **Allow web access** checked (it is by default), Settings shows the address, a QR code and a pairing code. The address is normally:
+
+```
+http://<your PC's name>/espmon/
+```
+
+For example `http://heavy/espmon/` on a PC named HEAVY. If another program already owns port 80, Espmon uses port 8765 instead (`http://heavy:8765/espmon/`). Settings always shows the address actually in use. If your phone can't find the PC by name, try `<name>.local` or the PC's IP address (from `ipconfig`).
+
+### Pairing a browser
+
+Each phone or browser has to be paired once before it can see anything:
+
+- Scan the QR code in Settings with the phone's camera. That opens the page already paired.
+- Or open the address and type the 6-digit pairing code from Settings.
+
+A code works once. A new one appears after every pairing, and after a few wrong guesses. A paired browser stays paired until you click **Forget all browsers** in Settings (it asks first), which also disconnects any browser that has the page open. Clearing a browser's cookies, or not opening the page for over a year, means pairing that browser again.
+
+### Using it
+
+- **Swipe up and down** to go through the screens, one per swipe. Only the screen you're looking at fetches new values.
+- **Swipe left and right** to go from all your screens to each connected device. The dots at the bottom show where you are.
+- In a device's column, its current screen is marked **On *device*** and shows exactly what the device shows. Its other screens are previews: tap **Show on *device*** (or the screen itself) to switch the device to it. If someone presses the device's button while you're watching, the page follows.
+- Hold the phone upright to see screens device-shaped, or turn it sideways to fill the display.
+
+The address in the browser follows what you're looking at, so you can bookmark or share any screen or device:
+
+| Address | Opens |
+| --- | --- |
+| `/espmon/` | the first screen |
+| `/espmon/Traffic` | the screen Traffic, or the device Traffic if no screen has that name |
+| `/espmon/screens/Traffic` | the screen Traffic |
+| `/espmon/devices/Desk` | the device Desk, on the screen it's showing |
+| `/espmon/devices/Desk/Traffic` | the device Desk, at its Traffic screen |
+
+A screen or device named `screens`, `devices`, `lib`, `api`, `pair`, `pair.html`, `ws` or `index.html` needs the `screens/` or `devices/` part.
+
+A browser can look at screens and devices and switch which screen a device shows. Editing screens or devices, flashing and changing settings are only done from the application.
+
+### Settings
+
+- **Allow web access**: when unchecked, the service stops serving the page right away. Paired browsers stay paired for when you turn it back on.
+- **Enable devices**: when unchecked, Espmon releases every serial port so other tools (a serial monitor, a flasher) can use them, and opens none until you check it again. A device being flashed is left alone until the flash finishes.
+
+The service keeps both settings, so they apply whether or not the application is running.
+
+### Network and security
+
+- The installer adds a Windows Firewall rule, **Espmon Web UI**, that lets other devices reach ports 80 and 8765 on **Private** networks only. If Windows has your home network set to Public, other devices won't be able to connect: set it to Private in Windows' network settings. Uninstalling removes the rule.
+- Espmon shares port 80 through Windows' built-in web server (http.sys) and only claims the `/espmon/` path, so other programs using port 80 that way (IIS, for instance) keep working.
+- The page is plain `http`, meant for your home network. Don't forward these ports from your router to the internet.
+- The port numbers and the `espmon` path can be changed in the `Web` section of `appsettings.json` in the install folder. Restart the Espmon service afterwards. The firewall rule only covers ports 80 and 8765.
+- If Settings says the web UI isn't running, the service couldn't claim either port. Event Viewer (Windows Logs, Application) has the reason.
+
 # Hardware Monitor Query Language — Reference
 
 A query is a small expression that selects some hardware sensors and (optionally) crunches
