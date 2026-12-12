@@ -121,6 +121,7 @@ internal static unsafe partial class Program
 
         // Best effort: a missing/already-stopped service must not abort the file removal.
         try { ServiceCleanup(); } catch { /* ignore -- proceed to delete files */ }
+        try { RemoveFirewallRule(); } catch { /* ignore */ }
 
         // The data folder (screens, devices, providers.json) is inside the install directory.
         DeleteInstallDirectory(installDir);
@@ -132,6 +133,31 @@ internal static unsafe partial class Program
 
         MessageBoxW(0, AppName + " has been uninstalled.", AppName, MB_ICONINFORMATION);
         MaybePromptReboot(0);
+    }
+
+    // ---- Firewall: the browser UI (Espmon.Service's WebServer) ---------------
+    // http.sys traffic arrives through the System process, not Espmon.Service.exe,
+    // so a per-program rule can't match it: the rule is per port. Keep WebPorts in
+    // step with Web:Port / Web:FallbackPort in Espmon.Service\appsettings.json.
+    private const string FirewallRuleName = "Espmon Web UI";
+
+    private static void RemoveFirewallRule() =>
+        RunNetsh("advfirewall firewall delete rule name=\"" + FirewallRuleName + "\"");
+
+    // Runs netsh.exe hidden and returns its exit code.
+    private static int RunNetsh(string args)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), args)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+        };
+        using var p = System.Diagnostics.Process.Start(psi)
+            ?? throw new InvalidOperationException("netsh.exe could not be started");
+        p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return p.ExitCode;
     }
 
     // ---- Service: stop then delete (best effort) ---------------------------

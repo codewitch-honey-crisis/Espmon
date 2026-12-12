@@ -64,5 +64,9 @@ public partial struct SessionFlashRequest : IServiceMessage<SessionFlashRequest>
 public partial struct SessionScreenEvent : IServiceMessage<SessionScreenEvent> { }
 public partial struct SessionDataEvent : IServiceMessage<SessionDataEvent> { }
 public partial struct FlashProgressEvent : IServiceMessage<FlashProgressEvent> { }
+public partial struct Settings : IServiceMessage<Settings> { }
+public partial struct SettingsResponse : IServiceMessage<SettingsResponse> { }
+public partial struct WebPairing : IServiceMessage<WebPairing> { }
+public partial struct WebPairingResponse : IServiceMessage<WebPairingResponse> { }
 public partial struct FirmwareBoard : IServiceMessage<FirmwareBoard> { }
 public partial struct FirmwareListResponse : IServiceMessage<FirmwareListResponse> { }

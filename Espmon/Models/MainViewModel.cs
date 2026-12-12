@@ -1,6 +1,8 @@
 ﻿using Espmon.Service;
 
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 using System;
 using System.Collections.ObjectModel;
@@ -8,6 +10,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Runtime.Versioning;
 using System.Threading.Tasks;
 
@@ -119,6 +122,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (screen != null) SelectedScreenEntry = screen;
         if (previousSession != null) SelectedSessionEntry = store.FindSession(previousSession);
         if (_selectedSession == null && previousDevice != null) SelectedSessionEntry = store.FindDeviceEntry(previousDevice);
+
+        client.SettingsChanged += settings => { _settings = settings; NotifySettings(); };
+        client.WebPairingChanged += SetPairing;
+        await Run(async () =>
+        {
+            _settings = await client.GetSettingsAsync();
+            SetPairing(await client.GetWebPairingAsync());
+            NotifySettings();
+        }, message => SettingsMessage = message);
         return true;
     }
 
@@ -130,6 +142,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _deviceEditor?.Session?.Reset();
         _flashInProgress = false;
         Notify(nameof(IsConnected));
+        Notify(nameof(WebNotListeningVisibility));
         ServiceLost?.Invoke(this, EventArgs.Empty);
     }
 
@@ -588,6 +601,140 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     public Visibility ProviderPanelVisibility => _selectedProvider != null ? Visibility.Visible : Visibility.Collapsed;
+
+    // ---- settings -----------------------------------------------------------------
+    // Kept by the service; these mirror it and change it.
+
+    Settings _settings = new() { DevicesEnabled = true, WebEnabled = true };
+    WebPairing _pairing;
+    ImageSource? _pairQrImage;
+    string _settingsMessage = string.Empty;
+
+    public bool DevicesEnabled
+    {
+        get => _settings.DevicesEnabled;
+        set
+        {
+            if (value == _settings.DevicesEnabled) return;
+            var wanted = _settings;
+            wanted.DevicesEnabled = value;
+            _ = ApplySettingsAsync(wanted);
+        }
+    }
+
+    public bool WebEnabled
+    {
+        get => _settings.WebEnabled;
+        set
+        {
+            if (value == _settings.WebEnabled) return;
+            var wanted = _settings;
+            wanted.WebEnabled = value;
+            _ = ApplySettingsAsync(wanted);
+        }
+    }
+
+    public string SettingsMessage
+    {
+        get => _settingsMessage;
+        private set { if (value == _settingsMessage) return; _settingsMessage = value; Notify(); }
+    }
+
+    /// <summary>Where the browser UI is, e.g. http://heavy/espmon/. Empty when it isn't running.</summary>
+    public string WebUrl => _pairing.Url;
+    public Uri? WebUri => Uri.TryCreate(_pairing.Url, UriKind.Absolute, out var uri) ? uri : null;
+    public string PairingCode => _pairing.Code;
+    /// <summary>A QR code of the pairing link: scanning it opens the browser UI already paired.</summary>
+    public ImageSource? PairQrImage => _pairQrImage;
+    public string PairedCountText => _pairing.PairedCount switch
+    {
+        0 => "No browsers are paired.",
+        1 => "1 browser is paired.",
+        var n => $"{n} browsers are paired."
+    };
+    public bool CanForgetBrowsers => _pairing.PairedCount > 0;
+    public Visibility WebDetailsVisibility => _settings.WebEnabled && !string.IsNullOrEmpty(_pairing.Url) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility WebNotListeningVisibility => _settings.WebEnabled && string.IsNullOrEmpty(_pairing.Url) && IsConnected ? Visibility.Visible : Visibility.Collapsed;
+
+    async Task ApplySettingsAsync(Settings wanted)
+    {
+        var previous = _settings;
+        _settings = wanted; // show the change right away
+        NotifySettings();
+        var store = _store;
+        if (store == null)
+        {
+            _settings = previous;
+            NotifySettings();
+            return;
+        }
+        await Run(async () => _settings = await store.Client.SetSettingsAsync(wanted), message =>
+        {
+            if (message.Length != 0) _settings = previous;
+            SettingsMessage = message;
+        });
+        NotifySettings();
+    }
+
+    /// <summary>Unpairs every browser (the window asks first).</summary>
+    public async Task ForgetBrowsersAsync()
+    {
+        var store = _store;
+        if (store == null) return;
+        await Run(async () => SetPairing(await store.Client.ForgetBrowsersAsync()), message => SettingsMessage = message);
+    }
+
+    void SetPairing(WebPairing pairing)
+    {
+        var redraw = pairing.PairUrl != _pairing.PairUrl || _pairQrImage == null;
+        _pairing = pairing;
+        if (redraw) _pairQrImage = MakeQrImage(pairing.PairUrl);
+        NotifySettings();
+    }
+
+    void NotifySettings()
+    {
+        Notify(nameof(DevicesEnabled));
+        Notify(nameof(WebEnabled));
+        Notify(nameof(WebUrl));
+        Notify(nameof(WebUri));
+        Notify(nameof(PairingCode));
+        Notify(nameof(PairQrImage));
+        Notify(nameof(PairedCountText));
+        Notify(nameof(CanForgetBrowsers));
+        Notify(nameof(WebDetailsVisibility));
+        Notify(nameof(WebNotListeningVisibility));
+    }
+
+    static ImageSource? MakeQrImage(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        var modules = QrCode.Encode(text);
+        const int scale = 8, quiet = 4; // the standard asks for 4 light modules around it
+        int count = modules.GetLength(0);
+        int size = (count + quiet * 2) * scale;
+        var pixels = new byte[size * size * 4]; // BGRA
+        for (int y = 0; y < size; y++)
+        {
+            int my = y / scale - quiet;
+            for (int x = 0; x < size; x++)
+            {
+                int mx = x / scale - quiet;
+                bool dark = my >= 0 && my < count && mx >= 0 && mx < count && modules[my, mx];
+                byte value = dark ? (byte)0 : (byte)255;
+                int i = (y * size + x) * 4;
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = value;
+                pixels[i + 3] = 255;
+            }
+        }
+        var bitmap = new WriteableBitmap(size, size);
+        using (var stream = bitmap.PixelBuffer.AsStream())
+        {
+            stream.Write(pixels, 0, pixels.Length);
+        }
+        bitmap.Invalidate();
+        return bitmap;
+    }
 
     // ---- helpers ------------------------------------------------------------------
 

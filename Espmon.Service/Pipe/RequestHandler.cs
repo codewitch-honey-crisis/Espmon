@@ -17,16 +17,20 @@ sealed class RequestHandler
     readonly ControllerThread _thread;
     readonly EditLocks _locks;
     readonly HardwareQueries _queries;
+    readonly ServiceSettings _settings;
+    readonly BrowserPairing _pairing;
     readonly CancellationToken _stopping;
     // Unsaved screen definitions each client is previewing, by screen name, so a
     // draft keeps its expression objects (and their history) between polls.
     readonly Dictionary<ClientConnection, Dictionary<string, (string Json, ScreenController Screen)>> _drafts = [];
 
-    public RequestHandler(PortController port, ControllerThread thread, EditLocks locks, CancellationToken stopping)
+    public RequestHandler(PortController port, ControllerThread thread, EditLocks locks, ServiceSettings settings, BrowserPairing pairing, CancellationToken stopping)
     {
         _port = port;
         _thread = thread;
         _locks = locks;
+        _settings = settings;
+        _pairing = pairing;
         _queries = new HardwareQueries(port);
         _stopping = stopping;
     }
@@ -248,6 +252,22 @@ sealed class RequestHandler
                         session.SetScreenIndex(req.ScreenIndex);
                         return Session(cmd, id, session);
                     }
+
+                // ---- settings and browser pairing
+                case CmdSettingsGet:
+                    return One(cmd, id, new SettingsResponse { Status = ServiceFrame.Ok, Settings = _settings.Current });
+                case CmdSettingsSet:
+                    {
+                        var settings = _settings.Update(ServiceFrame.Decode<Settings>(payload));
+                        // Applied here as well as at startup; the web server follows the setting itself.
+                        _port.DevicesEnabled = settings.DevicesEnabled;
+                        return One(cmd, id, new SettingsResponse { Status = ServiceFrame.Ok, Settings = settings });
+                    }
+                case CmdWebPairingGet:
+                    return One(cmd, id, new WebPairingResponse { Status = ServiceFrame.Ok, Pairing = _pairing.Info });
+                case CmdWebForgetBrowsers:
+                    _pairing.ForgetAll();
+                    return One(cmd, id, new WebPairingResponse { Status = ServiceFrame.Ok, Pairing = _pairing.Info });
 
                 case CmdFirmwareList:
                     return One(cmd, id, new FirmwareListResponse

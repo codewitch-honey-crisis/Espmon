@@ -6,14 +6,23 @@
 <style>
   body { background:#222; color:#ccc; font:14px system-ui, sans-serif; margin:16px; }
   canvas { display:block; image-rendering:pixelated; border:1px solid #444; }
-  #status { margin-top:8px; }
+  #status, #pairing { margin-top:8px; }
+  a { color:#8cf; }
 </style>
 </head>
 <body>
 <canvas id="screen"></canvas>
+<div id="pairing"></div>
 <div id="status">loading…</div>
 <script type="module">
 import createLibEspmon from './libespmon.js';
+
+// Pairing status (test aid until the real UI exists)
+fetch('api/paired', { cache: 'no-store' }).then(r => {
+  document.getElementById('pairing').innerHTML = r.status === 204
+    ? 'This browser is paired.'
+    : 'This browser is not paired. <a href="pair.html">Pair it</a>';
+}).catch(() => {});
 
 const params = new URLSearchParams(location.search);
 const W = +(params.get('w') || 800), H = +(params.get('h') || 480);

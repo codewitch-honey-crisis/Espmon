@@ -50,6 +50,24 @@ public sealed class PortController : IDisposable
     public ControllerThread SyncContext { get; }
     public bool IsStarted { get; private set; }
 
+    bool _devicesEnabled = true;
+
+    /// <summary>
+    /// When false, every serial port is released and none are opened, so other
+    /// tools can use them. A board being flashed is kept until the flash ends.
+    /// Controller thread only.
+    /// </summary>
+    public bool DevicesEnabled
+    {
+        get => _devicesEnabled;
+        set
+        {
+            if (_devicesEnabled == value) return;
+            _devicesEnabled = value;
+            if (IsStarted) RefreshSessions();
+        }
+    }
+
     public IReadOnlyList<ProviderController> Providers => _providers;
     public IReadOnlyList<ScreenController> Screens => _screens;
     public IReadOnlyList<DeviceController> Devices => _devices;
@@ -487,15 +505,19 @@ public sealed class PortController : IDisposable
     public void RefreshSessions()
     {
         var ports = new Dictionary<string, PortEntry>(StringComparer.OrdinalIgnoreCase);
-        try
+        // Devices switched off: treat every port as gone, which releases them all.
+        if (_devicesEnabled)
         {
-            foreach (var port in EspSerialSession.GetPorts()) ports.TryAdd(port.SerialNumber, port);
-        }
-        catch (Exception ex)
-        {
-            // Keep the current sessions rather than dropping them all on a transient failure.
-            Console.Error.WriteLine($"[Espmon.Service] could not enumerate serial ports: {ex.Message}");
-            return;
+            try
+            {
+                foreach (var port in EspSerialSession.GetPorts()) ports.TryAdd(port.SerialNumber, port);
+            }
+            catch (Exception ex)
+            {
+                // Keep the current sessions rather than dropping them all on a transient failure.
+                Console.Error.WriteLine($"[Espmon.Service] could not enumerate serial ports: {ex.Message}");
+                return;
+            }
         }
 
         for (var i = _sessions.Count - 1; i >= 0; --i)

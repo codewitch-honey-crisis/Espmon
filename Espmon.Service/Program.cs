@@ -12,7 +12,12 @@ public static class Program
         //   * launched from a console -> ConsoleLifetime (Ctrl-C to stop)
         var builder = Host.CreateApplicationBuilder(args);
         builder.Services.AddWindowsService(options => options.ServiceName = "Espmon Hardware Monitor Service");
+        // Shared by the pipe (the application) and the web server (browsers)
+        var dataPath = EspmonService.ResolveDataPath();
+        builder.Services.AddSingleton(new ServiceSettings(dataPath));
+        builder.Services.AddSingleton(new BrowserPairing(dataPath));
         builder.Services.AddHostedService<EspmonService>();
+        builder.Services.AddHostedService<WebServer>();
         builder.Build().Run();
     }
 }
@@ -25,8 +30,16 @@ public static class Program
 [SupportedOSPlatform("windows")]
 public sealed class EspmonService : BackgroundService
 {
+    readonly ServiceSettings _settings;
+    readonly BrowserPairing _pairing;
     ControllerThread? _thread;
     PortController? _port;
+
+    public EspmonService(ServiceSettings settings, BrowserPairing pairing)
+    {
+        _settings = settings;
+        _pairing = pairing;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -38,11 +51,12 @@ public sealed class EspmonService : BackgroundService
         var dataPath = ResolveDataPath();
         _port = await _thread.InvokeAsync(() =>
         {
-            var port = new PortController(dataPath, _thread);
+            // Before Start, so switched-off devices are never opened
+            var port = new PortController(dataPath, _thread) { DevicesEnabled = _settings.Current.DevicesEnabled };
             port.Start();
             return port;
         });
-        var server = new PipeServer(_port, _thread);
+        var server = new PipeServer(_port, _thread, _settings, _pairing);
         try
         {
             await server.RunAsync(stoppingToken);
@@ -68,7 +82,7 @@ public sealed class EspmonService : BackgroundService
     /// next to the service exe, so they stay with the install instead of in a
     /// user profile. ESPMON_DATA_PATH overrides it (for development and tests).
     /// </summary>
-    static string ResolveDataPath()
+    internal static string ResolveDataPath()
     {
         var dataPath = Environment.GetEnvironmentVariable("ESPMON_DATA_PATH");
         if (string.IsNullOrWhiteSpace(dataPath)) dataPath = Path.Combine(AppContext.BaseDirectory, "data");

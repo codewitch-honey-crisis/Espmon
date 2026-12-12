@@ -58,17 +58,21 @@ export const SESSION_FLASH_REQUEST_SIZE = 130;
 export const SESSION_SCREEN_EVENT_SIZE = 228;
 export const SESSION_DATA_EVENT_SIZE = 101;
 export const FLASH_PROGRESS_EVENT_SIZE = 198;
+export const SETTINGS_SIZE = 2;
+export const SETTINGS_RESPONSE_SIZE = 261;
+export const WEB_PAIRING_SIZE = 665;
+export const WEB_PAIRING_RESPONSE_SIZE = 924;
 export const FIRMWARE_BOARD_SIZE = 194;
 export const FIRMWARE_LIST_RESPONSE_SIZE = 6471;
 
-export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139 });
+export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141 });
 export const ServiceResult = Object.freeze({ ResultOk: 0, ResultError: 1, ResultNotFound: 2, ResultConflict: 3, ResultAlreadyExists: 4, ResultInvalid: 5, ResultUnavailable: 6, ResultUnknownCommand: 7, ResultLocked: 8 });
 export const LockKind = Object.freeze({ LockScreen: 0, LockDevice: 1 });
 export const SessionStatus = Object.freeze({ Closed: 0, Connecting: 1, Resetting: 2, Negotiating: 3, Busy: 4, ReadyForData: 5, NeedScreen: 6, RequiresFlash: 7, Flashing: 8 });
 export const FirmwareUpgrade = Object.freeze({ Required: 0, Suggested: 1, NotRequired: 2 });
 export const DeviceInput = Object.freeze({ InputNone: 0, InputTouch: 1, InputButton: 2 });
 export const FrameFlags = Object.freeze({ FrameFlagNone: 0, FrameFlagMore: 1 });
-export const ServiceEvents = Object.freeze({ EventsNone: 0, EventsSessions: 1, EventsSessionData: 2, EventsScreens: 4, EventsDevices: 8, EventsProviders: 16, EventsFlashProgress: 32, EventsLocks: 64, EventsAll: 127 });
+export const ServiceEvents = Object.freeze({ EventsNone: 0, EventsSessions: 1, EventsSessionData: 2, EventsScreens: 4, EventsDevices: 8, EventsProviders: 16, EventsFlashProgress: 32, EventsLocks: 64, EventsSettings: 128, EventsAll: 255 });
 
 export function frameHeaderRead(u8, offset = 0, outBytesRead = null) {
   u8 = asBytes(u8);
@@ -3431,6 +3435,218 @@ export function flashProgressEventSize(obj) {
   size += 1 + utf8Bounded(obj.serialNumber, 64);
   size += 1 + utf8Bounded(obj.action, 128);
   size += 4;
+  return size;
+}
+
+export function settingsRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  if (off + 1 > u8.byteLength) return null;
+  result.devicesEnabled = (u8[off]) !== 0;
+  off += 1;
+  if (off + 1 > u8.byteLength) return null;
+  result.webEnabled = (u8[off]) !== 0;
+  off += 1;
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function settingsWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = (obj.devicesEnabled ? 1 : 0) & 0xFF;
+  off += 1;
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = (obj.webEnabled ? 1 : 0) & 0xFF;
+  off += 1;
+  return off - offset;
+}
+
+export function settingsSize(obj) {
+  let size = 0;
+  size += 1;
+  size += 1;
+  return size;
+}
+
+export function settingsResponseRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  { // nested status
+    const nb = [0];
+    const item = statusRead(u8, off, nb);
+    if (item === null) return null;
+    result.status = item;
+    off += nb[0];
+  }
+  { // nested settings
+    const nb = [0];
+    const item = settingsRead(u8, off, nb);
+    if (item === null) return null;
+    result.settings = item;
+    off += nb[0];
+  }
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function settingsResponseWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  { // nested status
+    if (obj.status == null) return -1;
+    const w = statusWrite(obj.status, u8, off);
+    if (w < 0) return -1;
+    off += w;
+  }
+  { // nested settings
+    if (obj.settings == null) return -1;
+    const w = settingsWrite(obj.settings, u8, off);
+    if (w < 0) return -1;
+    off += w;
+  }
+  return off - offset;
+}
+
+export function settingsResponseSize(obj) {
+  let size = 0;
+  size += statusSize(obj.status);
+  size += settingsSize(obj.settings);
+  return size;
+}
+
+export function webPairingRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  { // string url
+    if (off + 2 > u8.byteLength) return null;
+    const len = dv.getUint16(off, true);
+    off += 2;
+    if (len > 256 || off + len > u8.byteLength) return null;
+    result.url = decodeUtf8(u8, off, len);
+    off += len;
+  }
+  { // string code
+    if (off + 1 > u8.byteLength) return null;
+    const len = u8[off];
+    off += 1;
+    if (len > 16 || off + len > u8.byteLength) return null;
+    result.code = decodeUtf8(u8, off, len);
+    off += len;
+  }
+  { // string pairUrl
+    if (off + 2 > u8.byteLength) return null;
+    const len = dv.getUint16(off, true);
+    off += 2;
+    if (len > 384 || off + len > u8.byteLength) return null;
+    result.pairUrl = decodeUtf8(u8, off, len);
+    off += len;
+  }
+  if (off + 4 > u8.byteLength) return null;
+  result.pairedCount = dv.getUint32(off, true);
+  off += 4;
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function webPairingWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  { // string url
+    const enc = encodeUtf8Bounded(obj.url, 256);
+    if (off + 2 + enc.length > u8.byteLength) return -1;
+    dv.setUint16(off, enc.length, true);
+    off += 2;
+    u8.set(enc, off);
+    off += enc.length;
+  }
+  { // string code
+    const enc = encodeUtf8Bounded(obj.code, 16);
+    if (off + 1 + enc.length > u8.byteLength) return -1;
+    u8[off] = enc.length & 0xFF;
+    off += 1;
+    u8.set(enc, off);
+    off += enc.length;
+  }
+  { // string pairUrl
+    const enc = encodeUtf8Bounded(obj.pairUrl, 384);
+    if (off + 2 + enc.length > u8.byteLength) return -1;
+    dv.setUint16(off, enc.length, true);
+    off += 2;
+    u8.set(enc, off);
+    off += enc.length;
+  }
+  if (off + 4 > u8.byteLength) return -1;
+  dv.setUint32(off, obj.pairedCount, true);
+  off += 4;
+  return off - offset;
+}
+
+export function webPairingSize(obj) {
+  let size = 0;
+  size += 2 + utf8Bounded(obj.url, 256);
+  size += 1 + utf8Bounded(obj.code, 16);
+  size += 2 + utf8Bounded(obj.pairUrl, 384);
+  size += 4;
+  return size;
+}
+
+export function webPairingResponseRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  { // nested status
+    const nb = [0];
+    const item = statusRead(u8, off, nb);
+    if (item === null) return null;
+    result.status = item;
+    off += nb[0];
+  }
+  { // nested pairing
+    const nb = [0];
+    const item = webPairingRead(u8, off, nb);
+    if (item === null) return null;
+    result.pairing = item;
+    off += nb[0];
+  }
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function webPairingResponseWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  { // nested status
+    if (obj.status == null) return -1;
+    const w = statusWrite(obj.status, u8, off);
+    if (w < 0) return -1;
+    off += w;
+  }
+  { // nested pairing
+    if (obj.pairing == null) return -1;
+    const w = webPairingWrite(obj.pairing, u8, off);
+    if (w < 0) return -1;
+    off += w;
+  }
+  return off - offset;
+}
+
+export function webPairingResponseSize(obj) {
+  let size = 0;
+  size += statusSize(obj.status);
+  size += webPairingSize(obj.pairing);
   return size;
 }
 

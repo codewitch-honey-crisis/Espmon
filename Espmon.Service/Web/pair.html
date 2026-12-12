@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pair with Espmon</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px system-ui, sans-serif; margin: 0; min-height: 100vh;
+         display: flex; align-items: center; justify-content: center; background: Canvas; color: CanvasText; }
+  main { width: min(22rem, 90vw); text-align: center; }
+  h1 { font-size: 1.4rem; font-weight: 600; margin: 0 0 .5rem; }
+  p { margin: .5rem 0 1.25rem; opacity: .8; line-height: 1.4; }
+  input { font: 600 2rem ui-monospace, monospace; letter-spacing: .4em; text-align: center;
+          width: 100%; box-sizing: border-box; padding: .6rem .2rem .6rem .6rem; border-radius: .5rem;
+          border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); background: Field; color: FieldText; }
+  button { font: inherit; font-weight: 600; margin-top: 1rem; width: 100%; padding: .8rem; border: 0;
+           border-radius: .5rem; background: #2b6cd4; color: white; }
+  .wrong { color: #d33; font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pair this browser</h1>
+  <p id="wrong" class="wrong" hidden>That code didn't work. Check the code shown in Espmon and try again.</p>
+  <p>Enter the code from <b>Settings</b> in the Espmon app on your PC, or scan the QR code shown there. You only need to do this once.</p>
+  <form action="pair" method="get" autocomplete="off">
+    <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autofocus aria-label="Pairing code">
+    <button type="submit">Pair</button>
+  </form>
+</main>
+<script>
+  if (new URLSearchParams(location.search).has('wrong')) document.getElementById('wrong').hidden = false;
+</script>
+</body>
+</html>

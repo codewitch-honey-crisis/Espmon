@@ -3,7 +3,7 @@
     <Window.SystemBackdrop>
         <MicaBackdrop />
     </Window.SystemBackdrop>
-    <NavigationView x:Name="navView" IsBackButtonVisible="Collapsed" IsSettingsVisible="False" PaneDisplayMode="Left" PaneClosing="navView_PaneClosing" PaneOpening="navView_PaneOpening" DisplayModeChanged="navView_DisplayModeChanged" ItemInvoked="navView_ItemInvoked">
+    <NavigationView x:Name="navView" IsBackButtonVisible="Collapsed" IsSettingsVisible="True" PaneDisplayMode="Left" PaneClosing="navView_PaneClosing" PaneOpening="navView_PaneOpening" DisplayModeChanged="navView_DisplayModeChanged" ItemInvoked="navView_ItemInvoked">
         <NavigationView.MenuItems>
             <NavigationViewItem Icon="SwitchApps"  Content="Screens" Tag="screens"/>
             <NavigationViewItem Icon="Link" Content="Devices" Tag="devices"/>
@@ -243,6 +243,42 @@
                     </ScrollViewer>
                 </Grid>
             </Grid>
+
+            <!-- ======================= Settings ======================= -->
+            <ScrollViewer x:Name="settingsPanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel Padding="24" Spacing="12" MaxWidth="560" HorizontalAlignment="Left">
+                    <TextBlock Text="Settings" Style="{ThemeResource TitleTextBlockStyle}"/>
+                    <TextBlock Text="{x:Bind ViewModel.SettingsMessage, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+
+                    <CheckBox Content="Enable devices" IsChecked="{x:Bind ViewModel.DevicesEnabled, Mode=TwoWay}"/>
+                    <TextBlock Text="When this is off, Espmon releases every serial port so other tools can use them." TextWrapping="Wrap"
+                               Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="28,-8,0,0"/>
+
+                    <CheckBox Content="Allow web access" IsChecked="{x:Bind ViewModel.WebEnabled, Mode=TwoWay}"/>
+                    <TextBlock Text="View screens and switch them from a phone or another PC on your network." TextWrapping="Wrap"
+                               Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="28,-8,0,0"/>
+
+                    <StackPanel Spacing="12" Margin="28,0,0,0" Visibility="{x:Bind ViewModel.WebDetailsVisibility, Mode=OneWay}">
+                        <HyperlinkButton Content="{x:Bind ViewModel.WebUrl, Mode=OneWay}" NavigateUri="{x:Bind ViewModel.WebUri, Mode=OneWay}" Padding="0"/>
+                        <TextBlock Text="To pair a phone, scan this code with its camera. Or open the address above on it and enter the pairing code. Each browser only needs to pair once." TextWrapping="Wrap"/>
+                        <!-- QR codes need a light background, whatever the theme -->
+                        <Border Background="White" HorizontalAlignment="Left" CornerRadius="4">
+                            <Image Source="{x:Bind ViewModel.PairQrImage, Mode=OneWay}" Width="220" Height="220" Stretch="Uniform"/>
+                        </Border>
+                        <TextBlock>
+                            <Run Text="Pairing code: "/><Run Text="{x:Bind ViewModel.PairingCode, Mode=OneWay}" FontFamily="Consolas" FontWeight="SemiBold" FontSize="18"/>
+                        </TextBlock>
+                    </StackPanel>
+                    <TextBlock Margin="28,0,0,0" TextWrapping="Wrap" Visibility="{x:Bind ViewModel.WebNotListeningVisibility, Mode=OneWay}"
+                               Text="The web UI isn't running. The service could not claim its port; Event Viewer (Windows Logs, Application) has the details."/>
+
+                    <StackPanel Spacing="8" Margin="28,4,0,0">
+                        <TextBlock Text="{x:Bind ViewModel.PairedCountText, Mode=OneWay}"/>
+                        <Button x:Name="forgetBrowsersButton" Content="Forget all browsers" Click="forgetBrowsersButton_Click"
+                                IsEnabled="{x:Bind ViewModel.CanForgetBrowsers, Mode=OneWay}"/>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Grid>
     </NavigationView>
 </Window>

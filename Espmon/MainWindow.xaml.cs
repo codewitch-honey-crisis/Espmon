@@ -128,6 +128,7 @@ public sealed partial class MainWindow : Window
         screensPanel.Visibility = tag == "screens" ? Visibility.Visible : Visibility.Collapsed;
         devicesPanel.Visibility = tag == "devices" ? Visibility.Visible : Visibility.Collapsed;
         providersPanel.Visibility = tag == "providers" ? Visibility.Visible : Visibility.Collapsed;
+        settingsPanel.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
         ViewModel.SetScreensVisible(tag == "screens");
     }
 
@@ -135,7 +136,8 @@ public sealed partial class MainWindow : Window
 
     private async void navView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
     {
-        var tag = args.InvokedItemContainer?.Tag?.ToString();
+        // The built-in Settings item (the gear at the bottom) has no tag of ours
+        var tag = args.IsSettingsInvoked ? "settings" : args.InvokedItemContainer?.Tag?.ToString();
         // Clicking the open page again closes it, as before.
         if (tag == lastInvokedTag)
         {
@@ -159,6 +161,23 @@ public sealed partial class MainWindow : Window
     private void navView_PaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args) => ShowPanel(lastInvokedTag);
 
     private void navView_PaneOpening(NavigationView sender, object args) => ShowPanel(lastInvokedTag);
+
+    // ---- settings ---------------------------------------------------------------
+
+    private async void forgetBrowsersButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Forget all browsers?",
+            Content = "Every phone and browser paired with Espmon will have to pair again, with a new code.",
+            PrimaryButtonText = "Forget",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        await ViewModel.ForgetBrowsersAsync();
+    }
 
     // ---- screens ----------------------------------------------------------------
 

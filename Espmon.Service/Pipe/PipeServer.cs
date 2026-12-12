@@ -17,18 +17,22 @@ sealed class PipeServer
     readonly ControllerThread _thread;
     readonly ConcurrentDictionary<ClientConnection, byte> _clients = new();
     readonly EditLocks _locks = new();
+    readonly ServiceSettings _settings;
+    readonly BrowserPairing _pairing;
     RequestHandler? _handler;
 
-    public PipeServer(PortController port, ControllerThread thread)
+    public PipeServer(PortController port, ControllerThread thread, ServiceSettings settings, BrowserPairing pairing)
     {
         _port = port;
         _thread = thread;
+        _settings = settings;
+        _pairing = pairing;
         WireEvents();
     }
 
     public async Task RunAsync(CancellationToken stoppingToken)
     {
-        var handler = _handler = new RequestHandler(_port, _thread, _locks, stoppingToken);
+        var handler = _handler = new RequestHandler(_port, _thread, _locks, _settings, _pairing, stoppingToken);
         var running = new List<Task>();
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -150,5 +154,11 @@ sealed class PipeServer
             Broadcast(ServiceEvents.EventsProviders, ServiceCommand.EventProviderChanged, () => ProtocolMapper.ToInfo(provider));
         _locks.Changed += info =>
             Broadcast(ServiceEvents.EventsLocks, ServiceCommand.EventLockChanged, () => info);
+        // These two can be raised off the controller thread (the web server pairs
+        // browsers on its own threads), so hop onto it to keep events in order.
+        _settings.Changed += settings => _thread.Post(_ =>
+            Broadcast(ServiceEvents.EventsSettings, ServiceCommand.EventSettingsChanged, () => settings), null);
+        _pairing.Changed += () => _thread.Post(_ =>
+            Broadcast(ServiceEvents.EventsSettings, ServiceCommand.EventWebPairingChanged, () => _pairing.Info), null);
     }
 }

@@ -44,6 +44,10 @@ public enum ServiceCommand : byte
     CmdLockAcquire = 28,
     CmdLockRelease = 29,
     CmdLockList = 30,
+    CmdSettingsGet = 31,
+    CmdSettingsSet = 32,
+    CmdWebPairingGet = 33,
+    CmdWebForgetBrowsers = 34,
     EventSessionChanged = 128,
     EventSessionRemoved = 129,
     EventSessionClear = 130,
@@ -56,6 +60,8 @@ public enum ServiceCommand : byte
     EventDeviceRemoved = 137,
     EventProviderChanged = 138,
     EventLockChanged = 139,
+    EventSettingsChanged = 140,
+    EventWebPairingChanged = 141,
 }
 
 public enum ServiceResult : byte
@@ -120,7 +126,8 @@ public enum ServiceEvents : byte
     EventsProviders = 16,
     EventsFlashProgress = 32,
     EventsLocks = 64,
-    EventsAll = 127,
+    EventsSettings = 128,
+    EventsAll = 255,
 }
 
 [InlineArray(256)]
@@ -223,6 +230,12 @@ struct ServiceProtocolInlineDeviceSummaryLength64
 struct ServiceProtocolInlineSessionInfoLength64
 {
     private SessionInfo _e0;
+}
+
+[InlineArray(384)]
+struct ServiceProtocolInlineByteLength384
+{
+    private byte _e0;
 }
 
 [InlineArray(32)]
@@ -5360,6 +5373,331 @@ public partial struct FlashProgressEvent
         => TryWriteCore(destination, out bytesWritten);
 
     public static bool TryRead(Stream stream, out FlashProgressEvent result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
+public partial struct Settings
+{
+    public const int StructMaxSize = 2;
+
+    private byte _devices_enabled;
+    public bool DevicesEnabled { get => _devices_enabled != 0; set => _devices_enabled = value ? (byte)1 : (byte)0; }
+    private byte _web_enabled;
+    public bool WebEnabled { get => _web_enabled != 0; set => _web_enabled = value ? (byte)1 : (byte)0; }
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += 1;
+            size += 1;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out Settings result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result._devices_enabled = (byte)(span[offset]);
+        offset += 1;
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result._web_enabled = (byte)(span[offset]);
+        offset += 1;
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = _devices_enabled; offset += 1;
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = _web_enabled; offset += 1;
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out Settings result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out Settings result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
+public partial struct SettingsResponse
+{
+    public const int StructMaxSize = 261;
+
+    public Status Status;
+    public Settings Settings;
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += Status.SizeOfStruct;
+            size += Settings.SizeOfStruct;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out SettingsResponse result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        if (!Status.TryReadCore(span.Slice(offset), out result.Status, out int _n_status)) { bytesRead = 0; return false; }
+        offset += _n_status;
+        if (!Settings.TryReadCore(span.Slice(offset), out result.Settings, out int _n_settings)) { bytesRead = 0; return false; }
+        offset += _n_settings;
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        if (!Status.TryWriteCore(span.Slice(offset), out int _n_status)) { bytesWritten = 0; return false; }
+        offset += _n_status;
+        if (!Settings.TryWriteCore(span.Slice(offset), out int _n_settings)) { bytesWritten = 0; return false; }
+        offset += _n_settings;
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out SettingsResponse result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out SettingsResponse result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
+public partial struct WebPairing
+{
+    public const int StructMaxSize = 665;
+
+    private ServiceProtocolInlineByteLength256 _url;
+    public string Url
+    {
+        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_url);
+        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_url));
+    }
+    [UnscopedRef] public ReadOnlySpan<byte> GetUrlSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_url);
+    public void SetUrl(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_url));
+    private ServiceProtocolInlineByteLength16 _code;
+    public string Code
+    {
+        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_code);
+        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_code));
+    }
+    [UnscopedRef] public ReadOnlySpan<byte> GetCodeSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_code);
+    public void SetCode(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_code));
+    private ServiceProtocolInlineByteLength384 _pair_url;
+    public string PairUrl
+    {
+        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_pair_url);
+        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_pair_url));
+    }
+    [UnscopedRef] public ReadOnlySpan<byte> GetPairUrlSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_pair_url);
+    public void SetPairUrl(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_pair_url));
+    public uint PairedCount;
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += 2 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_url).Length;
+            size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_code).Length;
+            size += 2 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_pair_url).Length;
+            size += 4;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out WebPairing result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        {
+            if (span.Length - offset < 2) { bytesRead = 0; return false; }
+            int _l = (int)(BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset))); offset += 2;
+            if (_l > 256 || span.Length - offset < _l) { bytesRead = 0; return false; }
+            span.Slice(offset, _l).CopyTo((Span<byte>)result._url);
+            ((Span<byte>)result._url).Slice(_l).Clear(); offset += _l;
+        }
+        {
+            if (span.Length - offset < 1) { bytesRead = 0; return false; }
+            int _l = (int)(span[offset]); offset += 1;
+            if (_l > 16 || span.Length - offset < _l) { bytesRead = 0; return false; }
+            span.Slice(offset, _l).CopyTo((Span<byte>)result._code);
+            ((Span<byte>)result._code).Slice(_l).Clear(); offset += _l;
+        }
+        {
+            if (span.Length - offset < 2) { bytesRead = 0; return false; }
+            int _l = (int)(BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset))); offset += 2;
+            if (_l > 384 || span.Length - offset < _l) { bytesRead = 0; return false; }
+            span.Slice(offset, _l).CopyTo((Span<byte>)result._pair_url);
+            ((Span<byte>)result._pair_url).Slice(_l).Clear(); offset += _l;
+        }
+        if (span.Length - offset < 4) { bytesRead = 0; return false; }
+        result.PairedCount = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(offset));
+        offset += 4;
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        {
+            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_url).Length;
+            if (span.Length - offset < 2 + _l) { bytesWritten = 0; return false; }
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), (ushort)_l); offset += 2;
+            ((ReadOnlySpan<byte>)_url).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
+        }
+        {
+            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_code).Length;
+            if (span.Length - offset < 1 + _l) { bytesWritten = 0; return false; }
+            span[offset] = (byte)_l; offset += 1;
+            ((ReadOnlySpan<byte>)_code).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
+        }
+        {
+            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_pair_url).Length;
+            if (span.Length - offset < 2 + _l) { bytesWritten = 0; return false; }
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), (ushort)_l); offset += 2;
+            ((ReadOnlySpan<byte>)_pair_url).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
+        }
+        if (span.Length - offset < 4) { bytesWritten = 0; return false; }
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(offset), PairedCount); offset += 4;
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out WebPairing result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out WebPairing result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
+public partial struct WebPairingResponse
+{
+    public const int StructMaxSize = 924;
+
+    public Status Status;
+    public WebPairing Pairing;
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += Status.SizeOfStruct;
+            size += Pairing.SizeOfStruct;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out WebPairingResponse result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        if (!Status.TryReadCore(span.Slice(offset), out result.Status, out int _n_status)) { bytesRead = 0; return false; }
+        offset += _n_status;
+        if (!WebPairing.TryReadCore(span.Slice(offset), out result.Pairing, out int _n_pairing)) { bytesRead = 0; return false; }
+        offset += _n_pairing;
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        if (!Status.TryWriteCore(span.Slice(offset), out int _n_status)) { bytesWritten = 0; return false; }
+        offset += _n_status;
+        if (!Pairing.TryWriteCore(span.Slice(offset), out int _n_pairing)) { bytesWritten = 0; return false; }
+        offset += _n_pairing;
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out WebPairingResponse result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out WebPairingResponse result, out int bytesRead)
     {
         Span<byte> buf = stackalloc byte[StructMaxSize];
         int n = stream.Read(buf);

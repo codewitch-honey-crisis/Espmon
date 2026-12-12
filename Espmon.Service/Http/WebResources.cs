@@ -1,7 +1,12 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
+using System.Security.Cryptography;
 
 namespace Espmon.Service;
+
+/// <summary>An embedded web file, loaded once and kept in memory (the whole site is well under 1 MB).</summary>
+sealed record WebFile(string Path, byte[] Data, string ContentType, string ETag);
 
 /// <summary>
 /// The browser UI's files, embedded by Espmon.Service.csproj as
@@ -15,6 +20,7 @@ static class WebResources
     const string DefaultDocument = "index.html";
 
     static Dictionary<string, string>? _byPath;
+    static readonly ConcurrentDictionary<string, WebFile> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Every served path ("index.html", "protocol/buffers.js", ...), for diagnostics.</summary>
     public static IEnumerable<string> Paths => Map.Keys;
@@ -35,24 +41,33 @@ static class WebResources
     }
 
     /// <summary>
-    /// Opens the resource for a URL path such as "/", "/index.html" or
-    /// "/protocol/buffers.js". Returns false for anything not embedded,
-    /// including any path that tries to climb with "..".
+    /// Finds the file for a path relative to the site root, such as "/",
+    /// "/index.html" or "/protocol/buffers.js". Returns false for anything not
+    /// embedded, including any path that tries to climb with "..".
     /// </summary>
-    public static bool TryOpen(string urlPath, [NotNullWhen(true)] out Stream? stream, [NotNullWhen(true)] out string? contentType)
+    public static bool TryGet(string relativeUrlPath, [NotNullWhen(true)] out WebFile? file)
     {
-        stream = null;
-        contentType = null;
-        var path = Uri.UnescapeDataString(urlPath ?? "").TrimStart('/');
+        file = null;
+        var path = Uri.UnescapeDataString(relativeUrlPath ?? "").TrimStart('/');
         int query = path.IndexOfAny(['?', '#']);
         if (query >= 0) path = path.Substring(0, query);
         if (path.Length == 0 || path.EndsWith('/')) path += DefaultDocument;
         if (path.Contains("..", StringComparison.Ordinal) || path.Contains('\\')) return false;
         if (!Map.TryGetValue(path, out var name)) return false;
-        stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
-        if (stream == null) return false;
-        contentType = GetContentType(path);
+        // Keyed by the resource name, so the cache can't grow past the number of embedded files
+        file = _cache.GetOrAdd(name, static (n, p) => LoadFile(n, p), path);
         return true;
+    }
+
+    static WebFile LoadFile(string resourceName, string path)
+    {
+        using var stm = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
+            ?? throw new InvalidProgramException($"Web resource {resourceName} could not be opened");
+        using var ms = new MemoryStream();
+        stm.CopyTo(ms);
+        var data = ms.ToArray();
+        var etag = "\"" + Convert.ToHexString(SHA256.HashData(data), 0, 16).ToLowerInvariant() + "\"";
+        return new WebFile(path, data, GetContentType(path), etag);
     }
 
     public static string GetContentType(string path)

@@ -251,6 +251,20 @@ internal static unsafe partial class Program
                 return;
             }
 
+            // Lets other devices on a private network reach the browser UI. Not fatal: the app
+            // and the local browser work without it.
+            try
+            {
+                EnsureFirewallRule();
+            }
+            catch (Exception fwEx)
+            {
+                MessageBoxW(hWnd,
+                    "The firewall rule for the " + AppName + " web UI could not be added:\n" + fwEx.Message +
+                    "\n\nOther devices on your network may not be able to open it.",
+                    AppName, MB_ICONWARNING);
+            }
+
             MessageBoxW(hWnd, AppName + " was installed to:\n" + target +
                 "\n\nThe " + AppName + " service is running and will start with Windows.", AppName, MB_ICONINFORMATION);
             MaybePromptReboot(hWnd);
@@ -260,6 +274,39 @@ internal static unsafe partial class Program
         {
             MessageBoxW(hWnd, "Install failed:\n" + ex.Message, AppName, MB_ICONERROR);
         }
+    }
+
+    // ---- Firewall: the browser UI (Espmon.Service's WebServer) ---------------
+    // http.sys traffic arrives through the System process, not Espmon.Service.exe,
+    // so a per-program rule can't match it: the rule is per port. Keep WebPorts in
+    // step with Web:Port / Web:FallbackPort in Espmon.Service\appsettings.json.
+    private const string FirewallRuleName = "Espmon Web UI";
+    private const string WebPorts = "80,8765";
+
+    // Replaces any existing rule, so reinstalling with a changed port list works.
+    private static void EnsureFirewallRule()
+    {
+        RunNetsh("advfirewall firewall delete rule name=\"" + FirewallRuleName + "\""); // fails harmlessly if absent
+        int code = RunNetsh("advfirewall firewall add rule name=\"" + FirewallRuleName + "\"" +
+            " dir=in action=allow protocol=TCP localport=" + WebPorts + " profile=private" +
+            " description=\"" + AppName + " browser UI (served by the " + ServiceName + " via http.sys)\"");
+        if (code != 0) throw new InvalidOperationException("netsh exited with code " + code);
+    }
+
+    // Runs netsh.exe hidden and returns its exit code.
+    private static int RunNetsh(string args)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), args)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+        };
+        using var p = System.Diagnostics.Process.Start(psi)
+            ?? throw new InvalidOperationException("netsh.exe could not be started");
+        p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return p.ExitCode;
     }
 
     // ---- Windows service control (raw SCM via advapi32, AOT-safe) ----------

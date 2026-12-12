@@ -51,7 +51,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define SERVICE_PROTOCOL_VERSION 3
+#define SERVICE_PROTOCOL_VERSION 4 // bump on any protocol change; clients must match exactly
 
 enum frame_flags {
     FrameFlagNone = 0,
@@ -90,6 +90,10 @@ typedef enum {
     CmdLockAcquire,            // lock_key_t                 -> lock_response_t
     CmdLockRelease,            // lock_key_t                 -> lock_response_t
     CmdLockList,               // empty_request_t            -> lock_list_response_t (chunked)
+    CmdSettingsGet,            // empty_request_t            -> settings_response_t
+    CmdSettingsSet,            // settings_t                 -> settings_response_t
+    CmdWebPairingGet,          // empty_request_t            -> web_pairing_response_t
+    CmdWebForgetBrowsers,      // empty_request_t            -> web_pairing_response_t (unpairs every browser, new code)
 
     // events (service -> client, request_id 0)
     EventSessionChanged = 128, // session_info_t       (group: EventsSessions)
@@ -103,7 +107,9 @@ typedef enum {
     EventDeviceChanged,        // device_changed_event_t (group: EventsDevices)
     EventDeviceRemoved,        // name_key_t           (group: EventsDevices)
     EventProviderChanged,      // provider_info_t      (group: EventsProviders)
-    EventLockChanged           // lock_info_t          (group: EventsLocks)
+    EventLockChanged,          // lock_info_t          (group: EventsLocks)
+    EventSettingsChanged,      // settings_t           (group: EventsSettings)
+    EventWebPairingChanged     // web_pairing_t        (group: EventsSettings)
 } service_command_t;
 
 // bit flags for subscribe_request_t.events
@@ -116,7 +122,8 @@ enum service_events {
     EventsProviders = 16,
     EventsFlashProgress = 32,
     EventsLocks = 64,
-    EventsAll = 127
+    EventsSettings = 128,
+    EventsAll = 255
 };
 
 typedef enum {
@@ -521,6 +528,38 @@ typedef struct {
     char action[128];
     int32_t progress; // 0-100, or negative while indeterminate
 } flash_progress_event_t;
+
+// ---- service settings ------------------------------------------------------
+// Kept by the service in its data folder (settings.json), so they apply with
+// or without the application running.
+
+typedef struct {
+    bool devices_enabled; // false: every serial port is released and none are opened
+    bool web_enabled;     // false: the browser UI is not served
+} settings_t;
+
+typedef struct {
+    status_t status;
+    settings_t settings;
+} settings_response_t;
+
+// ---- browser pairing ------------------------------------------------------
+// A browser pairs once by presenting the current code (typed, or from the QR
+// code of pair_url) and is then remembered by a cookie until "forget all
+// browsers". A code works once; a new one replaces it after every pairing
+// and after too many wrong guesses.
+
+typedef struct {
+    char url[256];       // where the browser UI is, e.g. http://heavy/espmon/; empty when not listening
+    char code[16];       // the current one-time pairing code; empty when not listening
+    char pair_url[384];  // url + "pair?code=" + code, for a QR code; empty when not listening
+    uint32_t paired_count; // browsers currently paired
+} web_pairing_t;
+
+typedef struct {
+    status_t status;
+    web_pairing_t pairing;
+} web_pairing_response_t;
 
 // ---- firmware ------------------------------------------------------------
 

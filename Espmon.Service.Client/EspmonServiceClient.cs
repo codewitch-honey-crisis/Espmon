@@ -85,6 +85,9 @@ public sealed class EspmonServiceClient : IAsyncDisposable
     public event Action<string>? DeviceRemoved;
     public event Action<ProviderInfo>? ProviderChanged;
     public event Action<LockInfo>? LockChanged;
+    public event Action<Settings>? SettingsChanged;
+    /// <summary>The pairing code, the browser UI's address or the number of paired browsers changed.</summary>
+    public event Action<WebPairing>? WebPairingChanged;
     /// <summary>The pipe closed (service stopped or crashed). Not raised by DisposeAsync.</summary>
     public event Action<Exception?>? Disconnected;
 
@@ -283,6 +286,22 @@ public sealed class EspmonServiceClient : IAsyncDisposable
     async Task<SessionInfo> SessionCallAsync(ServiceCommand cmd, string serialNumber, CancellationToken cancellationToken)
         => (await CallAsync<SessionKey, SessionResponse>(cmd, new SessionKey { SerialNumber = serialNumber }, cancellationToken)).Session;
 
+    // ---- settings and browser pairing -----------------------------------------------
+
+    public async Task<Settings> GetSettingsAsync(CancellationToken cancellationToken = default)
+        => (await CallAsync<EmptyRequest, SettingsResponse>(ServiceCommand.CmdSettingsGet, default, cancellationToken)).Settings;
+
+    public async Task<Settings> SetSettingsAsync(Settings settings, CancellationToken cancellationToken = default)
+        => (await CallAsync<Settings, SettingsResponse>(ServiceCommand.CmdSettingsSet, settings, cancellationToken)).Settings;
+
+    /// <summary>The browser UI's address and current pairing code.</summary>
+    public async Task<WebPairing> GetWebPairingAsync(CancellationToken cancellationToken = default)
+        => (await CallAsync<EmptyRequest, WebPairingResponse>(ServiceCommand.CmdWebPairingGet, default, cancellationToken)).Pairing;
+
+    /// <summary>Unpairs every browser. They must pair again with the new code.</summary>
+    public async Task<WebPairing> ForgetBrowsersAsync(CancellationToken cancellationToken = default)
+        => (await CallAsync<EmptyRequest, WebPairingResponse>(ServiceCommand.CmdWebForgetBrowsers, default, cancellationToken)).Pairing;
+
     // ---- plumbing ---------------------------------------------------------------
 
     static void CheckFits(string? value, int capacity, string what)
@@ -396,6 +415,8 @@ public sealed class EspmonServiceClient : IAsyncDisposable
                 case ServiceCommand.EventDeviceRemoved: { var e = ServiceFrame.Decode<NameKey>(payload).Name; Raise(() => DeviceRemoved?.Invoke(e)); break; }
                 case ServiceCommand.EventProviderChanged: { var e = ServiceFrame.Decode<ProviderInfo>(payload); Raise(() => ProviderChanged?.Invoke(e)); break; }
                 case ServiceCommand.EventLockChanged: { var e = ServiceFrame.Decode<LockInfo>(payload); Raise(() => LockChanged?.Invoke(e)); break; }
+                case ServiceCommand.EventSettingsChanged: { var e = ServiceFrame.Decode<Settings>(payload); Raise(() => SettingsChanged?.Invoke(e)); break; }
+                case ServiceCommand.EventWebPairingChanged: { var e = ServiceFrame.Decode<WebPairing>(payload); Raise(() => WebPairingChanged?.Invoke(e)); break; }
             }
         }
         catch (InvalidDataException) { /* ignore an event we can't parse */ }
