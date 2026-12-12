@@ -15,7 +15,7 @@ $outputDll = Join-Path $scriptRoot "EspMon\libespmon.dll"
 $buildScript = Join-Path $scriptRoot "libespmon\build_all.ps1"
 
 # Folders to exclude from input scanning
-$excludeFolders = @("build", ".git")
+$excludeFolders = @("build", "build-wasm", ".git")
 
 Write-Host "Checking if libespmon build is needed..." -ForegroundColor Cyan
 

@@ -384,3 +384,6 @@ libespmon/build/
 
 /common/espmon aa.hpp
 *.tmp
+
+# Emscripten SDK installed by build-web.ps1
+/.emsdk/

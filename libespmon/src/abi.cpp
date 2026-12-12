@@ -12,7 +12,12 @@ using bgra_pixel = gfx::pixel<
     gfx::channel_traits<gfx::channel_name::R, (BitDepth / 4)>,
     gfx::channel_traits<gfx::channel_name::A, (BitDepth / 4), 0,
                         (1 << (BitDepth / 4)) - 1, (1 << (BitDepth / 4)) - 1>>;
+#ifdef __EMSCRIPTEN__
+// Browser canvas ImageData is RGBA byte order.
+using espmon_t = espmon<bitmap<gfx::rgba_pixel<32>>>;
+#else
 using espmon_t = espmon<bitmap<bgra_pixel<32>>>;
+#endif
 espmon_handle_t Create() {
     espmon_t* result = new espmon_t();
     result->initialize();

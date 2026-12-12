@@ -20,15 +20,23 @@ include(FetchContent)
 
 FetchContent_Declare(htcw_uix
     GIT_REPOSITORY https://github.com/codewitch-honey-crisis/uix.git
-    GIT_TAG 1.21.2
+    GIT_TAG 1.21.4
     GIT_SHALLOW ON
-    FIND_PACKAGE_ARGS 1.21.2
+    FIND_PACKAGE_ARGS 1.21.4
 )
 FetchContent_MakeAvailable(htcw_uix)
 
-add_library(libespmon SHARED
-    src/abi.cpp
-)
+if(EMSCRIPTEN)
+    add_executable(libespmon src/abi.cpp)
+    set_target_properties(libespmon PROPERTIES OUTPUT_NAME "libespmon" SUFFIX ".js")
+    target_link_options(libespmon PRIVATE
+        "-sMODULARIZE=1" "-sEXPORT_ES6=1" "-sEXPORT_NAME=createLibEspmon"
+        "-sALLOW_MEMORY_GROWTH=1" "-sENVIRONMENT=web,worker,node"
+        "-sEXPORTED_FUNCTIONS=_malloc,_free"
+        "-sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAP32,HEAPU32")
+else()
+    add_library(libespmon SHARED src/abi.cpp)
+endif()
 
 target_link_libraries(libespmon htcw_uix)
 target_include_directories(libespmon PUBLIC
@@ -39,6 +47,8 @@ target_include_directories(libespmon PUBLIC
     "${PROJECT_SOURCE_DIR}/src"
 )
 
-add_custom_command(TARGET libespmon POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:libespmon> "..\\..\\EspMon\\libespmon.dll"
-)
+if(WIN32)
+    add_custom_command(TARGET libespmon POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:libespmon> "..\\..\\EspMon\\libespmon.dll"
+    )
+endif()

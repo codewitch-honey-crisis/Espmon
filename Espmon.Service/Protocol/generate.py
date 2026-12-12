@@ -4,6 +4,7 @@
   service_protocol.h -> ServiceProtocolBuffers.cs + ServiceMessages.cs (app <-> service, public)
   ../../common/interface.h -> InterfaceBuffers.cs (service <-> ESP32, internal; the same header the firmware uses)
   both               -> Buffers.cs (shared htcw_buffers support code)
+  both               -> ../Web/protocol/*.js (the same wire code for the browser UI, plus buffers.js)
 
 Runs as a pre-build step of Espmon.Service.csproj.
 """
@@ -15,6 +16,8 @@ import sys
 here = os.path.dirname(os.path.abspath(__file__))
 # One copy of the htcw_buffers generator, at the solution root.
 gen = os.path.normpath(os.path.join(here, "..", "..", "buffers_gen_cs12.py"))
+gen_js = os.path.normpath(os.path.join(here, "..", "..", "buffers_gen_js.py"))
+web_protocol = os.path.normpath(os.path.join(here, "..", "Web", "protocol"))
 
 
 def run(namespace, header, public):
@@ -31,6 +34,12 @@ if not os.path.exists(device_header):
 
 run("Espmon.Service", os.path.join(here, "service_protocol.h"), True)
 run("Espmon.Service.Device", device_header, False)
+
+# Browser UI copies (served from embedded resources, see Espmon.Service.csproj)
+os.makedirs(web_protocol, exist_ok=True)
+subprocess.run([sys.executable, gen_js, "--lengths", "--buffers", "--out", web_protocol,
+                os.path.join(here, "service_protocol.h")], check=True)
+subprocess.run([sys.executable, gen_js, "--lengths", "--out", web_protocol, device_header], check=True)
 
 with open(os.path.join(here, "ServiceProtocolBuffers.cs"), encoding="utf-8") as f:
     names = re.findall(r"^public partial struct (\w+)", f.read(), re.M)

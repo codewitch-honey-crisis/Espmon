@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 """
+htcw_buffers serdes generation script for C
+https://github.com/codewitch-honey-crisis/htcw_buffers
+
 buffers_gen_c.py - Parse wire structs from a C header and generate
                    read/write functions for each struct.
 
-Usage: python buffers_gen_c.py [--fixed] [--big-endian] [--prefix <pfx>] [--buffers] [--out <dir>] <header.h>
+Usage: python buffers_gen_c.py [--fixed] [--big-endian] [--lengths] [--prefix <pfx>] [--buffers] [--out <dir>] [--out_h <dir>] <header.h>
 
 Options:
-  --fixed           Use fixed-size serialization for arrays and strings
+  --fixed           Use fixed-size serialization for strings
                    (transmit entire declared size). Without this flag,
-                   arrays/strings are length-prefixed on the wire.
+                   strings are length-prefixed on the wire.
   --big-endian     Generate struct read/write functions using big-endian
                    serialization. Without this flag, little-endian is used.
+  --lengths        Treat any size_t field that immediately precedes a fixed
+                   array as the runtime element count for that array. The
+                   count is serialized first (as uint32_t on the wire), then
+                   only that many array elements follow. The fixed array's
+                   declared length is the maximum capacity. Strings (char[]
+                   / wchar_t[]) are unaffected. Mutually exclusive with
+                   --fixed.
   --prefix <pfx>   Prepend <pfx> to every generated function name and
                    per-struct #define (not to the MAX_SIZE define).
   --buffers        Also emit buffers.h / buffers.c support files.
   --out <dir>      Directory for generated files (default: same as input).
+  --out_h <dir>    Directory for generated header files (default: same as output).
 
 Outputs:
   <stem>_buffers.h   - declarations for all read/write functions
@@ -27,39 +38,41 @@ Function naming:
   - The shared buffers.h/.c functions use _le and _be suffixes
 """
 
+"""
+MIT License
+
+Copyright (c) 2026 honey the codewitch
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
 import os
 import re
 import sys
+
+from buffers_schema import *          # shared parser + neutral schema model
+from buffers_schema import _field_is_string
 
 # ---------------------------------------------------------------------------
 # Type mapping
 # ---------------------------------------------------------------------------
 
-SCALAR_TYPE_MAP = {
-    'uint8_t':            'uint8_t',
-    'uint16_t':           'uint16_t',
-    'uint32_t':           'uint32_t',
-    'uint64_t':           'uint64_t',
-    'int8_t':             'int8_t',
-    'int16_t':            'int16_t',
-    'int32_t':            'int32_t',
-    'int64_t':            'int64_t',
-    'bool':               'uint8_t',
-    'char':               'int8_t',
-    'unsigned char':      'uint8_t',
-    'short':              'int16_t',
-    'unsigned short':     'uint16_t',
-    'int':                'int32_t',
-    'unsigned int':       'uint32_t',
-    'long':               'int32_t',
-    'unsigned long':      'uint32_t',
-    'long long':          'int64_t',
-    'unsigned long long': 'uint64_t',
-    'float':              'float',
-    'double':             'double',
-    'wchar_t':            'int16_t',
-    'size_t':             'uint32_t',
-}
 
 WIRE_SCALAR_TYPES = {
     'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t',
@@ -73,47 +86,11 @@ SINGLE_BYTE_WIRE_TYPES = {'uint8_t', 'int8_t'}
 # C types that map to single-byte wire types (aliases)
 SINGLE_BYTE_C_TYPES = {'char', 'unsigned char', 'bool'}
 
-WIRE_TYPE_SIZES = {
-    'uint8_t':  1,
-    'uint16_t': 2,
-    'uint32_t': 4,
-    'uint64_t': 8,
-    'int8_t':   1,
-    'int16_t':  2,
-    'int32_t':  4,
-    'int64_t':  8,
-    'float':    4,
-    'double':   8,
-}
-
-def enum_wire_type(min_val: int, max_val: int) -> str:
-    if min_val >= 0:
-        if max_val <= 0xFF:           return 'uint8_t'
-        elif max_val <= 0xFFFF:       return 'uint16_t'
-        elif max_val <= 0xFFFFFFFF:   return 'uint32_t'
-        else:                         return 'uint64_t'
-    else:
-        if   min_val >= -128         and max_val <= 127:         return 'int8_t'
-        elif min_val >= -32768       and max_val <= 32767:       return 'int16_t'
-        elif min_val >= -2147483648  and max_val <= 2147483647:  return 'int32_t'
-        else:                                                    return 'int64_t'
 
 
-def length_prefix_type(array_len: int) -> str:
-    """Return the wire type for the length prefix based on array capacity."""
-    if array_len < 256:
-        return 'uint8_t'
-    elif array_len < 65536:
-        return 'uint16_t'
-    elif array_len <= 0xFFFFFFFF:
-        return 'uint32_t'
-    else:
-        error(f"Array length {array_len} exceeds UINT32_MAX")
 
 
-def length_prefix_size(array_len: int) -> int:
-    """Return the byte size of the length prefix for a given array capacity."""
-    return WIRE_TYPE_SIZES[length_prefix_type(array_len)]
+
 
 
 def endian_suffix_for_type(c_type: str, endian_suffix: str) -> str:
@@ -133,20 +110,10 @@ def endian_suffix_for_type(c_type: str, endian_suffix: str) -> str:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def error(msg: str) -> None:
-    print(f"ERROR: {msg}", file=sys.stderr)
-    sys.exit(1)
 
 
-def strip_comments(text: str) -> str:
-    text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
-    text = re.sub(r'//[^\n]*', '', text)
-    return text
 
 
-def strip_preprocessor(text: str) -> str:
-    text = re.sub(r'^\s*#[^\n]*(?:\\\n[^\n]*)*', '', text, flags=re.MULTILINE)
-    return text
 
 
 def type_fn_suffix(type_name: str) -> str:
@@ -181,204 +148,56 @@ def struct_size_define_name(struct_name: str, user_prefix: str = "") -> str:
 # Enum parsing
 # ---------------------------------------------------------------------------
 
-ENUM_TYPEDEF_RE = re.compile(
-    r'\btypedef\s+enum\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*'
-    r'\{(?P<body>[^{}]*)\}\s*(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*;',
-    re.DOTALL,
-)
-ENUM_RE = re.compile(
-    r'\benum\s+(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*\{(?P<body>[^{}]*)\}\s*;',
-    re.DOTALL,
-)
-_INT_LITERAL_RE = re.compile(r'^-?\s*(?:0[xX][0-9A-Fa-f]+|0[0-7]*|[1-9][0-9]*|0)$')
 
 
-def parse_enums(text: str) -> dict:
-    enums = {}
-    found = []
-    for m in ENUM_TYPEDEF_RE.finditer(text):
-        found.append((m.group('n'), m.group('body')))
-    typedef_names = {n for n, _ in found}
-    for m in ENUM_RE.finditer(text):
-        if m.group('n') not in typedef_names:
-            found.append((m.group('n'), m.group('body')))
-    for name, body in found:
-        if name in enums:
-            error(f"Duplicate enum name: '{name}'")
-        values = []
-        current = 0
-        for entry in body.split(','):
-            entry = entry.strip()
-            if not entry:
-                continue
-            if '=' in entry:
-                lhs, rhs = entry.split('=', 1)
-                rhs = rhs.strip()
-                if not _INT_LITERAL_RE.fullmatch(rhs):
-                    error(f"Enum '{name}': non-literal value '{rhs}' not supported")
-                current = int(rhs, 0)
-            values.append(current)
-            current += 1
-        if values:
-            enums[name] = enum_wire_type(min(values), max(values))
-    return enums
+
+
 
 
 # ---------------------------------------------------------------------------
 # Field parsing
 # ---------------------------------------------------------------------------
 
-FIELD_RE = re.compile(
-    r'^\s*'
-    r'(?P<type>[A-Za-z_][A-Za-z0-9_ ]*?)'
-    r'\s+'
-    r'(?P<n>[A-Za-z_][A-Za-z0-9_]*)'
-    r'(?:\s*\[\s*(?P<len>[^\]]+)\s*\])?'
-    r'\s*;',
-    re.MULTILINE,
-)
-
-def resolve_type(type_str, struct_name, field_name, all_struct_names, known_enums):
-    key = ' '.join(type_str.lower().split())
-    if key in SCALAR_TYPE_MAP:
-        return SCALAR_TYPE_MAP[key]
-    if type_str in known_enums:
-        return known_enums[type_str]
-    if type_str in all_struct_names:
-        return type_str
-    error(f"Struct '{struct_name}', field '{field_name}': unsupported or unknown type '{type_str}'")
 
 
-def parse_field(raw, struct_name, all_struct_names, known_enums):
-    raw = raw.strip()
-    if not raw:
-        return None
-    if '*' in raw:
-        error(f"Struct '{struct_name}': pointer field not allowed: '{raw}'")
-    m = FIELD_RE.match(raw + (';' if not raw.endswith(';') else ''))
-    if not m:
-        error(f"Struct '{struct_name}': cannot parse field: '{raw}'")
-    type_str = ' '.join(m.group('type').split())
-    name = m.group('n')
-    len_str = m.group('len')
-    array_len = None
-    if len_str is not None:
-        len_str = len_str.strip()
-        if not re.fullmatch(r'\d+', len_str):
-            error(f"Struct '{struct_name}', field '{name}': array length must be a literal integer, got '{len_str}'")
-        array_len = int(len_str)
-    wire_type = resolve_type(type_str, struct_name, name, all_struct_names, known_enums)
-    is_enum = False
-    if type_str in known_enums:
-        is_enum = True
-    return {"name": name, "type": type_str, "wire_type": wire_type, "array_len": array_len, "is_enum": is_enum}
 
 
-def parse_struct_body(body, struct_name, all_struct_names, known_enums):
-    fields = []
-    for raw in body.split(';'):
-        raw = raw.strip()
-        if not raw:
-            continue
-        if re.search(r'\b(struct|union)\b', raw):
-            error(f"Struct '{struct_name}': nested struct/union not allowed: '{raw}'")
-        field = parse_field(raw + ';', struct_name, all_struct_names, known_enums)
-        if field:
-            fields.append(field)
-    return fields
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 # ---------------------------------------------------------------------------
 # Top-level struct extraction
 # ---------------------------------------------------------------------------
 
-STRUCT_RE = re.compile(
-    r'\bstruct\s+(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*\{(?P<body>[^{}]*)\}\s*;',
-    re.DOTALL,
-)
-TYPEDEF_RE = re.compile(
-    r'\btypedef\s+struct\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\{(?P<body>[^{}]*)\}\s*(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*;',
-    re.DOTALL,
-)
 
 
-def parse_header(text: str) -> dict:
-    text = strip_comments(text)
-    text = strip_preprocessor(text)
 
-    known_enums = parse_enums(text)
 
-    found = []
-    for m in TYPEDEF_RE.finditer(text):
-        found.append((m.start(), m.group('n'), m.group('body')))
-    typedef_spans = [(m.start(), m.end()) for m in TYPEDEF_RE.finditer(text)]
-    for m in STRUCT_RE.finditer(text):
-        if not any(ts <= m.start() and m.end() <= te for ts, te in typedef_spans):
-            found.append((m.start(), m.group('n'), m.group('body')))
-    found.sort(key=lambda x: x[0])
-
-    all_struct_names = {name for _, name, _ in found}
-    structs = {}
-    for _, name, body in found:
-        if name in structs:
-            error(f"Duplicate struct name: '{name}'")
-        fields = parse_struct_body(body, name, all_struct_names, known_enums)
-        seen = set()
-        for f in fields:
-            if f['name'] in seen:
-                error(f"Struct '{name}': duplicate field name '{f['name']}'")
-            seen.add(f['name'])
-        structs[name] = {"fields": fields}
-
-    return structs
 
 # ---------------------------------------------------------------------------
 # Wire size computation
 # ---------------------------------------------------------------------------
 
-def wire_size_of(wire_type: str, array_len, structs: dict,
-                 _visiting: frozenset = frozenset(), fixed_mode: bool = True,
-                 is_string: bool = False) -> int:
-    """Return the wire byte size of a single field, recursing into nested structs.
-    In fixed mode, arrays use their full declared size.
-    In variable mode, only string arrays (char[N], wchar_t[N]) include a length
-    prefix; non-string arrays always use their full declared size."""
-    if wire_type in WIRE_TYPE_SIZES:
-        element_size = WIRE_TYPE_SIZES[wire_type]
-    elif wire_type in structs:
-        if wire_type in _visiting:
-            error(f"Circular struct reference detected involving '{wire_type}'")
-        element_size = struct_wire_size(wire_type, structs, _visiting | {wire_type}, fixed_mode=fixed_mode)
-    else:
-        error(f"Cannot determine wire size for type '{wire_type}'")
-
-    count = array_len if array_len is not None else 1
-    size = element_size * count
-    if not fixed_mode and array_len is not None and is_string:
-        size += length_prefix_size(array_len)
-    return size
 
 
-def _field_is_string(f: dict) -> bool:
-    """Return True if this field is a string (char[N] or wchar_t[N])."""
-    return f['array_len'] is not None and f['type'] in ('char', 'wchar_t')
 
 
-def struct_wire_size(struct_name: str, structs: dict,
-                     _visiting: frozenset = frozenset(), fixed_mode: bool = True) -> int:
-    """Return the total wire byte size of a single instance of struct_name."""
-    return sum(
-        wire_size_of(f['wire_type'], f['array_len'], structs, _visiting,
-                     fixed_mode=fixed_mode, is_string=_field_is_string(f))
-        for f in structs[struct_name]['fields']
-    )
 
 
-def compute_max_wire_size(structs: dict, fixed_mode: bool = True) -> int:
-    """Return the maximum wire size across all top-level structs."""
-    if not structs:
-        return 0
-    return max(struct_wire_size(name, structs, fixed_mode=fixed_mode) for name in structs)
+
+
 
 # ---------------------------------------------------------------------------
 # Code generation
@@ -434,6 +253,232 @@ def gen_write_call(prefix, field, accessor, all_struct_names, indent="    ", end
                 f"{indent}if(res < 0) {{ return res; }}",
                 f"{indent}total += res;"]
 
+def union_fn_base(prefix, root_type):
+    """Base name for a root-union helper, e.g. example_message_t -> example_message_union."""
+    return f"{prefix}{type_fn_suffix(root_type)}_union"
+
+
+# --- per-field emitters (accessor-parameterized) ---------------------------
+# `base` is the accessor prefix for the field's storage: "s->", "u->",
+# "s->uname." etc.  `indent` is the leading whitespace for the field's
+# top-level statements; inner loops indent one level (4 spaces) deeper.
+
+def emit_field_write(prefix, f, base, all_struct_names, indent, fixed_mode, endian_suffix):
+    ind, ind2 = indent, indent + "    "
+    name = f['c_name']
+    acc = f"{base}{name}"
+    lines = []
+    if f['array_len'] is not None:
+        is_string = _field_is_string(f)
+        length_field = f.get('length_field')
+        if length_field is not None:
+            lf = f"{base}{length_field}"
+            lines.append(f"{ind}/* length-paired array: count is {lf} */")
+            lines.append(f"{ind}if({lf} > {f['array_len']}) {{ return BUFFERS_ERROR_EOF; }}")
+            lines.append(f"{ind}res = buffers_write_size_t{endian_suffix}({lf}, on_write, on_write_state);")
+            lines.append(f"{ind}if(res < 0) {{ return res; }}")
+            lines.append(f"{ind}total += res;")
+            lines.append(f"{ind}for(size_t i = 0; i < {lf}; ++i) {{")
+            lines.extend(gen_write_call(prefix, f, f"{acc}[i]", all_struct_names, indent=ind2, endian_suffix=endian_suffix))
+            lines.append(f"{ind}}}")
+        elif fixed_mode or not is_string:
+            lines.append(f"{ind}for(int i = 0; i < {f['array_len']}; ++i) {{")
+            lines.extend(gen_write_call(prefix, f, f"{acc}[i]", all_struct_names, indent=ind2, endian_suffix=endian_suffix))
+            lines.append(f"{ind}}}")
+        else:
+            lp_type = length_prefix_type(f['array_len'])
+            nul = "'\\0'" if f['type'] == 'char' else "L'\\0'"
+            lines.append(f"{ind}{{")
+            lines.append(f"{ind2}{lp_type} _len_{name} = 0;")
+            lines.append(f"{ind2}for(int i = 0; i < {f['array_len']}; ++i) {{")
+            lines.append(f"{ind2}    if({acc}[i] == {nul}) break;")
+            lines.append(f"{ind2}    _len_{name}++;")
+            lines.append(f"{ind2}}}")
+            lines.append(f"{ind2}res = buffers_write_{lp_type}{endian_suffix_for_type(lp_type, endian_suffix)}(_len_{name}, on_write, on_write_state);")
+            lines.append(f"{ind2}if(res < 0) {{ return res; }}")
+            lines.append(f"{ind2}total += res;")
+            lines.append(f"{ind2}for(int i = 0; i < (int)_len_{name}; ++i) {{")
+            lines.extend(gen_write_call(prefix, f, f"{acc}[i]", all_struct_names, indent=ind2 + "    ", endian_suffix=endian_suffix))
+            lines.append(f"{ind2}}}")
+            lines.append(f"{ind}}}")
+    else:
+        lines.extend(gen_write_call(prefix, f, acc, all_struct_names, indent=ind, endian_suffix=endian_suffix))
+    return lines
+
+
+def emit_field_read(prefix, f, base, all_struct_names, indent, fixed_mode, endian_suffix):
+    ind, ind2 = indent, indent + "    "
+    name = f['c_name']
+    acc = f"{base}{name}"
+    lines = []
+    if f['array_len'] is not None:
+        is_string = _field_is_string(f)
+        length_field = f.get('length_field')
+        if length_field is not None:
+            lf = f"{base}{length_field}"
+            lines.append(f"{ind}/* length-paired array: count goes into {lf} */")
+            lines.append(f"{ind}res = buffers_read_size_t{endian_suffix}(&{lf}, on_read, on_read_state, &bytes_read);")
+            lines.append(f"{ind}if(res < 0) {{ return res; }}")
+            lines.append(f"{ind}if({lf} > {f['array_len']}) {{ return BUFFERS_ERROR_EOF; }}")
+            lines.append(f"{ind}for(size_t i = 0; i < {lf}; ++i) {{")
+            lines.extend(gen_read_call(prefix, f, f"{acc}[i]", all_struct_names, indent=ind2, endian_suffix=endian_suffix))
+            lines.append(f"{ind}}}")
+        elif fixed_mode or not is_string:
+            lines.append(f"{ind}for(int i = 0; i < {f['array_len']}; ++i) {{")
+            lines.extend(gen_read_call(prefix, f, f"{acc}[i]", all_struct_names, indent=ind2, endian_suffix=endian_suffix))
+            lines.append(f"{ind}}}")
+        else:
+            lp_type = length_prefix_type(f['array_len'])
+            null_lit = "L'\\0'" if f['type'] == 'wchar_t' else "'\\0'"
+            lines.append(f"{ind}{{")
+            lines.append(f"{ind2}{lp_type} _len_{name};")
+            lines.append(f"{ind2}res = buffers_read_{lp_type}{endian_suffix_for_type(lp_type, endian_suffix)}(&_len_{name}, on_read, on_read_state, &bytes_read);")
+            lines.append(f"{ind2}if(res < 0) {{ return res; }}")
+            lines.append(f"{ind2}if(_len_{name} > {f['array_len']}) {{ return BUFFERS_ERROR_EOF; }}")
+            lines.append(f"{ind2}for(int i = 0; i < (int)_len_{name}; ++i) {{")
+            lines.extend(gen_read_call(prefix, f, f"{acc}[i]", all_struct_names, indent=ind2 + "    ", endian_suffix=endian_suffix))
+            lines.append(f"{ind2}}}")
+            lines.append(f"{ind2}if(_len_{name} < {f['array_len']}) {{")
+            lines.append(f"{ind2}    {acc}[_len_{name}] = {null_lit};")
+            lines.append(f"{ind2}}}")
+            lines.append(f"{ind}}}")
+    else:
+        lines.extend(gen_read_call(prefix, f, acc, all_struct_names, indent=ind, endian_suffix=endian_suffix))
+    return lines
+
+
+def emit_field_size(prefix, f, base, all_struct_names, indent):
+    ind, ind2 = indent, indent + "    "
+    name = f['c_name']
+    acc = f"{base}{name}"
+    lines = []
+    if f['array_len'] is not None:
+        is_string = _field_is_string(f)
+        wt = f['wire_type']
+        length_field = f.get('length_field')
+        if length_field is not None:
+            lf = f"{base}{length_field}"
+            if wt in all_struct_names:
+                nested = size_fn_name(prefix, wt)
+                lines.append(f"{ind}{{")
+                lines.append(f"{ind2}size += 4; /* size_t count for {name} */")
+                lines.append(f"{ind2}for(size_t i = 0; i < {lf}; ++i) {{")
+                lines.append(f"{ind2}    size += {nested}(&{acc}[i]);")
+                lines.append(f"{ind2}}}")
+                lines.append(f"{ind}}}")
+            else:
+                elem_sz = WIRE_TYPE_SIZES.get(wt, 0)
+                lines.append(f"{ind}size += 4 + (size_t){lf} * {elem_sz}; /* count + elements for {name} */")
+        elif not is_string:
+            if wt in all_struct_names:
+                nested = size_fn_name(prefix, wt)
+                lines.append(f"{ind}{{")
+                lines.append(f"{ind2}for(int i = 0; i < {f['array_len']}; ++i) {{")
+                lines.append(f"{ind2}    size += {nested}(&{acc}[i]);")
+                lines.append(f"{ind2}}}")
+                lines.append(f"{ind}}}")
+            else:
+                elem_sz = WIRE_TYPE_SIZES.get(wt, 0)
+                lines.append(f"{ind}size += (size_t){f['array_len']} * {elem_sz};")
+        else:
+            lp_type = length_prefix_type(f['array_len'])
+            lp_sz = WIRE_TYPE_SIZES[lp_type]
+            elem_sz = WIRE_TYPE_SIZES.get(wt, 0)
+            nul = "'\\0'" if f['type'] == 'char' else "L'\\0'"
+            lines.append(f"{ind}{{")
+            lines.append(f"{ind2}{lp_type} _len = 0;")
+            lines.append(f"{ind2}for(int i = 0; i < {f['array_len']}; ++i) {{")
+            lines.append(f"{ind2}    if({acc}[i] == {nul}) break;")
+            lines.append(f"{ind2}    _len++;")
+            lines.append(f"{ind2}}}")
+            lines.append(f"{ind2}size += {lp_sz} + (size_t)_len * {elem_sz};")
+            lines.append(f"{ind}}}")
+    else:
+        wt = f['wire_type']
+        if wt in all_struct_names:
+            nested = size_fn_name(prefix, wt)
+            lines.append(f"{ind}size += {nested}(&{acc});")
+        else:
+            sz = WIRE_TYPE_SIZES.get(wt, 0)
+            lines.append(f"{ind}size += {sz};")
+    return lines
+
+
+# --- union switch emitters --------------------------------------------------
+
+def emit_union_switch(kind, prefix, uf, member_base, disc_expr,
+                      all_struct_names, indent, fixed_mode=True, endian_suffix="_le"):
+    """Emit a switch over the discriminator that serializes exactly the
+    selected member.  `kind` is 'write' | 'read' | 'size'."""
+    ind, ind2 = indent, indent + "    "
+    lines = [f"{ind}switch({disc_expr}) {{"]
+    for case_name, member in zip(uf['disc_cases'], uf['members']):
+        lines.append(f"{ind}case {case_name}: {{")
+        if kind == 'write':
+            lines.extend(emit_field_write(prefix, member, member_base, all_struct_names, ind2, fixed_mode, endian_suffix))
+        elif kind == 'read':
+            lines.extend(emit_field_read(prefix, member, member_base, all_struct_names, ind2, fixed_mode, endian_suffix))
+        else:
+            lines.extend(emit_field_size(prefix, member, member_base, all_struct_names, ind2))
+        lines.append(f"{ind2}break;")
+        lines.append(f"{ind}}}")
+    if kind == 'size':
+        lines.append(f"{ind}default: break; /* unknown discriminator: contributes nothing */")
+    else:
+        lines.append(f"{ind}default: return BUFFERS_ERROR_EOF;")
+    lines.append(f"{ind}}}")
+    return lines
+
+
+def _union_member_base(uf, owner_base):
+    """Accessor prefix for a union's members given the owner's base ('s->')."""
+    if uf['anonymous']:
+        return owner_base                      # C11 anonymous union: s->member
+    return f"{owner_base}{uf['field_name']}."  # named: s->uname.member
+
+
+def gen_union_write_helper(prefix, root_type, uf, all_struct_names, fixed_mode, endian_suffix):
+    fn = f"{union_fn_base(prefix, root_type)}_write"
+    disc = uf['disc_enum']
+    lines = [f"static int {fn}(const {root_type}* u, {disc} _disc, buffers_write_callback_t on_write, void* on_write_state) {{"]
+    lines.append("    int res;")
+    lines.append("    int total = 0;")
+    lines.extend(emit_union_switch('write', prefix, uf, "u->", "_disc",
+                                   all_struct_names, "    ", fixed_mode, endian_suffix))
+    lines.append("    return total;")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def gen_union_read_helper(prefix, root_type, uf, all_struct_names, fixed_mode, endian_suffix):
+    fn = f"{union_fn_base(prefix, root_type)}_read"
+    disc = uf['disc_enum']
+    lines = [f"static int {fn}({root_type}* u, {disc} _disc, buffers_read_callback_t on_read, void* on_read_state) {{"]
+    lines.append("    int res;")
+    lines.append("    int bytes_read = 0;")
+    lines.extend(emit_union_switch('read', prefix, uf, "u->", "_disc",
+                                   all_struct_names, "    ", fixed_mode, endian_suffix))
+    lines.append("    return bytes_read;")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def gen_union_size_helper(prefix, root_type, uf, all_struct_names):
+    fn = f"{union_fn_base(prefix, root_type)}_size"
+    disc = uf['disc_enum']
+    lines = [f"static size_t {fn}(const {root_type}* u, {disc} _disc) {{"]
+    body = emit_union_switch('size', prefix, uf, "u->", "_disc",
+                             all_struct_names, "    ", True)
+    lines.append("    size_t size = 0;")
+    # If every member is a fixed-size scalar/array, the switch never touches u.
+    if not any("u->" in ln for ln in body):
+        lines.append("    (void)u;")
+    lines.extend(body)
+    lines.append("    return size;")
+    lines.append("}")
+    return "\n".join(lines)
+
+
 def gen_enum_write_fn(enum_name, wire_type, endian_suffix="_le"):
     fn = f"write_{enum_name}"
     sfx = endian_suffix_for_type(wire_type, endian_suffix)
@@ -452,40 +497,22 @@ def gen_write_fn(prefix, struct_name, fields, all_struct_names, fixed_mode=True,
     else:
         lines.append("    int res;")
         lines.append("    int total = 0;")
-        for i, f in enumerate(fields):
-            if f['array_len'] is not None:
-                is_string = _field_is_string(f)
-                if fixed_mode or not is_string:
-                    # Fixed mode, or non-string array in variable mode:
-                    # write all array_len elements with no length prefix
-                    lines.append(f"    for(int i = 0; i < {f['array_len']}; ++i) {{")
-                    stmts = gen_write_call(prefix, f, f"s->{f['name']}[i]", all_struct_names, indent="        ", endian_suffix=endian_suffix)
-                    lines.extend(stmts)
-                    lines.append("    }")
+        for f in fields:
+            if f.get('kind') == 'union':
+                if f['root_type'] is not None:
+                    fn2 = f"{union_fn_base(prefix, f['root_type'])}_write"
+                    lines.append(f"    res = {fn2}(&s->{f['field_name']}, s->{f['disc_field']}, on_write, on_write_state);")
+                    lines.append("    if(res < 0) { return res; }")
+                    lines.append("    total += res;")
                 else:
-                    # Variable mode, string field: compute length, write prefix, then elements
-                    lp_type = length_prefix_type(f['array_len'])
-                    lines.append(f"    {{")
-                    lines.append(f"        {lp_type} _len_{f['name']} = 0;")
-                    lines.append(f"        for(int i = 0; i < {f['array_len']}; ++i) {{")
-                    if f['type'] == 'char':
-                        lines.append(f"            if(s->{f['name']}[i] == '\\0') break;")
-                    else:
-                        # wchar_t
-                        lines.append(f"            if(s->{f['name']}[i] == L'\\0') break;")
-                    lines.append(f"            _len_{f['name']}++;")
-                    lines.append(f"        }}")
-                    lines.append(f"        res = buffers_write_{lp_type}{endian_suffix_for_type(lp_type, endian_suffix)}(_len_{f['name']}, on_write, on_write_state);")
-                    lines.append(f"        if(res < 0) {{ return res; }}")
-                    lines.append(f"        total += res;")
-                    lines.append(f"        for(int i = 0; i < (int)_len_{f['name']}; ++i) {{")
-                    stmts = gen_write_call(prefix, f, f"s->{f['name']}[i]", all_struct_names, indent="            ", endian_suffix=endian_suffix)
-                    lines.extend(stmts)
-                    lines.append(f"        }}")
-                    lines.append(f"    }}")
+                    member_base = _union_member_base(f, "s->")
+                    lines.extend(emit_union_switch('write', prefix, f, member_base,
+                                                   f"s->{f['disc_field']}", all_struct_names,
+                                                   "    ", fixed_mode, endian_suffix))
+            elif f.get('is_length_for') is not None:
+                lines.append(f"    /* {f['c_name']}: length for {f['is_length_for']}, written with the array */")
             else:
-                stmts = gen_write_call(prefix, f, f"s->{f['name']}", all_struct_names, endian_suffix=endian_suffix)
-                lines.extend(stmts)
+                lines.extend(emit_field_write(prefix, f, "s->", all_struct_names, "    ", fixed_mode, endian_suffix))
         lines.append("    return total;")
     lines.append("}")
     return "\n".join(lines)
@@ -501,48 +528,27 @@ def gen_size_fn(prefix, struct_name, fields, all_struct_names):
         lines.append("    return 0;")
         lines.append("}")
         return "\n".join(lines)
-    lines.append("    size_t size = 0;")
+    body = []
     for f in fields:
-        if f['array_len'] is not None:
-            is_string = _field_is_string(f)
-            wt = f['wire_type']
-
-            if not is_string:
-                # Non-string array: no length prefix, always full declared size
-                if wt in all_struct_names:
-                    nested_size_fn = size_fn_name(prefix, wt)
-                    lines.append(f"    {{")
-                    lines.append(f"        for(int i = 0; i < {f['array_len']}; ++i) {{")
-                    lines.append(f"            size += {nested_size_fn}(&s->{f['name']}[i]);")
-                    lines.append(f"        }}")
-                    lines.append(f"    }}")
-                else:
-                    elem_sz = WIRE_TYPE_SIZES.get(wt, 0)
-                    lines.append(f"    size += (size_t){f['array_len']} * {elem_sz};")
+        if f.get('kind') == 'union':
+            if f['root_type'] is not None:
+                fn2 = f"{union_fn_base(prefix, f['root_type'])}_size"
+                body.append(f"    size += {fn2}(&s->{f['field_name']}, s->{f['disc_field']});")
             else:
-                # String array: length prefix + strlen (up to array_len)
-                lp_type = length_prefix_type(f['array_len'])
-                lp_sz = WIRE_TYPE_SIZES[lp_type]
-                elem_sz = WIRE_TYPE_SIZES.get(wt, 0)
-                lines.append(f"    {{")
-                lines.append(f"        {lp_type} _len = 0;")
-                lines.append(f"        for(int i = 0; i < {f['array_len']}; ++i) {{")
-                if f['type'] == 'char':
-                    lines.append(f"            if(s->{f['name']}[i] == '\\0') break;")
-                else:
-                    lines.append(f"            if(s->{f['name']}[i] == L'\\0') break;")
-                lines.append(f"            _len++;")
-                lines.append(f"        }}")
-                lines.append(f"        size += {lp_sz} + (size_t)_len * {elem_sz};")
-                lines.append(f"    }}")
+                member_base = _union_member_base(f, "s->")
+                body.extend(emit_union_switch('size', prefix, f, member_base,
+                                              f"s->{f['disc_field']}", all_struct_names, "    "))
+        elif f.get('is_length_for') is not None:
+            # Counted by its paired array's size contribution.
+            continue
         else:
-            wt = f['wire_type']
-            if wt in all_struct_names:
-                nested_size_fn = size_fn_name(prefix, wt)
-                lines.append(f"    size += {nested_size_fn}(&s->{f['name']});")
-            else:
-                sz = WIRE_TYPE_SIZES.get(wt, 0)
-                lines.append(f"    size += {sz};")
+            body.extend(emit_field_size(prefix, f, "s->", all_struct_names, "    "))
+    lines.append("    size_t size = 0;")
+    # A struct made only of fixed-size scalars/arrays computes a constant size
+    # without ever touching s; keep the compiler quiet under -Wextra.
+    if not any("s->" in ln for ln in body):
+        lines.append("    (void)s;")
+    lines.extend(body)
     lines.append("    return size;")
     lines.append("}")
     return "\n".join(lines)
@@ -569,38 +575,22 @@ def gen_read_fn(prefix, struct_name, fields, all_struct_names, fixed_mode=True, 
     else:
         lines.append("    int res;")
         lines.append("    int bytes_read = 0;")
-        for i, f in enumerate(fields):
-            if f['array_len'] is not None:
-                is_string = _field_is_string(f)
-                if fixed_mode or not is_string:
-                    # Fixed mode, or non-string array in variable mode:
-                    # read all array_len elements with no length prefix
-                    lines.append(f"    for(int i = 0; i < {f['array_len']}; ++i) {{")
-                    stmts = gen_read_call(prefix, f, f"s->{f['name']}[i]", all_struct_names, indent="        ", endian_suffix=endian_suffix)
-                    lines.extend(stmts)
-                    lines.append("    }")
+        for f in fields:
+            if f.get('kind') == 'union':
+                if f['root_type'] is not None:
+                    fn2 = f"{union_fn_base(prefix, f['root_type'])}_read"
+                    lines.append(f"    res = {fn2}(&s->{f['field_name']}, s->{f['disc_field']}, on_read, on_read_state);")
+                    lines.append("    if(res < 0) { return res; }")
+                    lines.append("    bytes_read += res;")
                 else:
-                    # Variable mode, string field: read length prefix, then that many elements
-                    lp_type = length_prefix_type(f['array_len'])
-                    lp_cs = lp_type  # e.g. uint8_t, uint16_t, uint32_t
-                    lines.append(f"    {{")
-                    lines.append(f"        {lp_cs} _len_{f['name']};")
-                    lines.append(f"        res = buffers_read_{lp_cs}{endian_suffix_for_type(lp_cs, endian_suffix)}(&_len_{f['name']}, on_read, on_read_state, &bytes_read);")
-                    lines.append(f"        if(res < 0) {{ return res; }}")
-                    lines.append(f"        if(_len_{f['name']} > {f['array_len']}) {{ return BUFFERS_ERROR_EOF; }}")
-                    lines.append(f"        for(int i = 0; i < (int)_len_{f['name']}; ++i) {{")
-                    stmts = gen_read_call(prefix, f, f"s->{f['name']}[i]", all_struct_names, indent="            ", endian_suffix=endian_suffix)
-                    lines.extend(stmts)
-                    lines.append(f"        }}")
-                    # Place null terminator if there's room
-                    null_lit = "L'\\0'" if f['type'] == 'wchar_t' else "'\\0'"
-                    lines.append(f"        if(_len_{f['name']} < {f['array_len']}) {{")
-                    lines.append(f"            s->{f['name']}[_len_{f['name']}] = {null_lit};")
-                    lines.append(f"        }}")
-                    lines.append(f"    }}")
+                    member_base = _union_member_base(f, "s->")
+                    lines.extend(emit_union_switch('read', prefix, f, member_base,
+                                                   f"s->{f['disc_field']}", all_struct_names,
+                                                   "    ", fixed_mode, endian_suffix))
+            elif f.get('is_length_for') is not None:
+                lines.append(f"    /* {f['c_name']}: length for {f['is_length_for']}, read with the array */")
             else:
-                stmts = gen_read_call(prefix, f, f"s->{f['name']}", all_struct_names, endian_suffix=endian_suffix)
-                lines.extend(stmts)
+                lines.extend(emit_field_read(prefix, f, "s->", all_struct_names, "    ", fixed_mode, endian_suffix))
         lines.append("    return bytes_read;")
     lines.append("}")
     return "\n".join(lines)
@@ -651,16 +641,42 @@ def generate_c(header_path, user_prefix, structs, fixed_mode=True, endian_suffix
         "",
     ]
     enum_types = dict()
+
+    def _note_enum(field):
+        if field.get('is_enum'):
+            enum_types[field['type']] = field['wire_type']
+
+    # Collect referenced root unions (keyed by union type name) while also
+    # gathering every enum that needs a read_/write_ helper: ordinary fields,
+    # union discriminators, and enum-typed union members.
+    root_unions = {}   # root_type -> representative union field
     for struct_name, info in structs.items():
         for field in info['fields']:
-            if field['is_enum']:
-              enum_types[field['type']]=field['wire_type']
+            if field.get('kind') == 'union':
+                for mem in field['members']:
+                    _note_enum(mem)
+                if field['root_type'] is not None:
+                    # Consistency of the discriminator enum across references is
+                    # validated in parse_header, before any output is written.
+                    root_unions.setdefault(field['root_type'], field)
+            else:
+                _note_enum(field)
 
     for enum_name, wire_type in enum_types.items():
         lines.append(gen_enum_read_fn(enum_name, wire_type, endian_suffix=endian_suffix))
         lines.append("")
         lines.append(gen_enum_write_fn(enum_name, wire_type, endian_suffix=endian_suffix))
         lines.append("")
+
+    # Root-union helpers (static, shared across all referencing structs).
+    for rt, uf in root_unions.items():
+        lines.append(gen_union_read_helper(user_prefix, rt, uf, all_struct_names, fixed_mode, endian_suffix))
+        lines.append("")
+        lines.append(gen_union_write_helper(user_prefix, rt, uf, all_struct_names, fixed_mode, endian_suffix))
+        lines.append("")
+        if not fixed_mode:
+            lines.append(gen_union_size_helper(user_prefix, rt, uf, all_struct_names))
+            lines.append("")
 
     for struct_name, info in structs.items():
         lines.append(gen_read_fn(user_prefix, struct_name, info['fields'], all_struct_names, fixed_mode=fixed_mode, endian_suffix=endian_suffix))
@@ -746,6 +762,17 @@ int buffers_read_int32_t_be (int32_t*  result, buffers_read_callback_t cb, void*
 int buffers_read_int64_t_be (int64_t*  result, buffers_read_callback_t cb, void* state, int* bytes_read);
 int buffers_read_float_be   (float*    result, buffers_read_callback_t cb, void* state, int* bytes_read);
 int buffers_read_double_be  (double*   result, buffers_read_callback_t cb, void* state, int* bytes_read);
+/* aliases */
+int buffers_read_short_be         (short*              result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_unsigned_short_be(unsigned short*     result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_int_be           (int*                result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_unsigned_int_be  (unsigned int*       result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_long_be          (long*               result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_unsigned_long_be (unsigned long*      result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_long_long_be         (long long*          result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_unsigned_long_long_be(unsigned long long* result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_wchar_t_be       (wchar_t*            result, buffers_read_callback_t cb, void* state, int* bytes_read);
+int buffers_read_size_t_be        (size_t*             result, buffers_read_callback_t cb, void* state, int* bytes_read);
 
 /* -------------------------------------------------------------------------
  * Write functions - little-endian (_le variants)
@@ -781,6 +808,17 @@ int buffers_write_int32_t_be (int32_t  value, buffers_write_callback_t cb, void*
 int buffers_write_int64_t_be (int64_t  value, buffers_write_callback_t cb, void* state);
 int buffers_write_float_be   (float    value, buffers_write_callback_t cb, void* state);
 int buffers_write_double_be  (double   value, buffers_write_callback_t cb, void* state);
+/* aliases */
+int buffers_write_short_be         (short              value, buffers_write_callback_t cb, void* state);
+int buffers_write_unsigned_short_be(unsigned short     value, buffers_write_callback_t cb, void* state);
+int buffers_write_int_be           (int                value, buffers_write_callback_t cb, void* state);
+int buffers_write_unsigned_int_be  (unsigned int       value, buffers_write_callback_t cb, void* state);
+int buffers_write_long_be          (long               value, buffers_write_callback_t cb, void* state);
+int buffers_write_unsigned_long_be (unsigned long      value, buffers_write_callback_t cb, void* state);
+int buffers_write_long_long_be         (long long          value, buffers_write_callback_t cb, void* state);
+int buffers_write_unsigned_long_long_be(unsigned long long value, buffers_write_callback_t cb, void* state);
+int buffers_write_wchar_t_be       (wchar_t            value, buffers_write_callback_t cb, void* state);
+int buffers_write_size_t_be        (size_t             value, buffers_write_callback_t cb, void* state);
 
 #ifdef __cplusplus
 }
@@ -1096,6 +1134,60 @@ int buffers_read_size_t_le(size_t* r, buffers_read_callback_t cb, void* s, int* 
     *r = (size_t)tmp; return 0; }
 int buffers_write_size_t_le(size_t v, buffers_write_callback_t cb, void* s) {
     return buffers_write_uint32_t_le((uint32_t)v, cb, s); }
+
+/* -------------------------------------------------------------------------
+ * Big-endian aliases
+ * ------------------------------------------------------------------------- */
+int buffers_read_short_be(short* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_int16_t_be((int16_t*)r, cb, s, bytes_read); }
+int buffers_write_short_be(short v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_int16_t_be((int16_t)v, cb, s); }
+
+int buffers_read_unsigned_short_be(unsigned short* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_uint16_t_be((uint16_t*)r, cb, s, bytes_read); }
+int buffers_write_unsigned_short_be(unsigned short v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_uint16_t_be((uint16_t)v, cb, s); }
+
+int buffers_read_int_be(int* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_int32_t_be((int32_t*)r, cb, s, bytes_read); }
+int buffers_write_int_be(int v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_int32_t_be((int32_t)v, cb, s); }
+
+int buffers_read_unsigned_int_be(unsigned int* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_uint32_t_be((uint32_t*)r, cb, s, bytes_read); }
+int buffers_write_unsigned_int_be(unsigned int v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_uint32_t_be((uint32_t)v, cb, s); }
+
+int buffers_read_long_be(long* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_int32_t_be((int32_t*)r, cb, s, bytes_read); }
+int buffers_write_long_be(long v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_int32_t_be((int32_t)v, cb, s); }
+
+int buffers_read_unsigned_long_be(unsigned long* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_uint32_t_be((uint32_t*)r, cb, s, bytes_read); }
+int buffers_write_unsigned_long_be(unsigned long v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_uint32_t_be((uint32_t)v, cb, s); }
+
+int buffers_read_long_long_be(long long* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_int64_t_be((int64_t*)r, cb, s, bytes_read); }
+int buffers_write_long_long_be(long long v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_int64_t_be((int64_t)v, cb, s); }
+
+int buffers_read_unsigned_long_long_be(unsigned long long* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_uint64_t_be((uint64_t*)r, cb, s, bytes_read); }
+int buffers_write_unsigned_long_long_be(unsigned long long v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_uint64_t_be((uint64_t)v, cb, s); }
+
+int buffers_read_wchar_t_be(wchar_t* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    return buffers_read_int16_t_be((int16_t*)r, cb, s, bytes_read); }
+int buffers_write_wchar_t_be(wchar_t v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_int16_t_be((int16_t)v, cb, s); }
+
+int buffers_read_size_t_be(size_t* r, buffers_read_callback_t cb, void* s, int* bytes_read) {
+    uint32_t tmp; int res = buffers_read_uint32_t_be(&tmp, cb, s, bytes_read); if (res < 0) return res;
+    *r = (size_t)tmp; return 0; }
+int buffers_write_size_t_be(size_t v, buffers_write_callback_t cb, void* s) {
+    return buffers_write_uint32_t_be((uint32_t)v, cb, s); }
 """
 
 
@@ -1103,9 +1195,11 @@ def main():
     args = sys.argv[1:]
     gen_buffers = False
     out_dir = ""
+    out_h_dir = ""
     user_prefix = ""
     fixed_mode = False  # Default: variable-length (length-prefixed) serialization
     big_endian = False
+    lengths_mode = False
     while args and args[0].startswith('--'):
         opt = args.pop(0)
         if opt == '--buffers':
@@ -1114,6 +1208,10 @@ def main():
             if not args:
                 error("--out requires an argument")
             out_dir = args.pop(0)
+        elif opt == '--out_h':
+            if not args:
+                error("--out_h requires an argument")
+            out_h_dir = args.pop(0)
         elif opt == '--prefix':
             if not args:
                 error("--prefix requires an argument")
@@ -1122,12 +1220,17 @@ def main():
             fixed_mode = True
         elif opt == '--big-endian':
             big_endian = True
+        elif opt == '--lengths':
+            lengths_mode = True
         else:
             error(f"Unknown option: {opt}")
 
     if len(args) != 1:
-        print(f"Usage: {sys.argv[0]} [--fixed] [--big-endian] [--buffers] [--out <dir>] [--prefix <pfx>] <header.h>", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} [--fixed] [--big-endian] [--lengths] [--buffers] [--out <dir>] [--out_h <dir>] [--prefix <pfx>] <header.h>", file=sys.stderr)
         sys.exit(1)
+
+    if lengths_mode and fixed_mode:
+        error("--lengths and --fixed are mutually exclusive")
 
     endian_suffix = "_be" if big_endian else "_le"
 
@@ -1138,7 +1241,7 @@ def main():
     except OSError as e:
         error(f"Cannot open file: {e}")
 
-    structs = parse_header(text)
+    structs, _enums = parse_header(text, lengths_mode=lengths_mode)
     if not structs:
         error("No structs found in header")
 
@@ -1146,8 +1249,10 @@ def main():
 
     if len(out_dir) == 0:
         out_dir = os.path.dirname(path) or '.'
-
-    h_path = os.path.join(out_dir, f"{stem}_buffers.h")
+    if len(out_h_dir) == 0:
+        out_h_dir = out_dir
+    
+    h_path = os.path.join(out_h_dir, f"{stem}_buffers.h")
     c_path = os.path.join(out_dir, f"{stem}_buffers.c")
 
     with open(h_path, 'w') as f:
@@ -1159,7 +1264,7 @@ def main():
     print(f"Written: {c_path}")
 
     if gen_buffers:
-        bh_path = os.path.join(out_dir, "buffers.h")
+        bh_path = os.path.join(out_h_dir, "buffers.h")
         bc_path = os.path.join(out_dir, "buffers.c")
         with open(bh_path, 'w') as f:
             f.write(BUFFERS_H_CONTENT.lstrip('\n'))

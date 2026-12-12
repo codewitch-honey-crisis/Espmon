@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """
+htcw_buffers serdes generation script for C#12
+https://github.com/codewitch-honey-crisis/htcw_buffers
+
 buffers_gen_cs.py - Parse wire structs from a C header and generate
                     C# read/write methods for each struct.
 
@@ -71,35 +74,12 @@ import os
 import re
 import sys
 
+from buffers_schema import *          # shared parser + neutral schema model
+
 # ---------------------------------------------------------------------------
 # Type mapping  (C type -> C# type, wire-type -> C# type)
 # ---------------------------------------------------------------------------
 
-SCALAR_TYPE_MAP = {
-    'uint8_t':            'uint8_t',
-    'uint16_t':           'uint16_t',
-    'uint32_t':           'uint32_t',
-    'uint64_t':           'uint64_t',
-    'int8_t':             'int8_t',
-    'int16_t':            'int16_t',
-    'int32_t':            'int32_t',
-    'int64_t':            'int64_t',
-    'bool':               'uint8_t',
-    'char':               'int8_t',
-    'unsigned char':      'uint8_t',
-    'short':              'int16_t',
-    'unsigned short':     'uint16_t',
-    'int':                'int32_t',
-    'unsigned int':       'uint32_t',
-    'long':               'int32_t',
-    'unsigned long':      'uint32_t',
-    'long long':          'int64_t',
-    'unsigned long long': 'uint64_t',
-    'float':              'float',
-    'double':             'double',
-    'wchar_t':            'int16_t',
-    'size_t':             'uint32_t',
-}
 
 # Map C wire types to C# primitive types
 CS_TYPE_MAP = {
@@ -127,18 +107,6 @@ CLR_TYPE_NAMES = {
     'char':   'Char',   'bool':   'Boolean',
 }
 
-WIRE_TYPE_SIZES = {
-    'uint8_t':  1,
-    'uint16_t': 2,
-    'uint32_t': 4,
-    'uint64_t': 8,
-    'int8_t':   1,
-    'int16_t':  2,
-    'int32_t':  4,
-    'int64_t':  8,
-    'float':    4,
-    'double':   8,
-}
 
 WIRE_SCALAR_TYPES = set(WIRE_TYPE_SIZES.keys())
 
@@ -153,34 +121,10 @@ CS_NATIVE_TYPE_MAP = {
     'wchar_t': 'char',
 }
 
-def enum_wire_type(min_val: int, max_val: int) -> str:
-    if min_val >= 0:
-        if max_val <= 0xFF:           return 'uint8_t'
-        elif max_val <= 0xFFFF:       return 'uint16_t'
-        elif max_val <= 0xFFFFFFFF:   return 'uint32_t'
-        else:                         return 'uint64_t'
-    else:
-        if   min_val >= -128        and max_val <= 127:        return 'int8_t'
-        elif min_val >= -32768      and max_val <= 32767:      return 'int16_t'
-        elif min_val >= -2147483648 and max_val <= 2147483647: return 'int32_t'
-        else:                                                   return 'int64_t'
 
 
-def length_prefix_type(array_len: int) -> str:
-    """Return the wire type for the length prefix based on array capacity."""
-    if array_len < 256:
-        return 'uint8_t'
-    elif array_len < 65536:
-        return 'uint16_t'
-    elif array_len <= 0xFFFFFFFF:
-        return 'uint32_t'
-    else:
-        error(f"Array length {array_len} exceeds UINT32_MAX")
 
 
-def length_prefix_size(array_len: int) -> int:
-    """Return the byte size of the length prefix for a given array capacity."""
-    return WIRE_TYPE_SIZES[length_prefix_type(array_len)]
 
 
 # ---------------------------------------------------------------------------
@@ -232,20 +176,10 @@ def to_dotnet_name(c_name: str) -> str:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def error(msg: str) -> None:
-    print(f"ERROR: {msg}", file=sys.stderr)
-    sys.exit(1)
 
 
-def strip_comments(text: str) -> str:
-    text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
-    text = re.sub(r'//[^\n]*', '', text)
-    return text
 
 
-def strip_preprocessor(text: str) -> str:
-    text = re.sub(r'^\s*#[^\n]*(?:\\\n[^\n]*)*', '', text, flags=re.MULTILINE)
-    return text
 
 
 def cs_wire_type(wire_type: str) -> str:
@@ -256,255 +190,42 @@ def cs_wire_type(wire_type: str) -> str:
 # Enum parsing
 # ---------------------------------------------------------------------------
 
-ENUM_TYPEDEF_RE = re.compile(
-    r'\btypedef\s+enum\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*'
-    r'\{(?P<body>[^{}]*)\}\s*(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*;',
-    re.DOTALL,
-)
-ENUM_RE = re.compile(
-    r'\benum\s+(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*\{(?P<body>[^{}]*)\}\s*;',
-    re.DOTALL,
-)
-_INT_LITERAL_RE = re.compile(r'^-?\s*(?:0[xX][0-9A-Fa-f]+|0[0-7]*|[1-9][0-9]*|0)$')
 
 
-def parse_enums(text: str) -> dict:
-    """
-    Returns dict: c_name -> {wire_type, members: [(cs_member_name, int_value)]}
-    Bug fix vs original: use group 'n'
-    """
-    enums = {}
-    found = []  # list of (c_name, body)
-
-    for m in ENUM_TYPEDEF_RE.finditer(text):
-        found.append((m.group('n'), m.group('body')))
-    typedef_names = {n for n, _ in found}
-    for m in ENUM_RE.finditer(text):
-        if m.group('n') not in typedef_names:
-            found.append((m.group('n'), m.group('body')))
-
-    for c_name, body in found:
-        if c_name in enums:
-            error(f"Duplicate enum name: '{c_name}'")
-        members = []
-        current = 0
-        for entry in body.split(','):
-            entry = entry.strip()
-            if not entry:
-                continue
-            if '=' in entry:
-                lhs, rhs = entry.split('=', 1)
-                lhs = lhs.strip()
-                rhs = rhs.strip()
-                if not _INT_LITERAL_RE.fullmatch(rhs):
-                    error(f"Enum '{c_name}': non-literal value '{rhs}' not supported")
-                current = int(rhs, 0)
-                member_c_name = lhs
-            else:
-                member_c_name = entry.strip()
-            cs_member = to_dotnet_name(member_c_name)
-            members.append((cs_member, current))
-            current += 1
-
-        values = [v for _, v in members]
-        if values:
-            wire_type = enum_wire_type(min(values), max(values))
-            enums[c_name] = {'wire_type': wire_type, 'members': members}
-    return enums
 
 
 # ---------------------------------------------------------------------------
 # Field parsing
 # ---------------------------------------------------------------------------
 
-FIELD_RE = re.compile(
-    r'^\s*'
-    r'(?P<type>[A-Za-z_][A-Za-z0-9_ ]*?)'
-    r'\s+'
-    r'(?P<n>[A-Za-z_][A-Za-z0-9_]*)'
-    r'(?:\s*\[\s*(?P<len>[^\]]+)\s*\])?'
-    r'\s*;',
-    re.MULTILINE,
-)
 
 
-def resolve_type(type_str, struct_name, field_name, all_struct_names, known_enums):
-    key = ' '.join(type_str.lower().split())
-    if key in SCALAR_TYPE_MAP:
-        return SCALAR_TYPE_MAP[key]
-    if type_str in known_enums:
-        return known_enums[type_str]['wire_type']
-    if type_str in all_struct_names:
-        return type_str
-    error(f"Struct '{struct_name}', field '{field_name}': unsupported or unknown type '{type_str}'")
 
 
-def parse_field(raw, struct_name, all_struct_names, known_enums):
-    raw = raw.strip()
-    if not raw:
-        return None
-    if '*' in raw:
-        error(f"Struct '{struct_name}': pointer field not allowed: '{raw}'")
-    m = FIELD_RE.match(raw + (';' if not raw.endswith(';') else ''))
-    if not m:
-        error(f"Struct '{struct_name}': cannot parse field: '{raw}'")
-    type_str = ' '.join(m.group('type').split())
-    name = m.group('n')
-    len_str = m.group('len')
-    array_len = None
-    if len_str is not None:
-        len_str = len_str.strip()
-        if not re.fullmatch(r'\d+', len_str):
-            error(f"Struct '{struct_name}', field '{name}': array length must be a literal integer, got '{len_str}'")
-        array_len = int(len_str)
-    wire_type = resolve_type(type_str, struct_name, name, all_struct_names, known_enums)
-    # Track original C enum type for cast generation
-    is_enum = type_str in known_enums
-    enum_c_name = type_str if is_enum else None
-    return {
-        "c_name": name,
-        "cs_name": to_dotnet_name(name),
-        "type": type_str,
-        "wire_type": wire_type,
-        "array_len": array_len,
-        "is_enum": is_enum,
-        "enum_c_name": enum_c_name,
-    }
 
 
-def parse_struct_body(body, struct_name, all_struct_names, known_enums):
-    fields = []
-    for raw in body.split(';'):
-        raw = raw.strip()
-        if not raw:
-            continue
-        if re.search(r'\b(struct|union)\b', raw):
-            error(f"Struct '{struct_name}': nested struct/union not allowed: '{raw}'")
-        field = parse_field(raw + ';', struct_name, all_struct_names, known_enums)
-        if field:
-            fields.append(field)
-    return fields
 
 
-def apply_lengths_pairing_cs(structs: dict, struct_name: str) -> None:
-    """When --lengths is in effect, pair each `size_t name; T arr[N];` pattern
-    so the count drives runtime element count for the array. The count field
-    is hidden from the C# API (no property emitted). On read, the count is
-    consumed from the wire but discarded; the resulting array's length is
-    the count. On write, the count is taken from the array's .Length.
-
-    Strings (char[]/wchar_t[]) keep their existing length-prefix behavior.
-    The size_t must immediately precede the array.
-    """
-    fields = structs[struct_name]['fields']
-    for i in range(len(fields) - 1):
-        cur = fields[i]
-        nxt = fields[i + 1]
-        if cur['array_len'] is not None:
-            continue
-        if cur['is_enum']:
-            continue
-        if cur['type'] != 'size_t':
-            continue
-        if nxt['array_len'] is None:
-            continue
-        # Strings keep their existing length-prefix behavior.
-        if nxt['type'] in ('char', 'wchar_t'):
-            continue
-        nxt['length_field'] = cur['c_name']
-        cur['is_length_for'] = nxt['c_name']
 
 
 # ---------------------------------------------------------------------------
 # Top-level struct extraction
 # ---------------------------------------------------------------------------
 
-STRUCT_RE = re.compile(
-    r'\bstruct\s+(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*\{(?P<body>[^{}]*)\}\s*;',
-    re.DOTALL,
-)
-TYPEDEF_RE = re.compile(
-    r'\btypedef\s+struct\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\{(?P<body>[^{}]*)\}\s*(?P<n>[A-Za-z_][A-Za-z0-9_]*)\s*;',
-    re.DOTALL,
-)
 
 
-def parse_header(text: str, lengths_mode: bool = False) -> tuple:
-    """Returns (structs_dict, enums_dict)"""
-    text = strip_comments(text)
-    text = strip_preprocessor(text)
-
-    known_enums = parse_enums(text)
-
-    found = []
-    for m in TYPEDEF_RE.finditer(text):
-        found.append((m.start(), m.group('n'), m.group('body')))
-    typedef_spans = [(m.start(), m.end()) for m in TYPEDEF_RE.finditer(text)]
-    for m in STRUCT_RE.finditer(text):
-        if not any(ts <= m.start() and m.end() <= te for ts, te in typedef_spans):
-            found.append((m.start(), m.group('n'), m.group('body')))
-    found.sort(key=lambda x: x[0])
-
-    all_struct_names = {name for _, name, _ in found}
-    structs = {}
-    for _, name, body in found:
-        if name in structs:
-            error(f"Duplicate struct name: '{name}'")
-        fields = parse_struct_body(body, name, all_struct_names, known_enums)
-        seen = set()
-        for f in fields:
-            if f['c_name'] in seen:
-                error(f"Struct '{name}': duplicate field name '{f['c_name']}'")
-            seen.add(f['c_name'])
-        structs[name] = {"fields": fields, "cs_name": to_dotnet_name(name)}
-
-    if lengths_mode:
-        for name in structs:
-            apply_lengths_pairing_cs(structs, name)
-
-    return structs, known_enums
 
 
 # ---------------------------------------------------------------------------
 # Wire size computation
 # ---------------------------------------------------------------------------
 
-def _field_is_string_cs(f: dict) -> bool:
-    """Return True if this field is a string (char[N] or wchar_t[N])."""
-    return f['array_len'] is not None and f['type'] in ('char', 'wchar_t')
 
 
-def wire_size_of(wire_type: str, array_len, structs: dict,
-                 _visiting: frozenset = frozenset(), fixed_mode: bool = True,
-                 is_string: bool = False) -> int:
-    if wire_type in WIRE_TYPE_SIZES:
-        element_size = WIRE_TYPE_SIZES[wire_type]
-    elif wire_type in structs:
-        if wire_type in _visiting:
-            error(f"Circular struct reference detected involving '{wire_type}'")
-        element_size = struct_wire_size(wire_type, structs, _visiting | {wire_type}, fixed_mode=fixed_mode)
-    else:
-        error(f"Cannot determine wire size for type '{wire_type}'")
-    count = array_len if array_len is not None else 1
-    size = element_size * count
-    if not fixed_mode and array_len is not None and is_string:
-        size += length_prefix_size(array_len)
-    return size
 
 
-def struct_wire_size(struct_name: str, structs: dict,
-                     _visiting: frozenset = frozenset(), fixed_mode: bool = True) -> int:
-    return sum(
-        wire_size_of(f['wire_type'], f['array_len'], structs, _visiting,
-                     fixed_mode=fixed_mode, is_string=_field_is_string_cs(f))
-        for f in structs[struct_name]['fields']
-    )
 
 
-def compute_max_wire_size(structs: dict, fixed_mode: bool = True) -> int:
-    if not structs:
-        return 0
-    return max(struct_wire_size(name, structs, fixed_mode=fixed_mode) for name in structs)
 
 
 # ---------------------------------------------------------------------------
@@ -746,7 +467,11 @@ def storage_symbol(f: dict) -> str:
 
 def gen_field_members(fields: list, structs: dict, member_vis: str,
                       reg: dict, order: list, friendly: bool,
-                      fixed_mode: bool, prefix: str = "") -> list:
+                      fixed_mode: bool, prefix: str = "",
+                      storage_attr: str = "") -> list:
+    # storage_attr is prepended to every *storage* field declaration. It is ""
+    # for a normal struct; for a union sub-struct it is "[FieldOffset(0)] " so
+    # every member overlaps (LayoutKind.Explicit).
     all_struct_names = set(structs.keys())
     lines = []
     UR = "    [UnscopedRef] "
@@ -754,6 +479,12 @@ def gen_field_members(fields: list, structs: dict, member_vis: str,
     for f in fields:
         if f.get('is_length_for') is not None:
             continue  # hidden count field: no storage of its own, no accessor
+
+        # A union field in a normal struct is a single field of the generated
+        # union sub-struct type. (Union members themselves are never unions.)
+        if f.get('kind') == 'union':
+            lines.append(f"    {storage_attr}{member_vis}{f['union_cs_type']} {f['cs_name']};")
+            continue
 
         name = f['cs_name']
         arr = f['array_len']
@@ -764,36 +495,36 @@ def gen_field_members(fields: list, structs: dict, member_vis: str,
                 cs_t = to_dotnet_name(f['enum_c_name'])
             else:
                 cs_t = cs_wire_type(f['wire_type'])
-            lines.append(f"    {member_vis}{cs_t} {name};")
+            lines.append(f"    {storage_attr}{member_vis}{cs_t} {name};")
             continue
 
         # ---- nested struct single -> public field ------------------------
         if arr is None and f['wire_type'] in all_struct_names:
-            lines.append(f"    {member_vis}{to_dotnet_name(f['wire_type'])} {name};")
+            lines.append(f"    {storage_attr}{member_vis}{to_dotnet_name(f['wire_type'])} {name};")
             continue
 
         # ---- bool single -------------------------------------------------
         if arr is None and f['type'] == 'bool':
-            lines.append(f"    private byte _{f['c_name']};")
+            lines.append(f"    {storage_attr}private byte _{f['c_name']};")
             lines.append(f"    {member_vis}bool {name} {{ get => _{f['c_name']} != 0; set => _{f['c_name']} = value ? (byte)1 : (byte)0; }}")
             continue
 
         # ---- single char (int8 wire) -------------------------------------
         if arr is None and f['type'] == 'char':
-            lines.append(f"    private byte _{f['c_name']};")
+            lines.append(f"    {storage_attr}private byte _{f['c_name']};")
             lines.append(f"    {member_vis}char {name} {{ get => (char)_{f['c_name']}; set => _{f['c_name']} = (byte)value; }}")
             continue
 
         # ---- single wchar_t (int16 wire) ---------------------------------
         if arr is None and f['type'] == 'wchar_t':
-            lines.append(f"    private short _{f['c_name']};")
+            lines.append(f"    {storage_attr}private short _{f['c_name']};")
             lines.append(f"    {member_vis}char {name} {{ get => (char)(ushort)_{f['c_name']}; set => _{f['c_name']} = (short)value; }}")
             continue
 
         # ================= array / string fields ==========================
         stet = storage_elem_type(f, structs)
         inl = inline_name(reg, order, stet, arr, prefix)
-        lines.append(f"    private {inl} _{f['c_name']};")
+        lines.append(f"    {storage_attr}private {inl} _{f['c_name']};")
 
         is_lp = f.get('length_field') is not None
         if is_lp:
@@ -901,20 +632,161 @@ def gen_field_members(fields: list, structs: dict, member_vis: str,
 # ---------------------------------------------------------------------------
 
 def _fast_path_eligible(fields, fixed_mode, big_endian):
+    # The whole-struct MemoryMarshal path requires the managed layout to equal
+    # the wire image. A union serializes only its active member (<= max), so any
+    # struct containing one must fall back to the field-by-field switch.
+    if any(f.get('kind') == 'union' for f in fields):
+        return False
     return bool(fields) and fixed_mode and not big_endian
 
 
 # ---------------------------------------------------------------------------
-# Span read core  (fills inline storage of `result`)
+# Per-field read/write/size emission.
+#
+# Each helper appends the lines for a single field. `base` is the storage
+# prefix: "result." (read) or "" (write/size) for a top-level field, and
+# "result.<Union>." / "<Union>." for a member reached through a union field.
+# This lets the union switch reuse the exact same per-member logic.
 # ---------------------------------------------------------------------------
+
+def _read_member(lines, f, base, structs, all_struct_names, bp_read,
+                 fixed_mode, indent):
+    inner = indent + "    "
+    inner2 = inner + "    "
+    name = f['cs_name']
+    wt = f['wire_type']
+    sz = WIRE_TYPE_SIZES.get(wt, 0)
+    arr = f['array_len']
+    is_struct = wt in all_struct_names
+    stg = f"{base}_{f['c_name']}"
+
+    # ----- length-prefixed array -----
+    if arr is not None and f.get('length_field') is not None:
+        read_count = bp_read('uint32_t', "span", "offset")
+        lines.append(f"{indent}{{")
+        lines.append(f"{inner}if (span.Length - offset < 4) {{ bytesRead = 0; return false; }}")
+        lines.append(f"{inner}int _c = (int)({read_count}); offset += 4;")
+        lines.append(f"{inner}if ((uint)_c > {arr}) {{ bytesRead = 0; return false; }}")
+        if is_struct_array(f, all_struct_names):
+            nested = to_dotnet_name(wt)
+            lines.append(f"{inner}for (int i = 0; i < _c; i++)")
+            lines.append(f"{inner}{{")
+            lines.append(f"{inner2}if (!{nested}.TryReadCore(span.Slice(offset), out var _it, out int _n)) {{ bytesRead = 0; return false; }}")
+            lines.append(f"{inner2}{stg}[i] = _it; offset += _n;")
+            lines.append(f"{inner}}}")
+        else:
+            lines.append(f"{inner}for (int i = 0; i < _c; i++)")
+            lines.append(f"{inner}{{")
+            lines.append(f"{inner2}if (span.Length - offset < {sz}) {{ bytesRead = 0; return false; }}")
+            rd = bp_read(wt, "span", "offset")
+            if f['is_enum']:
+                lines.append(f"{inner2}{stg}[i] = ({to_dotnet_name(f['enum_c_name'])})({rd});")
+            else:
+                lines.append(f"{inner2}{stg}[i] = {rd};")
+            lines.append(f"{inner2}offset += {sz};")
+            lines.append(f"{inner}}}")
+        lines.append(f"{inner}{base}_{f['c_name']}Count = _c;")
+        lines.append(f"{indent}}}")
+        return
+
+    # ----- UTF-8 string -----
+    if arr is not None and is_char_array(f):
+        if fixed_mode:
+            lines.append(f"{indent}if (span.Length - offset < {arr}) {{ bytesRead = 0; return false; }}")
+            lines.append(f"{indent}span.Slice(offset, {arr}).CopyTo((Span<byte>){stg}); offset += {arr};")
+        else:
+            lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
+            rd = bp_read(lp_wt, "span", "offset")
+            lines.append(f"{indent}{{")
+            lines.append(f"{inner}if (span.Length - offset < {lp_sz}) {{ bytesRead = 0; return false; }}")
+            lines.append(f"{inner}int _l = (int)({rd}); offset += {lp_sz};")
+            lines.append(f"{inner}if (_l > {arr} || span.Length - offset < _l) {{ bytesRead = 0; return false; }}")
+            lines.append(f"{inner}span.Slice(offset, _l).CopyTo((Span<byte>){stg});")
+            lines.append(f"{inner}((Span<byte>){stg}).Slice(_l).Clear(); offset += _l;")
+            lines.append(f"{indent}}}")
+        return
+
+    # ----- UTF-16 string -----
+    if arr is not None and is_wchar_array(f):
+        if fixed_mode:
+            lines.append(f"{indent}if (span.Length - offset < {arr * 2}) {{ bytesRead = 0; return false; }}")
+            lines.append(f"{indent}for (int i = 0; i < {arr}; i++) {{ {stg}[i] = (char)({bp_read('int16_t','span','offset')}); offset += 2; }}")
+        else:
+            lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
+            rd = bp_read(lp_wt, "span", "offset")
+            lines.append(f"{indent}{{")
+            lines.append(f"{inner}if (span.Length - offset < {lp_sz}) {{ bytesRead = 0; return false; }}")
+            lines.append(f"{inner}int _l = (int)({rd}); offset += {lp_sz};")
+            lines.append(f"{inner}if (_l > {arr} || span.Length - offset < _l * 2) {{ bytesRead = 0; return false; }}")
+            lines.append(f"{inner}for (int i = 0; i < _l; i++) {{ {stg}[i] = (char)({bp_read('int16_t','span','offset')}); offset += 2; }}")
+            lines.append(f"{inner}((Span<char>){stg}).Slice(_l).Clear();")
+            lines.append(f"{indent}}}")
+        return
+
+    # ----- fixed struct array -----
+    if arr is not None and is_struct_array(f, all_struct_names):
+        nested = to_dotnet_name(wt)
+        lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
+        lines.append(f"{indent}{{")
+        lines.append(f"{inner}if (!{nested}.TryReadCore(span.Slice(offset), out var _it, out int _n)) {{ bytesRead = 0; return false; }}")
+        lines.append(f"{inner}{stg}[i] = _it; offset += _n;")
+        lines.append(f"{indent}}}")
+        return
+
+    # ----- fixed scalar / enum / bool array -----
+    if arr is not None:
+        lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
+        lines.append(f"{indent}{{")
+        lines.append(f"{inner}if (span.Length - offset < {sz}) {{ bytesRead = 0; return false; }}")
+        rd = bp_read(wt, "span", "offset")
+        if f['is_enum']:
+            lines.append(f"{inner}{stg}[i] = ({to_dotnet_name(f['enum_c_name'])})({rd});")
+        else:
+            lines.append(f"{inner}{stg}[i] = {rd};")
+        lines.append(f"{inner}offset += {sz};")
+        lines.append(f"{indent}}}")
+        return
+
+    # ----- single nested struct -----
+    if is_struct:
+        nested = to_dotnet_name(wt)
+        lines.append(f"{indent}if (!{nested}.TryReadCore(span.Slice(offset), out {base}{name}, out int _n_{f['c_name']})) {{ bytesRead = 0; return false; }}")
+        lines.append(f"{indent}offset += _n_{f['c_name']};")
+        return
+
+    # ----- single scalar / enum / bool / char / wchar -----
+    lines.append(f"{indent}if (span.Length - offset < {sz}) {{ bytesRead = 0; return false; }}")
+    rd = bp_read(wt, "span", "offset")
+    if f['is_enum']:
+        lines.append(f"{indent}{base}{name} = ({to_dotnet_name(f['enum_c_name'])})({rd});")
+    elif f['type'] == 'bool':
+        lines.append(f"{indent}{base}_{f['c_name']} = (byte)({rd});")
+    elif f['type'] == 'char':
+        lines.append(f"{indent}{base}_{f['c_name']} = (byte)({rd});")
+    elif f['type'] == 'wchar_t':
+        lines.append(f"{indent}{base}_{f['c_name']} = (short)({rd});")
+    else:
+        lines.append(f"{indent}{base}{name} = {rd};")
+    lines.append(f"{indent}offset += {sz};")
+
+
+def _emit_union_read(lines, uf, structs, all_struct_names, bp_read, fixed_mode,
+                     indent):
+    # The union sub-struct reads its own (private) member storage; the parent
+    # just hands it the discriminator it already read.
+    disc = to_dotnet_name(uf['disc_field'])
+    ufield = uf['cs_name']
+    var = f"_u_{ufield}"
+    lines.append(f"{indent}if (!result.{ufield}.TryReadMember(result.{disc}, span.Slice(offset), out int {var})) {{ bytesRead = 0; return false; }}")
+    lines.append(f"{indent}offset += {var};")
+
 
 def gen_span_read_core(cs_name, fields, structs, big_endian,
                        fixed_mode=True, indent="        "):
     bp_read = bp_read_be if big_endian else bp_read_le
     all_struct_names = set(structs.keys())
-    L = lines = []
+    lines = []
     inner = indent + "    "
-    inner2 = inner + "    "
 
     lines.append(f"{indent}result = default;")
     if _fast_path_eligible(fields, fixed_mode, big_endian):
@@ -928,123 +800,14 @@ def gen_span_read_core(cs_name, fields, structs, big_endian,
     lines.append(f"{indent}int offset = 0;")
 
     for f in fields:
+        if f.get('kind') == 'union':
+            _emit_union_read(lines, f, structs, all_struct_names, bp_read,
+                             fixed_mode, indent)
+            continue
         if f.get('is_length_for') is not None:
             continue
-        name = f['cs_name']
-        wt = f['wire_type']
-        sz = WIRE_TYPE_SIZES.get(wt, 0)
-        arr = f['array_len']
-        is_struct = wt in all_struct_names
-        stg = f"result._{f['c_name']}"
-
-        # ----- length-prefixed array -----
-        if arr is not None and f.get('length_field') is not None:
-            read_count = bp_read('uint32_t', "span", "offset")
-            lines.append(f"{indent}{{")
-            lines.append(f"{inner}if (span.Length - offset < 4) {{ bytesRead = 0; return false; }}")
-            lines.append(f"{inner}int _c = (int)({read_count}); offset += 4;")
-            lines.append(f"{inner}if ((uint)_c > {arr}) {{ bytesRead = 0; return false; }}")
-            if is_struct_array(f, all_struct_names):
-                nested = to_dotnet_name(wt)
-                lines.append(f"{inner}for (int i = 0; i < _c; i++)")
-                lines.append(f"{inner}{{")
-                lines.append(f"{inner2}if (!{nested}.TryReadCore(span.Slice(offset), out var _it, out int _n)) {{ bytesRead = 0; return false; }}")
-                lines.append(f"{inner2}{stg}[i] = _it; offset += _n;")
-                lines.append(f"{inner}}}")
-            else:
-                lines.append(f"{inner}for (int i = 0; i < _c; i++)")
-                lines.append(f"{inner}{{")
-                lines.append(f"{inner2}if (span.Length - offset < {sz}) {{ bytesRead = 0; return false; }}")
-                rd = bp_read(wt, "span", "offset")
-                if f['is_enum']:
-                    lines.append(f"{inner2}{stg}[i] = ({to_dotnet_name(f['enum_c_name'])})({rd});")
-                else:
-                    lines.append(f"{inner2}{stg}[i] = {rd};")
-                lines.append(f"{inner2}offset += {sz};")
-                lines.append(f"{inner}}}")
-            lines.append(f"{inner}result._{f['c_name']}Count = _c;")
-            lines.append(f"{indent}}}")
-            continue
-
-        # ----- UTF-8 string -----
-        if arr is not None and is_char_array(f):
-            if fixed_mode:
-                lines.append(f"{indent}if (span.Length - offset < {arr}) {{ bytesRead = 0; return false; }}")
-                lines.append(f"{indent}span.Slice(offset, {arr}).CopyTo((Span<byte>){stg}); offset += {arr};")
-            else:
-                lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
-                rd = bp_read(lp_wt, "span", "offset")
-                lines.append(f"{indent}{{")
-                lines.append(f"{inner}if (span.Length - offset < {lp_sz}) {{ bytesRead = 0; return false; }}")
-                lines.append(f"{inner}int _l = (int)({rd}); offset += {lp_sz};")
-                lines.append(f"{inner}if (_l > {arr} || span.Length - offset < _l) {{ bytesRead = 0; return false; }}")
-                lines.append(f"{inner}span.Slice(offset, _l).CopyTo((Span<byte>){stg});")
-                lines.append(f"{inner}((Span<byte>){stg}).Slice(_l).Clear(); offset += _l;")
-                lines.append(f"{indent}}}")
-            continue
-
-        # ----- UTF-16 string -----
-        if arr is not None and is_wchar_array(f):
-            if fixed_mode:
-                lines.append(f"{indent}if (span.Length - offset < {arr * 2}) {{ bytesRead = 0; return false; }}")
-                lines.append(f"{indent}for (int i = 0; i < {arr}; i++) {{ {stg}[i] = (char)({bp_read('int16_t','span','offset')}); offset += 2; }}")
-            else:
-                lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
-                rd = bp_read(lp_wt, "span", "offset")
-                lines.append(f"{indent}{{")
-                lines.append(f"{inner}if (span.Length - offset < {lp_sz}) {{ bytesRead = 0; return false; }}")
-                lines.append(f"{inner}int _l = (int)({rd}); offset += {lp_sz};")
-                lines.append(f"{inner}if (_l > {arr} || span.Length - offset < _l * 2) {{ bytesRead = 0; return false; }}")
-                lines.append(f"{inner}for (int i = 0; i < _l; i++) {{ {stg}[i] = (char)({bp_read('int16_t','span','offset')}); offset += 2; }}")
-                lines.append(f"{inner}((Span<char>){stg}).Slice(_l).Clear();")
-                lines.append(f"{indent}}}")
-            continue
-
-        # ----- fixed struct array -----
-        if arr is not None and is_struct_array(f, all_struct_names):
-            nested = to_dotnet_name(wt)
-            lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
-            lines.append(f"{indent}{{")
-            lines.append(f"{inner}if (!{nested}.TryReadCore(span.Slice(offset), out var _it, out int _n)) {{ bytesRead = 0; return false; }}")
-            lines.append(f"{inner}{stg}[i] = _it; offset += _n;")
-            lines.append(f"{indent}}}")
-            continue
-
-        # ----- fixed scalar / enum / bool array -----
-        if arr is not None:
-            lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
-            lines.append(f"{indent}{{")
-            lines.append(f"{inner}if (span.Length - offset < {sz}) {{ bytesRead = 0; return false; }}")
-            rd = bp_read(wt, "span", "offset")
-            if f['is_enum']:
-                lines.append(f"{inner}{stg}[i] = ({to_dotnet_name(f['enum_c_name'])})({rd});")
-            else:
-                lines.append(f"{inner}{stg}[i] = {rd};")
-            lines.append(f"{inner}offset += {sz};")
-            lines.append(f"{indent}}}")
-            continue
-
-        # ----- single nested struct -----
-        if is_struct:
-            nested = to_dotnet_name(wt)
-            lines.append(f"{indent}if (!{nested}.TryReadCore(span.Slice(offset), out result.{name}, out int _n_{f['c_name']})) {{ bytesRead = 0; return false; }}")
-            lines.append(f"{indent}offset += _n_{f['c_name']};")
-            continue
-
-        # ----- single scalar / enum / bool / char / wchar -----
-        lines.append(f"{indent}if (span.Length - offset < {sz}) {{ bytesRead = 0; return false; }}")
-        rd = bp_read(wt, "span", "offset")
-        if f['is_enum']:
-            lines.append(f"{indent}result.{name} = ({to_dotnet_name(f['enum_c_name'])})({rd});")
-        elif f['type'] == 'bool':
-            lines.append(f"{indent}result._{f['c_name']} = (byte)({rd});")
-        elif f['type'] == 'char':
-            lines.append(f"{indent}result._{f['c_name']} = (byte)({rd});")
-        elif f['type'] == 'wchar_t':
-            lines.append(f"{indent}result._{f['c_name']} = (short)({rd});")
-        else:
-            lines.append(f"{indent}result.{name} = {rd};")
-        lines.append(f"{indent}offset += {sz};")
+        _read_member(lines, f, "result.", structs, all_struct_names, bp_read,
+                     fixed_mode, indent)
 
     lines.append(f"{indent}bytesRead = offset;")
     lines.append(f"{indent}return true;")
@@ -1055,13 +818,127 @@ def gen_span_read_core(cs_name, fields, structs, big_endian,
 # Span write core  (reads inline storage of `this`)
 # ---------------------------------------------------------------------------
 
+def _write_member(lines, f, base, structs, all_struct_names, bp_write,
+                  fixed_mode, indent):
+    inner = indent + "    "
+    inner2 = inner + "    "
+    name = f['cs_name']
+    wt = f['wire_type']
+    sz = WIRE_TYPE_SIZES.get(wt, 0)
+    arr = f['array_len']
+    is_struct = wt in all_struct_names
+    stg = f"{base}_{f['c_name']}"
+
+    # ----- length-prefixed array -----
+    if arr is not None and f.get('length_field') is not None:
+        lines.append(f"{indent}{{")
+        lines.append(f"{inner}int _c = {stg}Count;")
+        lines.append(f"{inner}if ((uint)_c > {arr}) {{ bytesWritten = 0; return false; }}")
+        lines.append(f"{inner}if (span.Length - offset < 4) {{ bytesWritten = 0; return false; }}")
+        lines.append(f"{inner}{bp_write('uint32_t','span','offset','(uint)_c')} offset += 4;")
+        if is_struct_array(f, all_struct_names):
+            lines.append(f"{inner}for (int i = 0; i < _c; i++)")
+            lines.append(f"{inner}{{")
+            lines.append(f"{inner2}var _it = {stg}[i];")
+            lines.append(f"{inner2}if (!_it.TryWriteCore(span.Slice(offset), out int _n)) {{ bytesWritten = 0; return false; }}")
+            lines.append(f"{inner2}offset += _n;")
+            lines.append(f"{inner}}}")
+        else:
+            lines.append(f"{inner}for (int i = 0; i < _c; i++)")
+            lines.append(f"{inner}{{")
+            lines.append(f"{inner2}if (span.Length - offset < {sz}) {{ bytesWritten = 0; return false; }}")
+            val = f"({cs_wire_type(wt)}){stg}[i]" if f['is_enum'] else f"{stg}[i]"
+            lines.append(f"{inner2}{bp_write(wt,'span','offset',val)} offset += {sz};")
+            lines.append(f"{inner}}}")
+        lines.append(f"{indent}}}")
+        return
+
+    # ----- UTF-8 string -----
+    if arr is not None and is_char_array(f):
+        if fixed_mode:
+            lines.append(f"{indent}if (span.Length - offset < {arr}) {{ bytesWritten = 0; return false; }}")
+            lines.append(f"{indent}((ReadOnlySpan<byte>){stg}).Slice(0, {arr}).CopyTo(span.Slice(offset, {arr})); offset += {arr};")
+        else:
+            lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
+            lines.append(f"{indent}{{")
+            lines.append(f"{inner}int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>){stg}).Length;")
+            lines.append(f"{inner}if (span.Length - offset < {lp_sz} + _l) {{ bytesWritten = 0; return false; }}")
+            lines.append(f"{inner}{bp_write(lp_wt,'span','offset',f'({cs_wire_type(lp_wt)})_l')} offset += {lp_sz};")
+            lines.append(f"{inner}((ReadOnlySpan<byte>){stg}).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;")
+            lines.append(f"{indent}}}")
+        return
+
+    # ----- UTF-16 string -----
+    if arr is not None and is_wchar_array(f):
+        if fixed_mode:
+            lines.append(f"{indent}if (span.Length - offset < {arr * 2}) {{ bytesWritten = 0; return false; }}")
+            lines.append(f"{indent}for (int i = 0; i < {arr}; i++) {{ {bp_write('int16_t','span','offset',f'(short)((ReadOnlySpan<char>){stg})[i]')} offset += 2; }}")
+        else:
+            lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
+            lines.append(f"{indent}{{")
+            lines.append(f"{inner}int _l = Buffers.TrimNullUtf16((ReadOnlySpan<char>){stg}).Length;")
+            lines.append(f"{inner}if (span.Length - offset < {lp_sz} + _l * 2) {{ bytesWritten = 0; return false; }}")
+            lines.append(f"{inner}{bp_write(lp_wt,'span','offset',f'({cs_wire_type(lp_wt)})_l')} offset += {lp_sz};")
+            lines.append(f"{inner}for (int i = 0; i < _l; i++) {{ {bp_write('int16_t','span','offset',f'(short)((ReadOnlySpan<char>){stg})[i]')} offset += 2; }}")
+            lines.append(f"{indent}}}")
+        return
+
+    # ----- fixed struct array -----
+    if arr is not None and is_struct_array(f, all_struct_names):
+        lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
+        lines.append(f"{indent}{{")
+        lines.append(f"{inner}var _it = {stg}[i];")
+        lines.append(f"{inner}if (!_it.TryWriteCore(span.Slice(offset), out int _n)) {{ bytesWritten = 0; return false; }}")
+        lines.append(f"{inner}offset += _n;")
+        lines.append(f"{indent}}}")
+        return
+
+    # ----- fixed scalar / enum / bool array -----
+    if arr is not None:
+        lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
+        lines.append(f"{indent}{{")
+        lines.append(f"{inner}if (span.Length - offset < {sz}) {{ bytesWritten = 0; return false; }}")
+        val = f"({cs_wire_type(wt)}){stg}[i]" if f['is_enum'] else f"{stg}[i]"
+        lines.append(f"{inner}{bp_write(wt,'span','offset',val)} offset += {sz};")
+        lines.append(f"{indent}}}")
+        return
+
+    # ----- single nested struct -----
+    if is_struct:
+        lines.append(f"{indent}if (!{base}{name}.TryWriteCore(span.Slice(offset), out int _n_{f['c_name']})) {{ bytesWritten = 0; return false; }}")
+        lines.append(f"{indent}offset += _n_{f['c_name']};")
+        return
+
+    # ----- single scalar / enum / bool / char / wchar -----
+    lines.append(f"{indent}if (span.Length - offset < {sz}) {{ bytesWritten = 0; return false; }}")
+    if f['is_enum']:
+        val = f"({cs_wire_type(wt)}){base}{name}"
+    elif f['type'] == 'bool':
+        val = f"{base}_{f['c_name']}"
+    elif f['type'] == 'char':
+        val = f"{base}_{f['c_name']}"
+    elif f['type'] == 'wchar_t':
+        val = f"{base}_{f['c_name']}"
+    else:
+        val = f"{base}{name}"
+    lines.append(f"{indent}{bp_write(wt,'span','offset',val)} offset += {sz};")
+
+
+def _emit_union_write(lines, uf, structs, all_struct_names, bp_write,
+                      fixed_mode, indent):
+    disc = to_dotnet_name(uf['disc_field'])
+    ufield = uf['cs_name']
+    var = f"_u_{ufield}"
+    lines.append(f"{indent}if (!{ufield}.TryWriteMember({disc}, span.Slice(offset), out int {var})) {{ bytesWritten = 0; return false; }}")
+    lines.append(f"{indent}offset += {var};")
+
+
 def gen_span_write_core(cs_name, fields, structs, big_endian,
                         fixed_mode=True, indent="        "):
     bp_write = bp_write_be if big_endian else bp_write_le
     all_struct_names = set(structs.keys())
     lines = []
     inner = indent + "    "
-    inner2 = inner + "    "
 
     if _fast_path_eligible(fields, fixed_mode, big_endian):
         lines.append(f"{indent}if (BitConverter.IsLittleEndian && Unsafe.SizeOf<{cs_name}>() == StructMaxSize)")
@@ -1075,109 +952,14 @@ def gen_span_write_core(cs_name, fields, structs, big_endian,
     lines.append(f"{indent}int offset = 0;")
 
     for f in fields:
+        if f.get('kind') == 'union':
+            _emit_union_write(lines, f, structs, all_struct_names, bp_write,
+                              fixed_mode, indent)
+            continue
         if f.get('is_length_for') is not None:
             continue
-        name = f['cs_name']
-        wt = f['wire_type']
-        sz = WIRE_TYPE_SIZES.get(wt, 0)
-        arr = f['array_len']
-        is_struct = wt in all_struct_names
-        stg = f"_{f['c_name']}"
-
-        # ----- length-prefixed array -----
-        if arr is not None and f.get('length_field') is not None:
-            lines.append(f"{indent}{{")
-            lines.append(f"{inner}int _c = {stg}Count;")
-            lines.append(f"{inner}if ((uint)_c > {arr}) {{ bytesWritten = 0; return false; }}")
-            lines.append(f"{inner}if (span.Length - offset < 4) {{ bytesWritten = 0; return false; }}")
-            lines.append(f"{inner}{bp_write('uint32_t','span','offset','(uint)_c')} offset += 4;")
-            if is_struct_array(f, all_struct_names):
-                nested = to_dotnet_name(wt)
-                lines.append(f"{inner}for (int i = 0; i < _c; i++)")
-                lines.append(f"{inner}{{")
-                lines.append(f"{inner2}var _it = {stg}[i];")
-                lines.append(f"{inner2}if (!_it.TryWriteCore(span.Slice(offset), out int _n)) {{ bytesWritten = 0; return false; }}")
-                lines.append(f"{inner2}offset += _n;")
-                lines.append(f"{inner}}}")
-            else:
-                lines.append(f"{inner}for (int i = 0; i < _c; i++)")
-                lines.append(f"{inner}{{")
-                lines.append(f"{inner2}if (span.Length - offset < {sz}) {{ bytesWritten = 0; return false; }}")
-                val = f"({cs_wire_type(wt)}){stg}[i]" if f['is_enum'] else f"{stg}[i]"
-                lines.append(f"{inner2}{bp_write(wt,'span','offset',val)} offset += {sz};")
-                lines.append(f"{inner}}}")
-            lines.append(f"{indent}}}")
-            continue
-
-        # ----- UTF-8 string -----
-        if arr is not None and is_char_array(f):
-            if fixed_mode:
-                lines.append(f"{indent}if (span.Length - offset < {arr}) {{ bytesWritten = 0; return false; }}")
-                lines.append(f"{indent}((ReadOnlySpan<byte>){stg}).Slice(0, {arr}).CopyTo(span.Slice(offset, {arr})); offset += {arr};")
-            else:
-                lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
-                lines.append(f"{indent}{{")
-                lines.append(f"{inner}int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>){stg}).Length;")
-                lines.append(f"{inner}if (span.Length - offset < {lp_sz} + _l) {{ bytesWritten = 0; return false; }}")
-                lines.append(f"{inner}{bp_write(lp_wt,'span','offset',f'({cs_wire_type(lp_wt)})_l')} offset += {lp_sz};")
-                lines.append(f"{inner}((ReadOnlySpan<byte>){stg}).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;")
-                lines.append(f"{indent}}}")
-            continue
-
-        # ----- UTF-16 string -----
-        if arr is not None and is_wchar_array(f):
-            if fixed_mode:
-                lines.append(f"{indent}if (span.Length - offset < {arr * 2}) {{ bytesWritten = 0; return false; }}")
-                lines.append(f"{indent}for (int i = 0; i < {arr}; i++) {{ {bp_write('int16_t','span','offset',f'(short)((ReadOnlySpan<char>){stg})[i]')} offset += 2; }}")
-            else:
-                lp_wt = length_prefix_type(arr); lp_sz = WIRE_TYPE_SIZES[lp_wt]
-                lines.append(f"{indent}{{")
-                lines.append(f"{inner}int _l = Buffers.TrimNullUtf16((ReadOnlySpan<char>){stg}).Length;")
-                lines.append(f"{inner}if (span.Length - offset < {lp_sz} + _l * 2) {{ bytesWritten = 0; return false; }}")
-                lines.append(f"{inner}{bp_write(lp_wt,'span','offset',f'({cs_wire_type(lp_wt)})_l')} offset += {lp_sz};")
-                lines.append(f"{inner}for (int i = 0; i < _l; i++) {{ {bp_write('int16_t','span','offset',f'(short)((ReadOnlySpan<char>){stg})[i]')} offset += 2; }}")
-                lines.append(f"{indent}}}")
-            continue
-
-        # ----- fixed struct array -----
-        if arr is not None and is_struct_array(f, all_struct_names):
-            lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
-            lines.append(f"{indent}{{")
-            lines.append(f"{inner}var _it = {stg}[i];")
-            lines.append(f"{inner}if (!_it.TryWriteCore(span.Slice(offset), out int _n)) {{ bytesWritten = 0; return false; }}")
-            lines.append(f"{inner}offset += _n;")
-            lines.append(f"{indent}}}")
-            continue
-
-        # ----- fixed scalar / enum / bool array -----
-        if arr is not None:
-            lines.append(f"{indent}for (int i = 0; i < {arr}; i++)")
-            lines.append(f"{indent}{{")
-            lines.append(f"{inner}if (span.Length - offset < {sz}) {{ bytesWritten = 0; return false; }}")
-            val = f"({cs_wire_type(wt)}){stg}[i]" if f['is_enum'] else f"{stg}[i]"
-            lines.append(f"{inner}{bp_write(wt,'span','offset',val)} offset += {sz};")
-            lines.append(f"{indent}}}")
-            continue
-
-        # ----- single nested struct -----
-        if is_struct:
-            lines.append(f"{indent}if (!{name}.TryWriteCore(span.Slice(offset), out int _n_{f['c_name']})) {{ bytesWritten = 0; return false; }}")
-            lines.append(f"{indent}offset += _n_{f['c_name']};")
-            continue
-
-        # ----- single scalar / enum / bool / char / wchar -----
-        lines.append(f"{indent}if (span.Length - offset < {sz}) {{ bytesWritten = 0; return false; }}")
-        if f['is_enum']:
-            val = f"({cs_wire_type(wt)}){name}"
-        elif f['type'] == 'bool':
-            val = f"_{f['c_name']}"
-        elif f['type'] == 'char':
-            val = f"_{f['c_name']}"
-        elif f['type'] == 'wchar_t':
-            val = f"_{f['c_name']}"
-        else:
-            val = name
-        lines.append(f"{indent}{bp_write(wt,'span','offset',val)} offset += {sz};")
+        _write_member(lines, f, "", structs, all_struct_names, bp_write,
+                      fixed_mode, indent)
 
     lines.append(f"{indent}bytesWritten = offset;")
     lines.append(f"{indent}return true;")
@@ -1188,43 +970,56 @@ def gen_span_write_core(cs_name, fields, structs, big_endian,
 # SizeOfStruct body (variable-length modes only)
 # ---------------------------------------------------------------------------
 
+def _size_member(lines, f, base, structs, all_struct_names, prefix):
+    name = f['cs_name']
+    wt = f['wire_type']
+    sz = WIRE_TYPE_SIZES.get(wt, 0)
+    arr = f['array_len']
+    is_struct = wt in all_struct_names
+    stg = f"{base}_{f['c_name']}"
+
+    if arr is not None and f.get('length_field') is not None:
+        if is_struct_array(f, all_struct_names):
+            lines.append(f"{prefix}{{ int _c = {stg}Count; size += 4; for (int i = 0; i < _c; i++) size += {stg}[i].SizeOfStruct; }}")
+        else:
+            lines.append(f"{prefix}size += 4 + {stg}Count * {sz};")
+        return
+    if arr is not None and is_char_array(f):
+        lp_sz = length_prefix_size(arr)
+        lines.append(f"{prefix}size += {lp_sz} + Buffers.TrimNullUtf8((ReadOnlySpan<byte>){stg}).Length;")
+        return
+    if arr is not None and is_wchar_array(f):
+        lp_sz = length_prefix_size(arr)
+        lines.append(f"{prefix}size += {lp_sz} + Buffers.TrimNullUtf16((ReadOnlySpan<char>){stg}).Length * 2;")
+        return
+    if arr is not None and is_struct_array(f, all_struct_names):
+        lines.append(f"{prefix}for (int i = 0; i < {arr}; i++) size += {stg}[i].SizeOfStruct;")
+        return
+    if arr is not None:
+        lines.append(f"{prefix}size += {arr} * {sz};")
+        return
+    if is_struct:
+        lines.append(f"{prefix}size += {base}{name}.SizeOfStruct;")
+        return
+    lines.append(f"{prefix}size += {sz};")
+
+
+def _emit_union_size(lines, uf, structs, all_struct_names, prefix):
+    disc = to_dotnet_name(uf['disc_field'])
+    ufield = uf['cs_name']
+    lines.append(f"{prefix}size += {ufield}.SizeOfMember({disc});")
+
+
 def gen_size_of_struct_body(fields, structs, prefix="            "):
     all_struct_names = set(structs.keys())
     lines = [f"{prefix}int size = 0;"]
     for f in fields:
+        if f.get('kind') == 'union':
+            _emit_union_size(lines, f, structs, all_struct_names, prefix)
+            continue
         if f.get('is_length_for') is not None:
             continue
-        name = f['cs_name']
-        wt = f['wire_type']
-        sz = WIRE_TYPE_SIZES.get(wt, 0)
-        arr = f['array_len']
-        is_struct = wt in all_struct_names
-        stg = f"_{f['c_name']}"
-
-        if arr is not None and f.get('length_field') is not None:
-            if is_struct_array(f, all_struct_names):
-                lines.append(f"{prefix}{{ int _c = {stg}Count; size += 4; for (int i = 0; i < _c; i++) size += {stg}[i].SizeOfStruct; }}")
-            else:
-                lines.append(f"{prefix}size += 4 + {stg}Count * {sz};")
-            continue
-        if arr is not None and is_char_array(f):
-            lp_sz = length_prefix_size(arr)
-            lines.append(f"{prefix}size += {lp_sz} + Buffers.TrimNullUtf8((ReadOnlySpan<byte>){stg}).Length;")
-            continue
-        if arr is not None and is_wchar_array(f):
-            lp_sz = length_prefix_size(arr)
-            lines.append(f"{prefix}size += {lp_sz} + Buffers.TrimNullUtf16((ReadOnlySpan<char>){stg}).Length * 2;")
-            continue
-        if arr is not None and is_struct_array(f, all_struct_names):
-            lines.append(f"{prefix}for (int i = 0; i < {arr}; i++) size += {stg}[i].SizeOfStruct;")
-            continue
-        if arr is not None:
-            lines.append(f"{prefix}size += {arr} * {sz};")
-            continue
-        if is_struct:
-            lines.append(f"{prefix}size += {name}.SizeOfStruct;")
-            continue
-        lines.append(f"{prefix}size += {sz};")
+        _size_member(lines, f, "", structs, all_struct_names, prefix)
     lines.append(f"{prefix}return size;")
     return lines
 
@@ -1232,6 +1027,104 @@ def gen_size_of_struct_body(fields, structs, prefix="            "):
 # ---------------------------------------------------------------------------
 # Per-struct generation
 # ---------------------------------------------------------------------------
+
+def collect_union_types(structs):
+    """One union field per distinct generated union type, in first-seen order.
+    Root (typedef) unions collapse to a single shared type even when referenced
+    by several structs; inline unions each get their own type."""
+    seen = set()
+    out = []
+    for info in structs.values():
+        for f in info['fields']:
+            if f.get('kind') == 'union' and f['union_cs_type'] not in seen:
+                seen.add(f['union_cs_type'])
+                out.append(f)
+    return out
+
+
+def gen_union_member_cores(uf, structs, big_endian, fixed_mode, indent="        "):
+    """The union's own serialization, driven by the discriminator. Because these
+    methods live on the union struct, member access is `this.<storage>` -- one
+    level, so the private [InlineArray]/backing fields are reachable and the
+    span conversions are ref-safe (the parent could not reach them across the
+    struct boundary)."""
+    bp_read = bp_read_be if big_endian else bp_read_le
+    bp_write = bp_write_be if big_endian else bp_write_le
+    all_struct_names = set(structs.keys())
+    enum_cs = to_dotnet_name(uf['disc_enum'])
+    inner = indent + "    "
+    inner2 = inner + "    "
+    L = []
+
+    def switch(head, body_for_member, default_line):
+        L.append(f"{indent}switch (disc)")
+        L.append(f"{indent}{{")
+        for raw_case, member in zip(uf['disc_cases'], uf['members']):
+            L.append(f"{inner}case {enum_cs}.{to_dotnet_name(raw_case)}:")
+            L.append(f"{inner}{{")
+            body_for_member(member)
+            L.append(f"{inner2}break;")
+            L.append(f"{inner}}}")
+        L.append(f"{inner}{default_line}")
+        L.append(f"{indent}}}")
+
+    # read
+    L.append(f"    internal bool TryReadMember({enum_cs} disc, ReadOnlySpan<byte> span, out int bytesRead)")
+    L.append("    {")
+    L.append(f"{indent}int offset = 0;")
+    switch("read",
+           lambda m: _read_member(L, m, "", structs, all_struct_names, bp_read, fixed_mode, inner2),
+           "default: bytesRead = 0; return false;")
+    L.append(f"{indent}bytesRead = offset;")
+    L.append(f"{indent}return true;")
+    L.append("    }")
+    L.append("")
+
+    # write
+    L.append(f"    internal bool TryWriteMember({enum_cs} disc, Span<byte> span, out int bytesWritten)")
+    L.append("    {")
+    L.append(f"{indent}int offset = 0;")
+    switch("write",
+           lambda m: _write_member(L, m, "", structs, all_struct_names, bp_write, fixed_mode, inner2),
+           "default: bytesWritten = 0; return false;")
+    L.append(f"{indent}bytesWritten = offset;")
+    L.append(f"{indent}return true;")
+    L.append("    }")
+
+    # size (variable-length modes only)
+    if not fixed_mode:
+        L.append("")
+        L.append(f"    internal int SizeOfMember({enum_cs} disc)")
+        L.append("    {")
+        L.append(f"{indent}int size = 0;")
+        switch("size",
+               lambda m: _size_member(L, m, "", structs, all_struct_names, inner2),
+               "default: break;")
+        L.append(f"{indent}return size;")
+        L.append("    }")
+    return L
+
+
+def gen_union_struct_cs(uf, structs, type_vis, member_vis, reg, order,
+                        friendly, fixed_mode, prefix, big_endian=False):
+    """A union is its own LayoutKind.Explicit blittable struct: every member is
+    a storage field at [FieldOffset(0)] so they overlap, exactly like a C union.
+    Members reuse the normal field-member emission (scalars, enums, nested
+    structs, [InlineArray] strings/arrays and their span/friendly accessors).
+    The struct also owns its serialization (TryReadMember/TryWriteMember/
+    SizeOfMember), selected by the parent's discriminator."""
+    cs = uf['union_cs_type']
+    L = ["[StructLayout(LayoutKind.Explicit)]",
+         f"{type_vis}partial struct {cs}",
+         "{"]
+    L.extend(gen_field_members(uf['members'], structs, member_vis, reg, order,
+                               friendly, fixed_mode, prefix,
+                               storage_attr="[FieldOffset(0)] "))
+    L.append("")
+    L.extend(gen_union_member_cores(uf, structs, big_endian, fixed_mode))
+    L.append("}")
+    return "\n".join(L)
+
 
 def gen_struct_cs(struct_name, info, structs, enums, type_vis, member_vis,
                   reg, order, fixed_mode=True, big_endian=False, friendly=False,
@@ -1363,6 +1256,13 @@ def generate_cs_file(header_path, structs, enums, namespace, is_public,
                                            friendly=friendly, prefix=prefix,
                                            bltable=bltable, reorder=reorder))
         struct_lines.append("")
+    # Union sub-structs (one per distinct type; root unions shared). Generated in
+    # this same phase so their inline-array helpers land in the shared registry.
+    for uf in collect_union_types(structs):
+        struct_lines.append(gen_union_struct_cs(uf, structs, type_vis, member_vis,
+                                                reg, order, friendly, fixed_mode, prefix,
+                                                big_endian=big_endian))
+        struct_lines.append("")
 
     L = []
     L.append("// <auto-generated />")
@@ -1466,6 +1366,38 @@ internal static class Buffers
 '''
 
 
+def _decorate_field_cs(f, parent_cs):
+    """Attach .NET names to a field (and, for a union, its members). Every union
+    -- named or anonymous -- is nested under a parent field of a generated
+    LayoutKind.Explicit sub-struct; an anonymous union's parent field is named
+    'Payload'. The sub-struct type is the .NET name of a root (typedef) union,
+    or '<Parent><Field>Union' for an inline union."""
+    if f.get('kind') == 'union':
+        if f.get('field_name'):
+            f['cs_name'] = to_dotnet_name(f['field_name'])
+        else:
+            f['cs_name'] = 'Payload'
+        if f.get('root_type'):
+            f['union_cs_type'] = to_dotnet_name(f['root_type'])
+        else:
+            f['union_cs_type'] = f"{parent_cs}{f['cs_name']}Union"
+        for m in f['members']:
+            _decorate_field_cs(m, parent_cs)
+        return
+    f['cs_name'] = to_dotnet_name(f['c_name'])
+
+
+def decorate(structs, enums):
+    """Apply .NET naming to the neutral schema, in place. Naming stays in this
+    generator; the shared parser hands over raw C identifiers only."""
+    for name, info in structs.items():
+        info['cs_name'] = to_dotnet_name(name)
+        for f in info['fields']:
+            _decorate_field_cs(f, info['cs_name'])
+    for info in enums.values():
+        info['members'] = [(to_dotnet_name(m), v) for (m, v) in info['members']]
+
+
 def main():
     args = sys.argv[1:]
     namespace = None
@@ -1512,6 +1444,7 @@ def main():
         error(f"Cannot open file: {e}")
 
     structs, enums = parse_header(text, lengths_mode=lengths_mode)
+    decorate(structs, enums)
     if not structs:
         error("No structs found in header")
 

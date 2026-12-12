@@ -88,7 +88,7 @@ $zipPath      = Join-Path $SolutionDir 'Espmon.zip'
 # source file. Detect that and no-op instead of cleaning + republishing + rezipping.
 if (-not $Force -and (Test-Path $zipPath)) {
     $zipTime = (Get-Item $zipPath).LastWriteTimeUtc
-    $skipDirs = @('\bin\', '\obj\', '\.vs\', '\.git\')
+    $skipDirs = @('\bin\', '\obj\', '\.vs\', '\.git\', '\.emsdk\', '\build-wasm\')
     $stale = Get-ChildItem $SolutionDir -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object {
             $f = $_.FullName

@@ -38,6 +38,7 @@ int response_value_write(const response_value_t* s, buffers_write_callback_t on_
 
 size_t response_value_size(const response_value_t* s) {
     size_t size = 0;
+    (void)s;
     size += 4;
     size += 4;
     return size;
@@ -139,6 +140,7 @@ int response_color_write(const response_color_t* s, buffers_write_callback_t on_
 
 size_t response_color_size(const response_color_t* s) {
     size_t size = 0;
+    (void)s;
     size += 1;
     size += 1;
     size += 1;
@@ -304,6 +306,7 @@ int response_screen_header_write(const response_screen_header_t* s, buffers_writ
 
 size_t response_screen_header_size(const response_screen_header_t* s) {
     size_t size = 0;
+    (void)s;
     size += 1;
     size += 1;
     return size;
@@ -411,6 +414,7 @@ int request_data_write(const request_data_t* s, buffers_write_callback_t on_writ
 
 size_t request_data_size(const request_data_t* s) {
     size_t size = 0;
+    (void)s;
     size += 1;
     return size;
 }
@@ -449,6 +453,7 @@ int request_screen_write(const request_screen_t* s, buffers_write_callback_t on_
 
 size_t request_screen_size(const request_screen_t* s) {
     size_t size = 0;
+    (void)s;
     size += 1;
     return size;
 }
@@ -472,6 +477,7 @@ int request_set_mode_write(const request_set_mode_t* s, buffers_write_callback_t
 
 size_t request_set_mode_size(const request_set_mode_t* s) {
     size_t size = 0;
+    (void)s;
     size += 1;
     return size;
 }

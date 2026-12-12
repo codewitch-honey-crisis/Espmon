@@ -1,7 +1,14 @@
 #pragma once
 #include <stdint.h>
 #include <interface.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#define EXPORT EMSCRIPTEN_KEEPALIVE
+#elif defined(_WIN32)
 #define EXPORT __declspec(dllexport)
+#else
+#define EXPORT __attribute__((visibility("default")))
+#endif
 extern "C" {
     /// @brief A handle to the instace
     typedef void* espmon_handle_t;
