@@ -17,11 +17,11 @@ namespace Espmon.Service;
 /// The Installer opens Web:Port and Web:FallbackPort in the firewall for
 /// private networks; keep its port list in step with appsettings.json.
 ///
-/// Besides the static files:
-///   GET pair?code=NNNNNN  pairs this browser (see <see cref="BrowserPairing"/>), sets its cookie
+/// Only a paired browser (see <see cref="BrowserPairing"/>) gets anything but the pairing pages:
+///   GET pair.html         the form to enter the code (paired browsers are sent on to the start page)
+///   GET pair?code=NNNNNN  pairs this browser and sets its cookie
 ///   GET api/paired        204 if this browser is paired, 401 if not
-/// The static files hold no data, so they are served to anyone; the WebSocket
-/// (not here yet) will require a paired browser.
+/// Any other page sends an unpaired browser to pair.html; anything else answers 401.
 /// </summary>
 [SupportedOSPlatform("windows")]
 sealed class WebServer : BackgroundService
@@ -199,21 +199,31 @@ sealed class WebServer : BackgroundService
                 Pair(request, response, root);
                 return;
             }
+            var token = request.Cookies[BrowserPairing.CookieName]?.Value;
+            var paired = _pairing.IsPaired(token);
             if (relative.Equals("api/paired", StringComparison.OrdinalIgnoreCase))
             {
-                var token = request.Cookies[BrowserPairing.CookieName]?.Value;
-                if (_pairing.IsPaired(token))
-                {
-                    SetCookie(response, root, token!); // keeps it from expiring while in use
-                    response.StatusCode = 204;
-                }
-                else
-                {
-                    response.StatusCode = 401;
-                }
+                if (paired) SetCookie(response, root, token!); // keeps it from expiring while in use
+                response.StatusCode = paired ? 204 : 401;
                 response.Headers["Cache-Control"] = "no-store";
                 return;
             }
+            var isPage = relative.Length == 0 || relative.EndsWith('/') || relative.EndsWith(".html", StringComparison.OrdinalIgnoreCase);
+            var isPairPage = relative.Equals("pair.html", StringComparison.OrdinalIgnoreCase);
+            if (!paired && !isPairPage)
+            {
+                response.Headers["Cache-Control"] = "no-store";
+                if (isPage) response.Redirect(root + "/pair.html");
+                else response.StatusCode = 401;
+                return;
+            }
+            if (paired && isPairPage)
+            {
+                response.Headers["Cache-Control"] = "no-store";
+                response.Redirect(root + "/");
+                return;
+            }
+            if (paired && isPage) SetCookie(response, root, token!); // keeps it from expiring while in use
 
             if (!WebResources.TryGet(relative, out var file))
             {
