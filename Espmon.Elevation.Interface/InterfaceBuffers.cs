@@ -22,6 +22,7 @@ public enum ElevatedCommand : byte
     StartedCheck = 6,
     Shutdown = 7,
     RunInstaller = 8,
+    AddProvider = 9,
 }
 
 [InlineArray(256)]
@@ -421,6 +422,80 @@ public partial struct ShutdownRequest
         => TryWriteCore(destination, out bytesWritten);
 
     public static bool TryRead(Stream stream, out ShutdownRequest result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
+public partial struct AddProviderRequest
+{
+    public const int StructMaxSize = 2050;
+
+    private InterfaceInlineCharLength1024 _Path;
+    public string Path
+    {
+        get => new string(Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path));
+        set { ReadOnlySpan<char> _v = value.AsSpan(); int _n = Math.Min(_v.Length, 1024); _v.Slice(0, _n).CopyTo(((Span<char>)_Path)); if (_n < 1024) ((Span<char>)_Path).Slice(_n).Clear(); }
+    }
+    [UnscopedRef] public ReadOnlySpan<char> GetPathSpan() => Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path);
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += 2 + Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path).Length * 2;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out AddProviderRequest result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        {
+            if (span.Length - offset < 2) { bytesRead = 0; return false; }
+            int _l = (int)(BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset))); offset += 2;
+            if (_l > 1024 || span.Length - offset < _l * 2) { bytesRead = 0; return false; }
+            for (int i = 0; i < _l; i++) { result._Path[i] = (char)(BinaryPrimitives.ReadInt16LittleEndian(span.Slice(offset))); offset += 2; }
+            ((Span<char>)result._Path).Slice(_l).Clear();
+        }
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        {
+            int _l = Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path).Length;
+            if (span.Length - offset < 2 + _l * 2) { bytesWritten = 0; return false; }
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), (ushort)_l); offset += 2;
+            for (int i = 0; i < _l; i++) { BinaryPrimitives.WriteInt16LittleEndian(span.Slice(offset), (short)((ReadOnlySpan<char>)_Path)[i]); offset += 2; }
+        }
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out AddProviderRequest result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out AddProviderRequest result, out int bytesRead)
     {
         Span<byte> buf = stackalloc byte[StructMaxSize];
         int n = stream.Read(buf);

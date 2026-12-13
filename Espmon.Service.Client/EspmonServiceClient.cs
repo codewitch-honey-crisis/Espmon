@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO.Pipes;
+using System.Security.Principal;
 
 namespace Espmon.Service;
 
@@ -83,7 +84,10 @@ public sealed class EspmonServiceClient : IAsyncDisposable
     public event Action<string>? ScreenRemoved;
     public event Action<DeviceChangedEvent>? DeviceChanged;
     public event Action<string>? DeviceRemoved;
+    /// <summary>A provider changed, or one was added.</summary>
     public event Action<ProviderInfo>? ProviderChanged;
+    /// <summary>A plugin provider was removed (its identifier).</summary>
+    public event Action<string>? ProviderRemoved;
     public event Action<LockInfo>? LockChanged;
     public event Action<Settings>? SettingsChanged;
     /// <summary>The pairing code, the browser UI's address or the number of paired browsers changed.</summary>
@@ -95,7 +99,10 @@ public sealed class EspmonServiceClient : IAsyncDisposable
 
     public static async Task<EspmonServiceClient> ConnectAsync(string clientName, int timeoutMs = 5000, CancellationToken cancellationToken = default)
     {
-        var pipe = new NamedPipeClientStream(".", ServiceFrame.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        // Identification: the service may read who we are (it checks for an administrator before
+        // adding a provider) but can't act as us.
+        var pipe = new NamedPipeClientStream(".", ServiceFrame.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
         try
         {
             await pipe.ConnectAsync(timeoutMs, cancellationToken);
@@ -169,11 +176,25 @@ public sealed class EspmonServiceClient : IAsyncDisposable
     // ---- providers --------------------------------------------------------------
 
     public async Task<ProviderInfo[]> GetProvidersAsync(CancellationToken cancellationToken = default)
-        => (await CallAsync<EmptyRequest, ProviderListResponse>(ServiceCommand.CmdProviderList, default, cancellationToken)).Providers;
+        => (await CallManyAsync<EmptyRequest, ProviderListResponse>(ServiceCommand.CmdProviderList, default, cancellationToken)).SelectMany(r => r.Providers).ToArray();
 
     public async Task<ProviderInfo> SetProviderStartedAsync(string identifier, bool isStarted, ulong expectedRevision, CancellationToken cancellationToken = default)
         => (await CallAsync<ProviderSetStartedRequest, ProviderResponse>(ServiceCommand.CmdProviderSetStarted,
             new ProviderSetStartedRequest { Identifier = identifier, IsStarted = isStarted, ExpectedRevision = expectedRevision }, cancellationToken)).Provider;
+
+    /// <summary>
+    /// Loads a plugin that is already in the service's providers folder and starts it.
+    /// The service only accepts this from an elevated administrator, so only Espmon.Elevation
+    /// calls it; the application goes through Elevator.AddProviderAsync.
+    /// </summary>
+    public async Task<ProviderInfo> AddProviderAsync(string fileName, CancellationToken cancellationToken = default)
+        => (await CallAsync<ProviderAddRequest, ProviderResponse>(ServiceCommand.CmdProviderAdd,
+            new ProviderAddRequest { FileName = fileName }, cancellationToken)).Provider;
+
+    /// <summary>Removes a plugin provider. Built-in providers can't be removed.</summary>
+    public async Task<ProviderInfo> RemoveProviderAsync(string identifier, ulong expectedRevision, CancellationToken cancellationToken = default)
+        => (await CallAsync<ProviderRemoveRequest, ProviderResponse>(ServiceCommand.CmdProviderRemove,
+            new ProviderRemoveRequest { Identifier = identifier, ExpectedRevision = expectedRevision }, cancellationToken)).Provider;
 
     // ---- screens ----------------------------------------------------------------
 
@@ -414,6 +435,7 @@ public sealed class EspmonServiceClient : IAsyncDisposable
                 case ServiceCommand.EventDeviceChanged: { var e = ServiceFrame.Decode<DeviceChangedEvent>(payload); Raise(() => DeviceChanged?.Invoke(e)); break; }
                 case ServiceCommand.EventDeviceRemoved: { var e = ServiceFrame.Decode<NameKey>(payload).Name; Raise(() => DeviceRemoved?.Invoke(e)); break; }
                 case ServiceCommand.EventProviderChanged: { var e = ServiceFrame.Decode<ProviderInfo>(payload); Raise(() => ProviderChanged?.Invoke(e)); break; }
+                case ServiceCommand.EventProviderRemoved: { var e = ServiceFrame.Decode<NameKey>(payload).Name; Raise(() => ProviderRemoved?.Invoke(e)); break; }
                 case ServiceCommand.EventLockChanged: { var e = ServiceFrame.Decode<LockInfo>(payload); Raise(() => LockChanged?.Invoke(e)); break; }
                 case ServiceCommand.EventSettingsChanged: { var e = ServiceFrame.Decode<Settings>(payload); Raise(() => SettingsChanged?.Invoke(e)); break; }
                 case ServiceCommand.EventWebPairingChanged: { var e = ServiceFrame.Decode<WebPairing>(payload); Raise(() => WebPairingChanged?.Invoke(e)); break; }

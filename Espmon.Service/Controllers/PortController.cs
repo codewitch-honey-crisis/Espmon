@@ -1,4 +1,5 @@
 using HWKit;
+using HWKit.Plugins;
 
 using System.Reflection;
 using System.Runtime.Versioning;
@@ -114,6 +115,8 @@ public sealed class PortController : IDisposable
     public event Action<string?, DeviceController>? DeviceChanged;
     public event Action<string>? DeviceRemoved;
     public event Action<ProviderController>? ProviderChanged;
+    /// <summary>A plugin provider was removed (its identifier).</summary>
+    public event Action<string>? ProviderRemoved;
 
     internal void NotifySessionChanged(SessionController session) => SessionChanged?.Invoke(session);
     internal void NotifySessionClear(SessionController session) => SessionCleared?.Invoke(session);
@@ -216,9 +219,16 @@ public sealed class PortController : IDisposable
     {
         var path = Path.Combine(DataPath, "providers.json");
         List<(ProviderController Provider, bool IsStarted)> entries;
+        ProviderPlugins.PrepareFolder();
         try
         {
-            entries = ProviderController.FromJson(this, ReadJson<JsonArray>(path, "Espmon.Service.providers.json"));
+            var json = ReadJson<JsonArray>(path, "Espmon.Service.providers.json");
+            // Plugin files no entry refers to were removed earlier, while they were loaded.
+            // Only when the list was read: a damaged file says nothing about which are in use.
+            ProviderPlugins.DeleteUnused(json.OfType<JsonObject>()
+                .Select(o => o.TryGetValue("plugin", out var f) ? f as string : null)
+                .OfType<string>());
+            entries = ProviderController.FromJson(this, json);
         }
         catch
         {
@@ -259,8 +269,66 @@ public sealed class PortController : IDisposable
             throw new ServiceException(ServiceResult.ResultError, $"Could not {(isStarted ? "start" : "stop")} '{identifier}': {ex.Message}");
         }
         provider.Revision = NextRevision();
-        WriteJson(Path.Combine(DataPath, "providers.json"), ProviderController.ToJson(_providers));
+        SaveProviders();
         ProviderChanged?.Invoke(provider);
+        return provider;
+    }
+
+    void SaveProviders() => WriteJson(Path.Combine(DataPath, "providers.json"), ProviderController.ToJson(_providers));
+
+    /// <summary>
+    /// Adds a plugin that Espmon.Elevation has already copied into the providers folder, and
+    /// starts it. The caller must have checked the client is an elevated administrator.
+    /// </summary>
+    public ProviderController AddPluginProvider(string fileName)
+    {
+        if (!ProviderPlugins.IsValidFileName(fileName))
+        {
+            throw new ServiceException(ServiceResult.ResultInvalid, $"\"{fileName}\" isn't a plugin file name.");
+        }
+        if (_providers.Any(p => string.Equals(p.PluginFile, fileName, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ServiceException(ServiceResult.ResultAlreadyExists, $"{fileName} has already been added.");
+        }
+        NativeProvider loaded;
+        try { loaded = ProviderPlugins.Load(fileName); }
+        catch (Exception ex) { throw new ServiceException(ServiceResult.ResultInvalid, ex.Message); }
+        if (_providers.Any(p => p.Identifier.Equals(loaded.Identifier, StringComparison.OrdinalIgnoreCase)))
+        {
+            var identifier = loaded.Identifier;
+            loaded.Dispose();
+            throw new ServiceException(ServiceResult.ResultAlreadyExists, $"A provider called \"{identifier}\" is already installed.");
+        }
+        var provider = new ProviderController(this, loaded, fileName);
+        provider.Revision = NextRevision();
+        _providers.Add(provider);
+        _hardwareInfo.Providers.Add(loaded);
+        try { provider.Start(); }
+        catch (Exception ex) { Console.Error.WriteLine($"[Espmon.Service] provider {provider.Identifier} failed to start: {ex.Message}"); }
+        SaveProviders();
+        ProviderChanged?.Invoke(provider);
+        return provider;
+    }
+
+    /// <summary>
+    /// Removes a plugin provider. Built-in providers can't be removed. The DLL stays loaded
+    /// (Native AOT libraries can't be unloaded) and is deleted when the service next starts.
+    /// </summary>
+    public ProviderController RemoveProvider(string identifier, ulong expectedRevision)
+    {
+        var provider = GetProvider(identifier);
+        if (!provider.IsRemovable)
+        {
+            throw new ServiceException(ServiceResult.ResultInvalid, $"{provider.Name} is built into Espmon and can't be removed. You can switch it off instead.");
+        }
+        CheckRevision(provider.Revision, expectedRevision, "provider", identifier);
+        try { provider.Stop(); }
+        catch (Exception ex) { Console.Error.WriteLine($"[Espmon.Service] provider {identifier} failed to stop: {ex.Message}"); }
+        _hardwareInfo.Providers.Remove(provider.Provider);
+        _providers.Remove(provider);
+        try { provider.Provider.Dispose(); } catch { }
+        SaveProviders();
+        ProviderRemoved?.Invoke(provider.Identifier);
         return provider;
     }
 

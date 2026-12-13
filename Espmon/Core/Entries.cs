@@ -154,6 +154,8 @@ public sealed partial class ProviderEntry : ObservableEntry
     public string Name => _info.Name;
     public string Description => _info.Description;
     public string[] Paths => _paths;
+    /// <summary>A plugin from the providers folder. Built-in providers can't be removed.</summary>
+    public bool IsRemovable => _info.IsRemovable;
 
     public bool IsStarted
     {

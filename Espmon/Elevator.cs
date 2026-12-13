@@ -35,6 +35,18 @@ static class Elevator
         return RunAsync(ElevatedCommand.RunInstaller, new RunInstallerRequest { Path = installerPath, Sha256 = sha256 });
     }
 
+    /// <summary>
+    /// Adds a provider plugin: the helper copies the DLL into the install folder's providers
+    /// folder and has the service load it (the service only takes that from an administrator).
+    /// Throws <see cref="OperationCanceledException"/> if the user declines the UAC prompt.
+    /// </summary>
+    /// <param name="dllPath">Full path of the plugin DLL the user picked.</param>
+    public static Task AddProviderAsync(string dllPath)
+    {
+        if (dllPath.Length > 1024) throw new PathTooLongException("The provider's path is too long.");
+        return RunAsync(ElevatedCommand.AddProvider, new AddProviderRequest { Path = dllPath });
+    }
+
     static async Task RunAsync<T>(ElevatedCommand command, T request) where T : struct
     {
         try
@@ -60,6 +72,7 @@ static class Elevator
             StartRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
             InstallRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
             RunInstallerRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
+            AddProviderRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
             _ => throw new ArgumentException("Unsupported request", nameof(request))
         };
         await WriteAsync(pipe, (byte)command, payload);

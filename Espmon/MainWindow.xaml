@@ -214,16 +214,40 @@
                 </Grid.ColumnDefinitions>
 
                 <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
-                    <ListView x:Name="providerList"
-                              ItemsSource="{x:Bind ViewModel.ProviderEntries, Mode=OneWay}"
-                              SelectedItem="{x:Bind ViewModel.SelectedProviderEntry, Mode=TwoWay}"
-                              SelectionMode="Single">
-                        <ListView.ItemTemplate>
-                            <DataTemplate x:DataType="local:ProviderEntry">
-                                <TextBlock Text="{x:Bind Identifier, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0"/>
-                            </DataTemplate>
-                        </ListView.ItemTemplate>
-                    </ListView>
+                    <StackPanel>
+                        <!-- A plugin runs inside the service as SYSTEM, so adding one asks for
+                             administrator permission (Espmon.Elevation), hence the shield. -->
+                        <Button x:Name="providerAddButton" Click="providerAddButton_Click"
+                                IsEnabled="{x:Bind ViewModel.CanAddProvider, Mode=OneWay}"
+                                ToolTipService.ToolTip="Add a provider plugin (needs administrator permission)">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE7EF;" FontSize="14"/>
+                                <TextBlock Text="Add provider" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <TextBlock Text="{x:Bind ViewModel.ProvidersMessage, Mode=OneWay}" TextWrapping="Wrap" Margin="4" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+                        <ListView x:Name="providerList"
+                                  ItemsSource="{x:Bind ViewModel.ProviderEntries, Mode=OneWay}"
+                                  SelectedItem="{x:Bind ViewModel.SelectedProviderEntry, Mode=TwoWay}"
+                                  SelectionMode="Single">
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="local:ProviderEntry">
+                                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="32">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{x:Bind Identifier, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0"/>
+                                        <!-- Only plugins: built-in providers can be switched off but not removed. -->
+                                        <Button Grid.Column="1" x:Name="providerDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center"
+                                                ToolTipService.ToolTip="Remove" Click="providerDeleteButton_Click" Visibility="{x:Bind DeleteVisibility, Mode=OneWay}">
+                                            <FontIcon Glyph="&#xE74D;" FontSize="14"/>
+                                        </Button>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
                 </Border>
 
                 <Grid Grid.Column="2" Visibility="{x:Bind ViewModel.ProviderPanelVisibility, Mode=OneWay}" RowSpacing="12" Padding="16">

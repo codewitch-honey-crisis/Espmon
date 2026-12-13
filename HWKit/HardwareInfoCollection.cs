@@ -44,7 +44,7 @@ namespace HWKit
 
             public void Clear()
             {
-                foreach(var item in _parent._entries.Keys)
+                foreach(var item in _parent._entries.Keys.ToArray())
                 {
                     _parent.RemoveProvider(item);
                 }
@@ -71,6 +71,7 @@ namespace HWKit
             {
                 if (!Contains(item)) return false;
                 _parent.RemoveProvider(item);
+                _parent._entries.Remove(item);
                 CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, new object[] { item }));
                 return true;
             }
@@ -123,14 +124,16 @@ namespace HWKit
             {
                 return false;
             }
-            if (provider.Status == HardwareInfoProviderStatus.Started)
+            // Unhook first, so a provider that is going away can't publish into the collection again.
+            provider.StateChanged -= Provider_StateChanged;
+            provider.Published -= Provider_Published;
+            provider.Revoked -= Provider_Revoked;
+            // A copy: RevokePath removes from the list.
+            foreach (var entry in _entries[provider].ToArray())
             {
-
-                foreach (var entry in _entries[provider])
-                {
-                    RevokePath(provider,entry.Path!);
-                }
+                RevokePath(provider,entry.Path!);
             }
+            _cache.Clear();
             return true;
         }
         private void Provider_Revoked(object? sender, HardwareInfoProviderRevokedEventArgs e)

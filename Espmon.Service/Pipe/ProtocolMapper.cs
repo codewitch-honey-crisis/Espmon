@@ -12,7 +12,8 @@ static class ProtocolMapper
         Name = provider.Name,
         Description = provider.Description,
         IsStarted = provider.IsStarted,
-        Revision = provider.Revision
+        Revision = provider.Revision,
+        IsRemovable = provider.IsRemovable
     };
 
     public static ScreenInfo ToInfo(ScreenController screen)

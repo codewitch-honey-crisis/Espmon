@@ -1,4 +1,6 @@
 using System.IO.Pipes;
+using System.Runtime.Versioning;
+using System.Security.Principal;
 using System.Threading.Channels;
 
 namespace Espmon.Service;
@@ -48,6 +50,35 @@ sealed class ClientConnection : IAsyncDisposable
     }
 
     public bool IsSubscribed(ServiceEvents group) => (_events & (int)group) != 0;
+
+    /// <summary>
+    /// True if the process at the other end of the pipe runs as an elevated administrator
+    /// (Espmon.Elevation). Asks Windows for the client's token, so the client can't claim it.
+    /// A browser, or an administrator's ordinary unelevated token, is false. Call it while
+    /// handling a request: Windows only lets a pipe server look at a client that has written.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    public bool IsElevatedAdministrator()
+    {
+        if (IsBrowser || _pipe is not NamedPipeServerStream pipe) return false;
+        var result = false;
+        try
+        {
+            pipe.RunAsClient(() =>
+            {
+                // The thread is impersonating the client: this is its token. An unelevated
+                // administrator's token holds Administrators only for deny, so IsInRole is false.
+                using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
+                result = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Espmon.Service] could not check client {Name}'s token: {ex.Message}");
+            return false;
+        }
+        return result;
+    }
 
     public void Send(byte[] frame)
     {

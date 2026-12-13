@@ -8,7 +8,8 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 
 // Espmon.Elevation: started elevated (UAC) by the application when the
-// service needs installing or starting. Serves one connection on the
+// service needs installing or starting, an update needs installing, or a
+// provider plugin is being added. Serves one connection on the
 // Espmon.Elevation pipe, then exits, so it never outlives the app that
 // started it (even if that app crashes).
 static class Program
@@ -97,6 +98,12 @@ static class Program
                     if (!RunInstallerRequest.TryRead(payload, out var run, out _))
                         throw new InvalidDataException("Could not read the installer request.");
                     RunInstaller(run.Path, run.Sha256);
+                    break;
+
+                case ElevatedCommand.AddProvider:
+                    if (!AddProviderRequest.TryRead(payload, out var add, out _))
+                        throw new InvalidDataException("Could not read the add provider request.");
+                    await ProviderInstaller.AddAsync(add.Path);
                     break;
 
                 default:

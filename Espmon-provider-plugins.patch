@@ -1,0 +1,2873 @@
+diff --git a/Espmon.Elevation.Interface/InterfaceBuffers.cs b/Espmon.Elevation.Interface/InterfaceBuffers.cs
+index a114e6f..e68c3ae 100644
+--- a/Espmon.Elevation.Interface/InterfaceBuffers.cs
++++ b/Espmon.Elevation.Interface/InterfaceBuffers.cs
+@@ -22,6 +22,7 @@ public enum ElevatedCommand : byte
+     StartedCheck = 6,
+     Shutdown = 7,
+     RunInstaller = 8,
++    AddProvider = 9,
+ }
+ 
+ [InlineArray(256)]
+@@ -437,6 +438,80 @@ public partial struct ShutdownRequest
+     }
+ }
+ 
++[StructLayout(LayoutKind.Auto)]
++public partial struct AddProviderRequest
++{
++    public const int StructMaxSize = 2050;
++
++    private InterfaceInlineCharLength1024 _Path;
++    public string Path
++    {
++        get => new string(Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path));
++        set { ReadOnlySpan<char> _v = value.AsSpan(); int _n = Math.Min(_v.Length, 1024); _v.Slice(0, _n).CopyTo(((Span<char>)_Path)); if (_n < 1024) ((Span<char>)_Path).Slice(_n).Clear(); }
++    }
++    [UnscopedRef] public ReadOnlySpan<char> GetPathSpan() => Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path);
++
++    public int SizeOfStruct
++    {
++        get
++        {
++            int size = 0;
++            size += 2 + Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path).Length * 2;
++            return size;
++        }
++    }
++
++    internal static bool TryReadCore(ReadOnlySpan<byte> span, out AddProviderRequest result, out int bytesRead)
++    {
++        result = default;
++        int offset = 0;
++        {
++            if (span.Length - offset < 2) { bytesRead = 0; return false; }
++            int _l = (int)(BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset))); offset += 2;
++            if (_l > 1024 || span.Length - offset < _l * 2) { bytesRead = 0; return false; }
++            for (int i = 0; i < _l; i++) { result._Path[i] = (char)(BinaryPrimitives.ReadInt16LittleEndian(span.Slice(offset))); offset += 2; }
++            ((Span<char>)result._Path).Slice(_l).Clear();
++        }
++        bytesRead = offset;
++        return true;
++    }
++
++    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
++    {
++        int offset = 0;
++        {
++            int _l = Buffers.TrimNullUtf16((ReadOnlySpan<char>)_Path).Length;
++            if (span.Length - offset < 2 + _l * 2) { bytesWritten = 0; return false; }
++            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), (ushort)_l); offset += 2;
++            for (int i = 0; i < _l; i++) { BinaryPrimitives.WriteInt16LittleEndian(span.Slice(offset), (short)((ReadOnlySpan<char>)_Path)[i]); offset += 2; }
++        }
++        bytesWritten = offset;
++        return true;
++    }
++
++    public static bool TryRead(ReadOnlySpan<byte> span, out AddProviderRequest result, out int bytesRead)
++        => TryReadCore(span, out result, out bytesRead);
++
++    public bool TryWrite(Span<byte> destination, out int bytesWritten)
++        => TryWriteCore(destination, out bytesWritten);
++
++    public static bool TryRead(Stream stream, out AddProviderRequest result, out int bytesRead)
++    {
++        Span<byte> buf = stackalloc byte[StructMaxSize];
++        int n = stream.Read(buf);
++        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
++        return TryReadCore(buf, out result, out bytesRead);
++    }
++
++    public bool TryWrite(Stream stream, out int bytesWritten)
++    {
++        Span<byte> buf = stackalloc byte[StructMaxSize];
++        if (!TryWriteCore(buf, out bytesWritten)) return false;
++        stream.Write(buf.Slice(0, bytesWritten));
++        return true;
++    }
++}
++
+ [StructLayout(LayoutKind.Auto)]
+ public partial struct RunInstallerRequest
+ {
+diff --git a/Espmon.Elevation.Interface/interface.h b/Espmon.Elevation.Interface/interface.h
+index e9c04f3..ade0f38 100644
+--- a/Espmon.Elevation.Interface/interface.h
++++ b/Espmon.Elevation.Interface/interface.h
+@@ -11,7 +11,12 @@ enum ElevatedCommand
+     // Runs a downloaded Installer.exe (an update) elevated. The helper copies it
+     // somewhere only administrators can write, checks its SHA-256, starts it and
+     // answers right away without waiting for it to finish.
+-    RunInstaller
++    RunInstaller,
++    // Adds a provider plugin. The helper copies the DLL into the providers folder of
++    // the install folder (which only administrators can change), then asks the
++    // service to load it over the service pipe. The service only takes that request
++    // from an elevated administrator, which the helper is.
++    AddProvider
+ };
+ struct InstalledCheck {
+     // returns Success if installed, otherwise not
+@@ -39,6 +44,10 @@ struct StopRequest {
+ };
+ struct ShutdownRequest {
+ 
++};
++struct AddProviderRequest {
++    // Full path of the plugin DLL the user picked.
++    wchar_t Path[1024];
+ };
+ struct RunInstallerRequest {
+     // Full path of the downloaded Installer.exe.
+diff --git a/Espmon.Elevation/Espmon.Elevation.csproj b/Espmon.Elevation/Espmon.Elevation.csproj
+index c6c1256..fcd1dfa 100644
+--- a/Espmon.Elevation/Espmon.Elevation.csproj
++++ b/Espmon.Elevation/Espmon.Elevation.csproj
+@@ -16,6 +16,8 @@
+   </PropertyGroup>
+   <ItemGroup>
+     <ProjectReference Include="..\Espmon.Elevation.Interface\Espmon.Elevation.Interface.csproj" />
++    <!-- To hand an added provider plugin to the service over its pipe. -->
++    <ProjectReference Include="..\Espmon.Service.Client\Espmon.Service.Client.csproj" />
+   </ItemGroup>
+   <ItemGroup>
+     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />
+diff --git a/Espmon.Elevation/Program.cs b/Espmon.Elevation/Program.cs
+index cea7514..c4ebc0b 100644
+--- a/Espmon.Elevation/Program.cs
++++ b/Espmon.Elevation/Program.cs
+@@ -8,7 +8,8 @@ using System.Security.Cryptography;
+ using System.Security.Principal;
+ 
+ // Espmon.Elevation: started elevated (UAC) by the application when the
+-// service needs installing or starting. Serves one connection on the
++// service needs installing or starting, an update needs installing, or a
++// provider plugin is being added. Serves one connection on the
+ // Espmon.Elevation pipe, then exits, so it never outlives the app that
+ // started it (even if that app crashes).
+ static class Program
+@@ -99,6 +100,12 @@ static class Program
+                     RunInstaller(run.Path, run.Sha256);
+                     break;
+ 
++                case ElevatedCommand.AddProvider:
++                    if (!AddProviderRequest.TryRead(payload, out var add, out _))
++                        throw new InvalidDataException("Could not read the add provider request.");
++                    await ProviderInstaller.AddAsync(add.Path);
++                    break;
++
+                 default:
+                     throw new InvalidDataException($"Unknown command {cmd}.");
+             }
+diff --git a/Espmon.Elevation/ProviderInstaller.cs b/Espmon.Elevation/ProviderInstaller.cs
+new file mode 100644
+index 0000000..1645dec
+--- /dev/null
++++ b/Espmon.Elevation/ProviderInstaller.cs
+@@ -0,0 +1,173 @@
++using Espmon.Service;
++
++using System.Reflection.PortableExecutable;
++using System.Security.AccessControl;
++using System.Security.Cryptography;
++using System.Security.Principal;
++
++namespace Espmon.Elevation;
++
++/// <summary>
++/// Adds a provider plugin, elevated. Copies the DLL into the providers folder of the install
++/// folder, locked so only administrators and SYSTEM can change it, then asks the service to
++/// load it. The service takes that request only from an elevated administrator, and checks
++/// the folder's and the file's permissions again itself before loading anything.
++/// </summary>
++static class ProviderInstaller
++{
++    // Must match ProviderPlugins.FolderName in Espmon.Service.
++    const string FolderName = "providers";
++    const long MaxPluginSize = 512L * 1024 * 1024;
++
++    public static async Task AddAsync(string source)
++    {
++        if (string.IsNullOrWhiteSpace(source) || !Path.IsPathFullyQualified(source) ||
++            !string.Equals(Path.GetExtension(source), ".dll", StringComparison.OrdinalIgnoreCase))
++        {
++            throw new ArgumentException("Pick a provider .dll file.");
++        }
++        var sourceFile = new FileInfo(source);
++        if (!sourceFile.Exists) throw new FileNotFoundException("The provider file is missing.", source);
++        if (sourceFile.Length > MaxPluginSize) throw new InvalidDataException("The provider file is too big.");
++
++        // Read it once into memory and use only those bytes from here on, so the file the
++        // user picked can't change between the checks and the copy.
++        var bytes = await File.ReadAllBytesAsync(source);
++        CheckIsPlugin(bytes, sourceFile.Name);
++
++        var folder = PrepareFolder();
++        var fileName = sourceFile.Name;
++        var target = Path.Combine(folder.FullName, fileName);
++        var copied = WriteCopy(target, bytes, fileName);
++        try
++        {
++            await using var client = await EspmonServiceClient.ConnectAsync("Espmon.Elevation", 5000);
++            await client.AddProviderAsync(fileName);
++        }
++        catch (TimeoutException)
++        {
++            if (copied) TryDelete(target);
++            throw new InvalidOperationException("The Espmon service isn't running. Start it, then add the provider again.");
++        }
++        catch
++        {
++            // The service refused it or couldn't load it. If the service loaded the DLL before
++            // refusing, the file is in use; it deletes unused plugins when it next starts.
++            if (copied) TryDelete(target);
++            throw;
++        }
++    }
++
++    /// <summary>A 64-bit Windows DLL. Whether it's really an Espmon provider, the service finds out.</summary>
++    static void CheckIsPlugin(byte[] bytes, string name)
++    {
++        try
++        {
++            using var pe = new PEReader(new MemoryStream(bytes, writable: false));
++            var headers = pe.PEHeaders;
++            if (headers.CoffHeader.Machine != Machine.Amd64) throw new InvalidDataException($"{name} isn't a 64-bit (x64) DLL.");
++            if (!headers.CoffHeader.Characteristics.HasFlag(Characteristics.Dll)) throw new InvalidDataException($"{name} isn't a DLL.");
++            // A managed (IL) assembly has a CLI header; a Native AOT plugin doesn't.
++            if (headers.CorHeader != null) throw new InvalidDataException($"{name} is a .NET assembly. A provider has to be published with Native AOT.");
++        }
++        catch (BadImageFormatException)
++        {
++            throw new InvalidDataException($"{name} isn't a Windows DLL.");
++        }
++    }
++
++    /// <summary>The providers folder, created or reset so that only administrators and SYSTEM can change it.</summary>
++    static DirectoryInfo PrepareFolder()
++    {
++        var folder = new DirectoryInfo(Path.Combine(AppContext.BaseDirectory, FolderName));
++        if (!folder.Exists)
++        {
++            folder.Create(FolderAcl());
++            return folder;
++        }
++        if (folder.Attributes.HasFlag(FileAttributes.ReparsePoint))
++        {
++            throw new UnauthorizedAccessException($"{folder.FullName} is a link. Delete it, then add the provider again.");
++        }
++        try
++        {
++            folder.SetAccessControl(FolderAcl());
++        }
++        catch (Exception ex) when (ex is UnauthorizedAccessException or PrivilegeNotHeldException)
++        {
++            throw new UnauthorizedAccessException($"{folder.FullName} belongs to someone else. Delete it, then add the provider again.", ex);
++        }
++        return folder;
++    }
++
++    /// <summary>
++    /// Writes the plugin to the providers folder. Returns false if an identical copy was
++    /// already there, which happens when a provider is added again after being removed:
++    /// the service still has it loaded, and loads the same file again. A different file of
++    /// the same name is never overwritten: it may belong to a provider that is still listed.
++    /// </summary>
++    static bool WriteCopy(string target, byte[] bytes, string name)
++    {
++        if (File.Exists(target))
++        {
++            byte[] existing;
++            try { existing = File.ReadAllBytes(target); }
++            catch (IOException) { existing = []; }
++            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(existing), SHA256.HashData(bytes)))
++            {
++                throw new IOException($"A different {name} is already in Espmon's providers folder. Remove that provider in Espmon and restart the Espmon service, then add this one.");
++            }
++            new FileInfo(target).SetAccessControl(FileAcl());
++            return false;
++        }
++        var temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
++        try
++        {
++            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
++            {
++                stream.Write(bytes);
++            }
++            new FileInfo(temp).SetAccessControl(FileAcl());
++            File.Move(temp, target, overwrite: false);
++        }
++        catch
++        {
++            TryDelete(temp);
++            throw;
++        }
++        return true;
++    }
++
++    static void TryDelete(string path)
++    {
++        try { File.Delete(path); } catch { }
++    }
++
++    static readonly SecurityIdentifier Administrators = new(WellKnownSidType.BuiltinAdministratorsSid, null);
++    static readonly SecurityIdentifier LocalSystem = new(WellKnownSidType.LocalSystemSid, null);
++    static readonly SecurityIdentifier Users = new(WellKnownSidType.BuiltinUsersSid, null);
++
++    // Matches ProviderPlugins.SecureFolderAcl in Espmon.Service.
++    static DirectorySecurity FolderAcl()
++    {
++        var security = new DirectorySecurity();
++        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
++        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
++        security.AddAccessRule(new FileSystemAccessRule(LocalSystem, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
++        security.AddAccessRule(new FileSystemAccessRule(Administrators, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
++        security.AddAccessRule(new FileSystemAccessRule(Users, FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
++        security.SetOwner(Administrators);
++        return security;
++    }
++
++    static FileSecurity FileAcl()
++    {
++        var security = new FileSecurity();
++        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
++        security.AddAccessRule(new FileSystemAccessRule(LocalSystem, FileSystemRights.FullControl, AccessControlType.Allow));
++        security.AddAccessRule(new FileSystemAccessRule(Administrators, FileSystemRights.FullControl, AccessControlType.Allow));
++        security.AddAccessRule(new FileSystemAccessRule(Users, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
++        security.SetOwner(Administrators);
++        return security;
++    }
++}
+diff --git a/Espmon.Service.Client/EspmonServiceClient.cs b/Espmon.Service.Client/EspmonServiceClient.cs
+index bccb6db..4e272e3 100644
+--- a/Espmon.Service.Client/EspmonServiceClient.cs
++++ b/Espmon.Service.Client/EspmonServiceClient.cs
+@@ -1,5 +1,6 @@
+ using System.Collections.Concurrent;
+ using System.IO.Pipes;
++using System.Security.Principal;
+ 
+ namespace Espmon.Service;
+ 
+@@ -83,7 +84,10 @@ public sealed class EspmonServiceClient : IAsyncDisposable
+     public event Action<string>? ScreenRemoved;
+     public event Action<DeviceChangedEvent>? DeviceChanged;
+     public event Action<string>? DeviceRemoved;
++    /// <summary>A provider changed, or one was added.</summary>
+     public event Action<ProviderInfo>? ProviderChanged;
++    /// <summary>A plugin provider was removed (its identifier).</summary>
++    public event Action<string>? ProviderRemoved;
+     public event Action<LockInfo>? LockChanged;
+     public event Action<Settings>? SettingsChanged;
+     /// <summary>The pairing code, the browser UI's address or the number of paired browsers changed.</summary>
+@@ -95,7 +99,10 @@ public sealed class EspmonServiceClient : IAsyncDisposable
+ 
+     public static async Task<EspmonServiceClient> ConnectAsync(string clientName, int timeoutMs = 5000, CancellationToken cancellationToken = default)
+     {
+-        var pipe = new NamedPipeClientStream(".", ServiceFrame.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
++        // Identification: the service may read who we are (it checks for an administrator before
++        // adding a provider) but can't act as us.
++        var pipe = new NamedPipeClientStream(".", ServiceFrame.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous,
++            TokenImpersonationLevel.Identification);
+         try
+         {
+             await pipe.ConnectAsync(timeoutMs, cancellationToken);
+@@ -169,12 +176,26 @@ public sealed class EspmonServiceClient : IAsyncDisposable
+     // ---- providers --------------------------------------------------------------
+ 
+     public async Task<ProviderInfo[]> GetProvidersAsync(CancellationToken cancellationToken = default)
+-        => (await CallAsync<EmptyRequest, ProviderListResponse>(ServiceCommand.CmdProviderList, default, cancellationToken)).Providers;
++        => (await CallManyAsync<EmptyRequest, ProviderListResponse>(ServiceCommand.CmdProviderList, default, cancellationToken)).SelectMany(r => r.Providers).ToArray();
+ 
+     public async Task<ProviderInfo> SetProviderStartedAsync(string identifier, bool isStarted, ulong expectedRevision, CancellationToken cancellationToken = default)
+         => (await CallAsync<ProviderSetStartedRequest, ProviderResponse>(ServiceCommand.CmdProviderSetStarted,
+             new ProviderSetStartedRequest { Identifier = identifier, IsStarted = isStarted, ExpectedRevision = expectedRevision }, cancellationToken)).Provider;
+ 
++    /// <summary>
++    /// Loads a plugin that is already in the service's providers folder and starts it.
++    /// The service only accepts this from an elevated administrator, so only Espmon.Elevation
++    /// calls it; the application goes through Elevator.AddProviderAsync.
++    /// </summary>
++    public async Task<ProviderInfo> AddProviderAsync(string fileName, CancellationToken cancellationToken = default)
++        => (await CallAsync<ProviderAddRequest, ProviderResponse>(ServiceCommand.CmdProviderAdd,
++            new ProviderAddRequest { FileName = fileName }, cancellationToken)).Provider;
++
++    /// <summary>Removes a plugin provider. Built-in providers can't be removed.</summary>
++    public async Task<ProviderInfo> RemoveProviderAsync(string identifier, ulong expectedRevision, CancellationToken cancellationToken = default)
++        => (await CallAsync<ProviderRemoveRequest, ProviderResponse>(ServiceCommand.CmdProviderRemove,
++            new ProviderRemoveRequest { Identifier = identifier, ExpectedRevision = expectedRevision }, cancellationToken)).Provider;
++
+     // ---- screens ----------------------------------------------------------------
+ 
+     public async Task<ScreenSummary[]> GetScreensAsync(CancellationToken cancellationToken = default)
+@@ -414,6 +435,7 @@ public sealed class EspmonServiceClient : IAsyncDisposable
+                 case ServiceCommand.EventDeviceChanged: { var e = ServiceFrame.Decode<DeviceChangedEvent>(payload); Raise(() => DeviceChanged?.Invoke(e)); break; }
+                 case ServiceCommand.EventDeviceRemoved: { var e = ServiceFrame.Decode<NameKey>(payload).Name; Raise(() => DeviceRemoved?.Invoke(e)); break; }
+                 case ServiceCommand.EventProviderChanged: { var e = ServiceFrame.Decode<ProviderInfo>(payload); Raise(() => ProviderChanged?.Invoke(e)); break; }
++                case ServiceCommand.EventProviderRemoved: { var e = ServiceFrame.Decode<NameKey>(payload).Name; Raise(() => ProviderRemoved?.Invoke(e)); break; }
+                 case ServiceCommand.EventLockChanged: { var e = ServiceFrame.Decode<LockInfo>(payload); Raise(() => LockChanged?.Invoke(e)); break; }
+                 case ServiceCommand.EventSettingsChanged: { var e = ServiceFrame.Decode<Settings>(payload); Raise(() => SettingsChanged?.Invoke(e)); break; }
+                 case ServiceCommand.EventWebPairingChanged: { var e = ServiceFrame.Decode<WebPairing>(payload); Raise(() => WebPairingChanged?.Invoke(e)); break; }
+diff --git a/Espmon.Service/Controllers/PortController.cs b/Espmon.Service/Controllers/PortController.cs
+index c6e59ea..93fe492 100644
+--- a/Espmon.Service/Controllers/PortController.cs
++++ b/Espmon.Service/Controllers/PortController.cs
+@@ -1,4 +1,5 @@
+ using HWKit;
++using HWKit.Plugins;
+ 
+ using System.Reflection;
+ using System.Runtime.Versioning;
+@@ -114,6 +115,8 @@ public sealed class PortController : IDisposable
+     public event Action<string?, DeviceController>? DeviceChanged;
+     public event Action<string>? DeviceRemoved;
+     public event Action<ProviderController>? ProviderChanged;
++    /// <summary>A plugin provider was removed (its identifier).</summary>
++    public event Action<string>? ProviderRemoved;
+ 
+     internal void NotifySessionChanged(SessionController session) => SessionChanged?.Invoke(session);
+     internal void NotifySessionClear(SessionController session) => SessionCleared?.Invoke(session);
+@@ -216,9 +219,16 @@ public sealed class PortController : IDisposable
+     {
+         var path = Path.Combine(DataPath, "providers.json");
+         List<(ProviderController Provider, bool IsStarted)> entries;
++        ProviderPlugins.PrepareFolder();
+         try
+         {
+-            entries = ProviderController.FromJson(this, ReadJson<JsonArray>(path, "Espmon.Service.providers.json"));
++            var json = ReadJson<JsonArray>(path, "Espmon.Service.providers.json");
++            // Plugin files no entry refers to were removed earlier, while they were loaded.
++            // Only when the list was read: a damaged file says nothing about which are in use.
++            ProviderPlugins.DeleteUnused(json.OfType<JsonObject>()
++                .Select(o => o.TryGetValue("plugin", out var f) ? f as string : null)
++                .OfType<string>());
++            entries = ProviderController.FromJson(this, json);
+         }
+         catch
+         {
+@@ -259,11 +269,69 @@ public sealed class PortController : IDisposable
+             throw new ServiceException(ServiceResult.ResultError, $"Could not {(isStarted ? "start" : "stop")} '{identifier}': {ex.Message}");
+         }
+         provider.Revision = NextRevision();
+-        WriteJson(Path.Combine(DataPath, "providers.json"), ProviderController.ToJson(_providers));
++        SaveProviders();
++        ProviderChanged?.Invoke(provider);
++        return provider;
++    }
++
++    void SaveProviders() => WriteJson(Path.Combine(DataPath, "providers.json"), ProviderController.ToJson(_providers));
++
++    /// <summary>
++    /// Adds a plugin that Espmon.Elevation has already copied into the providers folder, and
++    /// starts it. The caller must have checked the client is an elevated administrator.
++    /// </summary>
++    public ProviderController AddPluginProvider(string fileName)
++    {
++        if (!ProviderPlugins.IsValidFileName(fileName))
++        {
++            throw new ServiceException(ServiceResult.ResultInvalid, $"\"{fileName}\" isn't a plugin file name.");
++        }
++        if (_providers.Any(p => string.Equals(p.PluginFile, fileName, StringComparison.OrdinalIgnoreCase)))
++        {
++            throw new ServiceException(ServiceResult.ResultAlreadyExists, $"{fileName} has already been added.");
++        }
++        NativeProvider loaded;
++        try { loaded = ProviderPlugins.Load(fileName); }
++        catch (Exception ex) { throw new ServiceException(ServiceResult.ResultInvalid, ex.Message); }
++        if (_providers.Any(p => p.Identifier.Equals(loaded.Identifier, StringComparison.OrdinalIgnoreCase)))
++        {
++            var identifier = loaded.Identifier;
++            loaded.Dispose();
++            throw new ServiceException(ServiceResult.ResultAlreadyExists, $"A provider called \"{identifier}\" is already installed.");
++        }
++        var provider = new ProviderController(this, loaded, fileName);
++        provider.Revision = NextRevision();
++        _providers.Add(provider);
++        _hardwareInfo.Providers.Add(loaded);
++        try { provider.Start(); }
++        catch (Exception ex) { Console.Error.WriteLine($"[Espmon.Service] provider {provider.Identifier} failed to start: {ex.Message}"); }
++        SaveProviders();
+         ProviderChanged?.Invoke(provider);
+         return provider;
+     }
+ 
++    /// <summary>
++    /// Removes a plugin provider. Built-in providers can't be removed. The DLL stays loaded
++    /// (Native AOT libraries can't be unloaded) and is deleted when the service next starts.
++    /// </summary>
++    public ProviderController RemoveProvider(string identifier, ulong expectedRevision)
++    {
++        var provider = GetProvider(identifier);
++        if (!provider.IsRemovable)
++        {
++            throw new ServiceException(ServiceResult.ResultInvalid, $"{provider.Name} is built into Espmon and can't be removed. You can switch it off instead.");
++        }
++        CheckRevision(provider.Revision, expectedRevision, "provider", identifier);
++        try { provider.Stop(); }
++        catch (Exception ex) { Console.Error.WriteLine($"[Espmon.Service] provider {identifier} failed to stop: {ex.Message}"); }
++        _hardwareInfo.Providers.Remove(provider.Provider);
++        _providers.Remove(provider);
++        try { provider.Provider.Dispose(); } catch { }
++        SaveProviders();
++        ProviderRemoved?.Invoke(provider.Identifier);
++        return provider;
++    }
++
+     // ---- screens ------------------------------------------------------------
+ 
+     void LoadScreens()
+diff --git a/Espmon.Service/Controllers/ProviderController.cs b/Espmon.Service/Controllers/ProviderController.cs
+index e4b32ce..39e8f85 100644
+--- a/Espmon.Service/Controllers/ProviderController.cs
++++ b/Espmon.Service/Controllers/ProviderController.cs
+@@ -1,13 +1,22 @@
+ using HWKit;
++using HWKit.Plugins;
+ 
+ namespace Espmon.Service;
+ 
+ /// <summary>
+ /// Wraps one HWKit provider and whether it is started. The provider list and
+ /// started state persist in providers.json.
++///
++/// A provider is either built in (compiled into the service from HWKit, listed by
++/// "type") or a plugin (a DLL in the providers folder of the install folder, listed by
++/// "plugin"; see <see cref="ProviderPlugins"/>). Only plugins can be removed.
+ /// </summary>
+ public sealed class ProviderController
+ {
++    // For a plugin that couldn't be loaded: whether providers.json asked for it to be started,
++    // so saving the list doesn't switch it off while it's missing or broken.
++    readonly bool _requestedStarted;
++
+     public PortController Parent { get; }
+     public IHardwareInfoProvider Provider { get; }
+     public ulong Revision { get; internal set; }
+@@ -17,10 +26,21 @@ public sealed class ProviderController
+     public string Name => Provider.DisplayName;
+     public string Description => Provider.Description;
+ 
+-    internal ProviderController(PortController parent, IHardwareInfoProvider provider)
++    /// <summary>The plugin's file name in the providers folder, or null for a built-in provider.</summary>
++    public string? PluginFile { get; }
++
++    /// <summary>Only plugins can be removed. Built-in providers can only be switched off.</summary>
++    public bool IsRemovable => PluginFile != null;
++
++    /// <summary>A plugin that couldn't be loaded; its description says why.</summary>
++    public bool IsUnavailable => Provider is UnavailableProvider;
++
++    internal ProviderController(PortController parent, IHardwareInfoProvider provider, string? pluginFile = null, bool requestedStarted = false)
+     {
+         Parent = parent;
+         Provider = provider;
++        PluginFile = pluginFile;
++        _requestedStarted = requestedStarted;
+     }
+ 
+     internal void Start()
+@@ -61,14 +81,49 @@ public sealed class ProviderController
+         };
+     }
+ 
++    /// <summary>
++    /// Loads a plugin. A plugin that can't be loaded still gets a controller, around an
++    /// <see cref="UnavailableProvider"/>, so it stays listed (and in providers.json) and
++    /// can be removed.
++    /// </summary>
++    internal static ProviderController ForPlugin(PortController parent, string fileName, bool requestedStarted, Func<string, bool> isIdentifierTaken)
++    {
++        IHardwareInfoProvider provider;
++        try
++        {
++            var loaded = ProviderPlugins.Load(fileName);
++            if (isIdentifierTaken(loaded.Identifier))
++            {
++                var identifier = loaded.Identifier;
++                loaded.Dispose();
++                throw new InvalidDataException($"another provider already uses the identifier \"{identifier}\".");
++            }
++            provider = loaded;
++        }
++        catch (Exception ex)
++        {
++            Console.Error.WriteLine($"[Espmon.Service] plugin {fileName}: {ex.Message}");
++            provider = new UnavailableProvider(fileName, ex.Message);
++        }
++        return new ProviderController(parent, provider, fileName, requestedStarted);
++    }
++
+     public static JsonArray ToJson(IEnumerable<ProviderController> providers)
+     {
+         var result = new JsonArray();
+         foreach (var provider in providers)
+         {
+             var obj = new JsonObject();
+-            obj.Add("type", $"{provider.Provider.GetType().FullName}, HWKit.dll");
+-            obj.Add("is_started", provider.IsStarted);
++            if (provider.PluginFile != null)
++            {
++                obj.Add("plugin", provider.PluginFile);
++                obj.Add("is_started", provider.IsUnavailable ? provider._requestedStarted : provider.IsStarted);
++            }
++            else
++            {
++                obj.Add("type", $"{provider.Provider.GetType().FullName}, HWKit.dll");
++                obj.Add("is_started", provider.IsStarted);
++            }
+             result.Add(obj);
+         }
+         return result;
+@@ -81,16 +136,37 @@ public sealed class ProviderController
+         foreach (var item in json)
+         {
+             if (item is not JsonObject obj) throw new ArgumentException("Providers contains an invalid provider descriptor entry", nameof(json));
++            var isStarted = false;
++            if (obj.TryGetValue("is_started", out var started))
++            {
++                isStarted = started as bool? ?? throw new ArgumentException("Providers contains a provider descriptor entry with an invalid is_started value", nameof(json));
++            }
++            if (obj.TryGetValue("plugin", out var plugin))
++            {
++                if (plugin is not string fileName || !ProviderPlugins.IsValidFileName(fileName))
++                {
++                    Console.Error.WriteLine($"[Espmon.Service] skipping a provider entry with an invalid plugin file name");
++                    continue;
++                }
++                if (result.Any(r => string.Equals(r.Item1.PluginFile, fileName, StringComparison.OrdinalIgnoreCase))) continue;
++                result.Add((ForPlugin(parent, fileName, isStarted,
++                    id => result.Any(r => r.Item1.Identifier.Equals(id, StringComparison.OrdinalIgnoreCase))), isStarted));
++                continue;
++            }
+             if (!obj.TryGetValue("type", out var type) || type is not string typeName)
+             {
+                 throw new ArgumentException("Providers contains a provider descriptor entry without a type", nameof(json));
+             }
+-            var isStarted = false;
+-            if (obj.TryGetValue("is_started", out var started))
++            IHardwareInfoProvider builtIn;
++            try { builtIn = CreateProvider(typeName); }
++            catch (NotSupportedException ex)
+             {
+-                isStarted = started as bool? ?? throw new ArgumentException("Providers contains a provider descriptor entry with an invalid is_started value", nameof(json));
++                // Skip just this entry. Throwing would make the service start over with the default
++                // list, which would drop every plugin too.
++                Console.Error.WriteLine($"[Espmon.Service] skipping provider entry: {ex.Message}");
++                continue;
+             }
+-            result.Add((new ProviderController(parent, CreateProvider(typeName)), isStarted));
++            result.Add((new ProviderController(parent, builtIn), isStarted));
+         }
+         return result;
+     }
+diff --git a/Espmon.Service/Controllers/ProviderPlugins.cs b/Espmon.Service/Controllers/ProviderPlugins.cs
+new file mode 100644
+index 0000000..7e31f38
+--- /dev/null
++++ b/Espmon.Service/Controllers/ProviderPlugins.cs
+@@ -0,0 +1,171 @@
++using HWKit.Plugins;
++
++using System.Runtime.Versioning;
++using System.Security.AccessControl;
++using System.Security.Principal;
++
++namespace Espmon.Service;
++
++/// <summary>
++/// Provider plugins: Native AOT DLLs in the "providers" folder of the install folder.
++/// HWKit does the loading (HWKit.Plugins.NativeProvider); this class is Espmon's policy
++/// around it: where plugins live, and which files are trusted enough to load.
++///
++/// The service runs as SYSTEM, so a plugin runs as SYSTEM too. Only an administrator may
++/// put one there (Espmon.Elevation does the copying), and the service only loads a DLL
++/// when both it and the folder are owned by, and writable only by, administrators or
++/// SYSTEM. That is checked every time, not trusted from when the file was added.
++/// Built-in providers are compiled into the service and never live here.
++/// </summary>
++[SupportedOSPlatform("windows")]
++static class ProviderPlugins
++{
++    public const string FolderName = "providers";
++
++    public static string FolderPath => Path.Combine(AppContext.BaseDirectory, FolderName);
++
++    /// <summary>True for a bare file name such as "MyProvider.dll": no folders, no tricks.</summary>
++    public static bool IsValidFileName(string? fileName)
++        => !string.IsNullOrWhiteSpace(fileName)
++           && fileName.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
++           && fileName == Path.GetFileName(fileName)
++           && !fileName.StartsWith('.')
++           && fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
++
++    /// <summary>
++    /// Creates the folder if it's missing, locked down. If it exists and an administrator or
++    /// SYSTEM owns it, its permissions are reset to the locked-down ones. A folder someone
++    /// else owns is left alone, and <see cref="Load"/> will refuse everything in it.
++    /// </summary>
++    public static void PrepareFolder()
++    {
++        try
++        {
++            var folder = new DirectoryInfo(FolderPath);
++            if (!folder.Exists)
++            {
++                folder.Create(SecureFolderAcl());
++                return;
++            }
++            if (folder.Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
++            var acl = folder.GetAccessControl(AccessControlSections.Owner);
++            if (IsTrusted(acl.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier))
++            {
++                folder.SetAccessControl(SecureFolderAcl());
++            }
++        }
++        catch (Exception ex)
++        {
++            Console.Error.WriteLine($"[Espmon.Service] could not prepare {FolderPath}: {ex.Message}");
++        }
++    }
++
++    /// <summary>SYSTEM and administrators may change it; everyone else may only read it.</summary>
++    public static DirectorySecurity SecureFolderAcl()
++    {
++        var security = new DirectorySecurity();
++        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
++        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
++        foreach (var sid in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
++        {
++            security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid, null), FileSystemRights.FullControl,
++                inherit, PropagationFlags.None, AccessControlType.Allow));
++        }
++        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
++            FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
++        security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
++        return security;
++    }
++
++    /// <summary>
++    /// Loads a plugin from the providers folder and creates its provider, after checking that
++    /// the folder and the file are trusted. The loading itself is HWKit's (<see cref="NativeProvider.Load"/>).
++    /// Throws, with a message fit to show the user, if it can't.
++    /// </summary>
++    public static NativeProvider Load(string fileName)
++    {
++        if (!IsValidFileName(fileName)) throw new InvalidDataException($"\"{fileName}\" isn't a plugin file name.");
++        var folder = new DirectoryInfo(FolderPath);
++        var path = Path.Combine(folder.FullName, fileName);
++        if (!File.Exists(path)) throw new FileNotFoundException($"{fileName} isn't in the providers folder.");
++
++        NativeProvider provider;
++        // Hold the file open while checking and loading it. Without delete sharing, nobody can
++        // replace the file or rename the folder around it in the meantime.
++        using (var hold = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
++        {
++            CheckSecure(folder, "The providers folder");
++            CheckSecure(new FileInfo(path), fileName);
++            provider = NativeProvider.Load(path);
++        }
++        // Espmon's own rule: no '.', so a plugin can never take the identifier an
++        // UnavailableProvider uses (its file name).
++        if (provider.Identifier.Contains('.'))
++        {
++            var identifier = provider.Identifier;
++            provider.Dispose();
++            throw new InvalidDataException($"{fileName} gave its provider an identifier Espmon can't use, \"{identifier}\" (no dots).");
++        }
++        return provider;
++    }
++
++    /// <summary>
++    /// Deletes plugin files nothing refers to any more (removed providers). They can't be
++    /// deleted while loaded, so this runs at startup, before anything is loaded.
++    /// </summary>
++    public static void DeleteUnused(IEnumerable<string> inUse)
++    {
++        try
++        {
++            var keep = new HashSet<string>(inUse, StringComparer.OrdinalIgnoreCase);
++            var folder = new DirectoryInfo(FolderPath);
++            if (!folder.Exists || folder.Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
++            foreach (var file in folder.EnumerateFiles())
++            {
++                // Plugins nothing uses, and copies Espmon.Elevation didn't finish.
++                var isPlugin = file.Extension.Equals(".dll", StringComparison.OrdinalIgnoreCase);
++                var isLeftover = file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase);
++                if (!(isPlugin || isLeftover) || (isPlugin && keep.Contains(file.Name))) continue;
++                try { file.Delete(); }
++                catch (Exception ex) { Console.Error.WriteLine($"[Espmon.Service] could not delete unused plugin {file.Name}: {ex.Message}"); }
++            }
++        }
++        catch { /* best effort */ }
++    }
++
++    // ---- permission checks -------------------------------------------------------
++
++    const FileSystemRights WriteRights = FileSystemRights.WriteData | FileSystemRights.AppendData
++        | FileSystemRights.WriteExtendedAttributes | FileSystemRights.WriteAttributes | FileSystemRights.DeleteSubdirectoriesAndFiles
++        | FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
++
++    static void CheckSecure(FileSystemInfo item, string what)
++    {
++        if (item.Attributes.HasFlag(FileAttributes.ReparsePoint)) throw new UnauthorizedAccessException($"{what} is a link, so it isn't trusted.");
++        FileSystemSecurity acl = item is DirectoryInfo dir
++            ? dir.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access)
++            : ((FileInfo)item).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
++        if (!IsTrusted(acl.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier))
++        {
++            throw new UnauthorizedAccessException($"{what} isn't owned by an administrator, so it isn't trusted. Add the provider again from Espmon.");
++        }
++        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
++        {
++            if (rule.AccessControlType != AccessControlType.Allow) continue;
++            if (rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly)) continue; // doesn't apply to this item itself
++            if ((rule.FileSystemRights & WriteRights) == 0) continue;
++            if (!IsTrusted(rule.IdentityReference as SecurityIdentifier))
++            {
++                throw new UnauthorizedAccessException($"{what} can be changed by users who aren't administrators, so it isn't trusted.");
++            }
++        }
++    }
++
++    static bool IsTrusted(SecurityIdentifier? sid)
++    {
++        if (sid == null) return false;
++        if (sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)) return true;
++        // TrustedInstaller (NT SERVICE\TrustedInstaller) owns system files.
++        return sid.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
++    }
++}
+diff --git a/Espmon.Service/Controllers/UnavailableProvider.cs b/Espmon.Service/Controllers/UnavailableProvider.cs
+new file mode 100644
+index 0000000..997ebd0
+--- /dev/null
++++ b/Espmon.Service/Controllers/UnavailableProvider.cs
+@@ -0,0 +1,36 @@
++using HWKit;
++
++namespace Espmon.Service;
++
++/// <summary>
++/// Stands in for a plugin listed in providers.json that couldn't be loaded, so it still shows
++/// in the Providers list (with the reason) and can be removed. It never starts.
++/// </summary>
++sealed class UnavailableProvider : IHardwareInfoProvider
++{
++    readonly string _error;
++
++    public UnavailableProvider(string fileName, string error)
++    {
++        FileName = fileName;
++        _error = error;
++    }
++
++    public string FileName { get; }
++
++    // Never raised.
++    public event EventHandler<HardwareInfoProviderPublishedEventArgs>? Published { add { } remove { } }
++    public event EventHandler<HardwareInfoProviderRevokedEventArgs>? Revoked { add { } remove { } }
++    public event EventHandler<EventArgs>? StateChanged { add { } remove { } }
++
++    // The file name, which no loaded plugin's identifier can be (ProviderPlugins refuses a '.').
++    public string Identifier => FileName;
++    public string DisplayName => FileName;
++    public string Description => $"This provider could not be loaded: {_error}";
++    public HardwareInfoProviderStatus Status => HardwareInfoProviderStatus.Stopped;
++    public void Start() => throw new InvalidOperationException(_error);
++    public void Stop() { }
++    public HardwareInfoSuggestion[] GetSuggestions(HardwareInfoSuggestionContext context) => [];
++    public HardwareInfoExpression? ApplySuggestion(HardwareInfoSuggestionContext context, object key) => null;
++    public void Dispose() { }
++}
+diff --git a/Espmon.Service/Pipe/ClientConnection.cs b/Espmon.Service/Pipe/ClientConnection.cs
+index b9eb4f3..41e8e66 100644
+--- a/Espmon.Service/Pipe/ClientConnection.cs
++++ b/Espmon.Service/Pipe/ClientConnection.cs
+@@ -1,4 +1,6 @@
+ using System.IO.Pipes;
++using System.Runtime.Versioning;
++using System.Security.Principal;
+ using System.Threading.Channels;
+ 
+ namespace Espmon.Service;
+@@ -49,6 +51,35 @@ sealed class ClientConnection : IAsyncDisposable
+ 
+     public bool IsSubscribed(ServiceEvents group) => (_events & (int)group) != 0;
+ 
++    /// <summary>
++    /// True if the process at the other end of the pipe runs as an elevated administrator
++    /// (Espmon.Elevation). Asks Windows for the client's token, so the client can't claim it.
++    /// A browser, or an administrator's ordinary unelevated token, is false. Call it while
++    /// handling a request: Windows only lets a pipe server look at a client that has written.
++    /// </summary>
++    [SupportedOSPlatform("windows")]
++    public bool IsElevatedAdministrator()
++    {
++        if (IsBrowser || _pipe is not NamedPipeServerStream pipe) return false;
++        var result = false;
++        try
++        {
++            pipe.RunAsClient(() =>
++            {
++                // The thread is impersonating the client: this is its token. An unelevated
++                // administrator's token holds Administrators only for deny, so IsInRole is false.
++                using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
++                result = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
++            });
++        }
++        catch (Exception ex)
++        {
++            Console.Error.WriteLine($"[Espmon.Service] could not check client {Name}'s token: {ex.Message}");
++            return false;
++        }
++        return result;
++    }
++
+     public void Send(byte[] frame)
+     {
+         if (_cts.IsCancellationRequested) return;
+diff --git a/Espmon.Service/Pipe/PipeServer.cs b/Espmon.Service/Pipe/PipeServer.cs
+index bfacc77..2265128 100644
+--- a/Espmon.Service/Pipe/PipeServer.cs
++++ b/Espmon.Service/Pipe/PipeServer.cs
+@@ -165,6 +165,8 @@ sealed class PipeServer
+             Broadcast(ServiceEvents.EventsDevices, ServiceCommand.EventDeviceRemoved, () => new NameKey { Name = name });
+         _port.ProviderChanged += provider =>
+             Broadcast(ServiceEvents.EventsProviders, ServiceCommand.EventProviderChanged, () => ProtocolMapper.ToInfo(provider));
++        _port.ProviderRemoved += identifier =>
++            Broadcast(ServiceEvents.EventsProviders, ServiceCommand.EventProviderRemoved, () => new NameKey { Name = identifier });
+         _locks.Changed += info =>
+             Broadcast(ServiceEvents.EventsLocks, ServiceCommand.EventLockChanged, () => info);
+         // These two can be raised off the controller thread (the web server pairs
+diff --git a/Espmon.Service/Pipe/ProtocolMapper.cs b/Espmon.Service/Pipe/ProtocolMapper.cs
+index 3420959..d1bfa64 100644
+--- a/Espmon.Service/Pipe/ProtocolMapper.cs
++++ b/Espmon.Service/Pipe/ProtocolMapper.cs
+@@ -12,7 +12,8 @@ static class ProtocolMapper
+         Name = provider.Name,
+         Description = provider.Description,
+         IsStarted = provider.IsStarted,
+-        Revision = provider.Revision
++        Revision = provider.Revision,
++        IsRemovable = provider.IsRemovable
+     };
+ 
+     public static ScreenInfo ToInfo(ScreenController screen)
+diff --git a/Espmon.Service/Pipe/RequestHandler.cs b/Espmon.Service/Pipe/RequestHandler.cs
+index af37248..c057e29 100644
+--- a/Espmon.Service/Pipe/RequestHandler.cs
++++ b/Espmon.Service/Pipe/RequestHandler.cs
+@@ -135,10 +135,11 @@ sealed class RequestHandler
+ 
+                 // ---- providers
+                 case CmdProviderList:
+-                    return One(cmd, id, new ProviderListResponse
++                    // Chunked now that plugins can make the list longer than one frame holds.
++                    return Chunk(cmd, id, _port.Providers, 16, items => new ProviderListResponse
+                     {
+                         Status = ServiceFrame.Ok,
+-                        Providers = _port.Providers.Take(16).Select(ProtocolMapper.ToInfo).ToArray()
++                        Providers = items.Select(ProtocolMapper.ToInfo).ToArray()
+                     });
+                 case CmdProviderSetStarted:
+                     {
+@@ -146,6 +147,23 @@ sealed class RequestHandler
+                         var provider = _port.SetProviderStarted(req.Identifier, req.IsStarted, req.ExpectedRevision);
+                         return One(cmd, id, new ProviderResponse { Status = ServiceFrame.Ok, Provider = ProtocolMapper.ToInfo(provider) });
+                     }
++                case CmdProviderAdd:
++                    {
++                        // A plugin runs inside this service, as SYSTEM. Only Espmon.Elevation, running
++                        // elevated after a UAC prompt, may add one.
++                        if (!client.IsElevatedAdministrator())
++                        {
++                            throw new ServiceException(ServiceResult.ResultInvalid, "Adding a provider needs administrator permission.");
++                        }
++                        var provider = _port.AddPluginProvider(ServiceFrame.Decode<ProviderAddRequest>(payload).FileName);
++                        return One(cmd, id, new ProviderResponse { Status = ServiceFrame.Ok, Provider = ProtocolMapper.ToInfo(provider) });
++                    }
++                case CmdProviderRemove:
++                    {
++                        var req = ServiceFrame.Decode<ProviderRemoveRequest>(payload);
++                        var provider = _port.RemoveProvider(req.Identifier, req.ExpectedRevision);
++                        return One(cmd, id, new ProviderResponse { Status = ServiceFrame.Ok, Provider = ProtocolMapper.ToInfo(provider) });
++                    }
+ 
+                 // ---- screens
+                 case CmdScreenList:
+@@ -458,6 +476,7 @@ sealed class RequestHandler
+                 CmdScreenRename or CmdDeviceRename => ServiceFrame.Decode<RenameRequest>(payload).Name,
+                 CmdScreenDelete or CmdDeviceDelete => ServiceFrame.Decode<DeleteRequest>(payload).Name,
+                 CmdProviderSetStarted => ServiceFrame.Decode<ProviderSetStartedRequest>(payload).Identifier,
++                CmdProviderRemove => ServiceFrame.Decode<ProviderRemoveRequest>(payload).Identifier,
+                 _ => null
+             };
+             switch (cmd)
+@@ -466,7 +485,7 @@ sealed class RequestHandler
+                     return ServiceFrame.Encode(cmd, id, false, new ScreenResponse { Status = status, Screen = ProtocolMapper.ToInfo(screen) });
+                 case CmdDeviceUpdate or CmdDeviceRename or CmdDeviceDelete when _port.FindDevice(name!) is { } device:
+                     return ServiceFrame.Encode(cmd, id, false, new DeviceResponse { Status = status, Device = ProtocolMapper.ToInfo(device) });
+-                case CmdProviderSetStarted:
++                case CmdProviderSetStarted or CmdProviderRemove:
+                     return ServiceFrame.Encode(cmd, id, false, new ProviderResponse { Status = status, Provider = ProtocolMapper.ToInfo(_port.GetProvider(name!)) });
+             }
+         }
+diff --git a/Espmon.Service/Protocol/ServiceFrame.cs b/Espmon.Service/Protocol/ServiceFrame.cs
+index 17b17f5..042b711 100644
+--- a/Espmon.Service/Protocol/ServiceFrame.cs
++++ b/Espmon.Service/Protocol/ServiceFrame.cs
+@@ -9,7 +9,7 @@ namespace Espmon.Service;
+ public static class ServiceFrame
+ {
+     public const string PipeName = "Espmon.Service";
+-    public const int ProtocolVersion = 5; // SERVICE_PROTOCOL_VERSION in service_protocol.h
++    public const int ProtocolVersion = 6; // SERVICE_PROTOCOL_VERSION in service_protocol.h
+     /// <summary>Upper bound on a payload; larger frames are treated as corruption.</summary>
+     public const int MaxPayload = 1024 * 1024;
+ 
+diff --git a/Espmon.Service/Protocol/ServiceMessages.cs b/Espmon.Service/Protocol/ServiceMessages.cs
+index ee2b400..22b715b 100644
+--- a/Espmon.Service/Protocol/ServiceMessages.cs
++++ b/Espmon.Service/Protocol/ServiceMessages.cs
+@@ -35,6 +35,8 @@ public partial struct ProviderInfo : IServiceMessage<ProviderInfo> { }
+ public partial struct ProviderListResponse : IServiceMessage<ProviderListResponse> { }
+ public partial struct ProviderSetStartedRequest : IServiceMessage<ProviderSetStartedRequest> { }
+ public partial struct ProviderResponse : IServiceMessage<ProviderResponse> { }
++public partial struct ProviderAddRequest : IServiceMessage<ProviderAddRequest> { }
++public partial struct ProviderRemoveRequest : IServiceMessage<ProviderRemoveRequest> { }
+ public partial struct ScreenSummary : IServiceMessage<ScreenSummary> { }
+ public partial struct ScreenListResponse : IServiceMessage<ScreenListResponse> { }
+ public partial struct ScreenInfo : IServiceMessage<ScreenInfo> { }
+diff --git a/Espmon.Service/Protocol/ServiceProtocolBuffers.cs b/Espmon.Service/Protocol/ServiceProtocolBuffers.cs
+index b6d355e..bcac08d 100644
+--- a/Espmon.Service/Protocol/ServiceProtocolBuffers.cs
++++ b/Espmon.Service/Protocol/ServiceProtocolBuffers.cs
+@@ -48,6 +48,8 @@ public enum ServiceCommand : byte
+     CmdSettingsSet = 32,
+     CmdWebPairingGet = 33,
+     CmdWebForgetBrowsers = 34,
++    CmdProviderAdd = 35,
++    CmdProviderRemove = 36,
+     EventSessionChanged = 128,
+     EventSessionRemoved = 129,
+     EventSessionClear = 130,
+@@ -62,6 +64,7 @@ public enum ServiceCommand : byte
+     EventLockChanged = 139,
+     EventSettingsChanged = 140,
+     EventWebPairingChanged = 141,
++    EventProviderRemoved = 142,
+ }
+ 
+ public enum ServiceResult : byte
+@@ -196,6 +199,12 @@ struct ServiceProtocolInlineProviderInfoLength16
+     private ProviderInfo _e0;
+ }
+ 
++[InlineArray(260)]
++struct ServiceProtocolInlineByteLength260
++{
++    private byte _e0;
++}
++
+ [InlineArray(64)]
+ struct ServiceProtocolInlineScreenSummaryLength64
+ {
+@@ -2304,7 +2313,7 @@ public partial struct LockListResponse
+ [StructLayout(LayoutKind.Auto)]
+ public partial struct ProviderInfo
+ {
+-    public const int StructMaxSize = 717;
++    public const int StructMaxSize = 718;
+ 
+     private ServiceProtocolInlineByteLength64 _identifier;
+     public string Identifier
+@@ -2333,6 +2342,8 @@ public partial struct ProviderInfo
+     private byte _is_started;
+     public bool IsStarted { get => _is_started != 0; set => _is_started = value ? (byte)1 : (byte)0; }
+     public ulong Revision;
++    private byte _is_removable;
++    public bool IsRemovable { get => _is_removable != 0; set => _is_removable = value ? (byte)1 : (byte)0; }
+ 
+     public int SizeOfStruct
+     {
+@@ -2344,6 +2355,7 @@ public partial struct ProviderInfo
+             size += 2 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_description).Length;
+             size += 1;
+             size += 8;
++            size += 1;
+             return size;
+         }
+     }
+@@ -2379,6 +2391,9 @@ public partial struct ProviderInfo
+         if (span.Length - offset < 8) { bytesRead = 0; return false; }
+         result.Revision = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(offset));
+         offset += 8;
++        if (span.Length - offset < 1) { bytesRead = 0; return false; }
++        result._is_removable = (byte)(span[offset]);
++        offset += 1;
+         bytesRead = offset;
+         return true;
+     }
+@@ -2408,6 +2423,8 @@ public partial struct ProviderInfo
+         span[offset] = _is_started; offset += 1;
+         if (span.Length - offset < 8) { bytesWritten = 0; return false; }
+         BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(offset), Revision); offset += 8;
++        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
++        span[offset] = _is_removable; offset += 1;
+         bytesWritten = offset;
+         return true;
+     }
+@@ -2438,7 +2455,7 @@ public partial struct ProviderInfo
+ [StructLayout(LayoutKind.Auto)]
+ public partial struct ProviderListResponse
+ {
+-    public const int StructMaxSize = 11735;
++    public const int StructMaxSize = 11751;
+ 
+     public Status Status;
+     private ServiceProtocolInlineProviderInfoLength16 _providers;
+@@ -2619,7 +2636,7 @@ public partial struct ProviderSetStartedRequest
+ [StructLayout(LayoutKind.Auto)]
+ public partial struct ProviderResponse
+ {
+-    public const int StructMaxSize = 976;
++    public const int StructMaxSize = 977;
+ 
+     public Status Status;
+     public ProviderInfo Provider;
+@@ -2681,6 +2698,163 @@ public partial struct ProviderResponse
+     }
+ }
+ 
++[StructLayout(LayoutKind.Auto)]
++public partial struct ProviderAddRequest
++{
++    public const int StructMaxSize = 262;
++
++    private ServiceProtocolInlineByteLength260 _file_name;
++    public string FileName
++    {
++        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_file_name);
++        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_file_name));
++    }
++    [UnscopedRef] public ReadOnlySpan<byte> GetFileNameSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_file_name);
++    public void SetFileName(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_file_name));
++
++    public int SizeOfStruct
++    {
++        get
++        {
++            int size = 0;
++            size += 2 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_file_name).Length;
++            return size;
++        }
++    }
++
++    internal static bool TryReadCore(ReadOnlySpan<byte> span, out ProviderAddRequest result, out int bytesRead)
++    {
++        result = default;
++        int offset = 0;
++        {
++            if (span.Length - offset < 2) { bytesRead = 0; return false; }
++            int _l = (int)(BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset))); offset += 2;
++            if (_l > 260 || span.Length - offset < _l) { bytesRead = 0; return false; }
++            span.Slice(offset, _l).CopyTo((Span<byte>)result._file_name);
++            ((Span<byte>)result._file_name).Slice(_l).Clear(); offset += _l;
++        }
++        bytesRead = offset;
++        return true;
++    }
++
++    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
++    {
++        int offset = 0;
++        {
++            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_file_name).Length;
++            if (span.Length - offset < 2 + _l) { bytesWritten = 0; return false; }
++            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), (ushort)_l); offset += 2;
++            ((ReadOnlySpan<byte>)_file_name).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
++        }
++        bytesWritten = offset;
++        return true;
++    }
++
++    public static bool TryRead(ReadOnlySpan<byte> span, out ProviderAddRequest result, out int bytesRead)
++        => TryReadCore(span, out result, out bytesRead);
++
++    public bool TryWrite(Span<byte> destination, out int bytesWritten)
++        => TryWriteCore(destination, out bytesWritten);
++
++    public static bool TryRead(Stream stream, out ProviderAddRequest result, out int bytesRead)
++    {
++        Span<byte> buf = stackalloc byte[StructMaxSize];
++        int n = stream.Read(buf);
++        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
++        return TryReadCore(buf, out result, out bytesRead);
++    }
++
++    public bool TryWrite(Stream stream, out int bytesWritten)
++    {
++        Span<byte> buf = stackalloc byte[StructMaxSize];
++        if (!TryWriteCore(buf, out bytesWritten)) return false;
++        stream.Write(buf.Slice(0, bytesWritten));
++        return true;
++    }
++}
++
++[StructLayout(LayoutKind.Auto)]
++public partial struct ProviderRemoveRequest
++{
++    public const int StructMaxSize = 73;
++
++    private ServiceProtocolInlineByteLength64 _identifier;
++    public string Identifier
++    {
++        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_identifier);
++        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_identifier));
++    }
++    [UnscopedRef] public ReadOnlySpan<byte> GetIdentifierSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_identifier);
++    public void SetIdentifier(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_identifier));
++    public ulong ExpectedRevision;
++
++    public int SizeOfStruct
++    {
++        get
++        {
++            int size = 0;
++            size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_identifier).Length;
++            size += 8;
++            return size;
++        }
++    }
++
++    internal static bool TryReadCore(ReadOnlySpan<byte> span, out ProviderRemoveRequest result, out int bytesRead)
++    {
++        result = default;
++        int offset = 0;
++        {
++            if (span.Length - offset < 1) { bytesRead = 0; return false; }
++            int _l = (int)(span[offset]); offset += 1;
++            if (_l > 64 || span.Length - offset < _l) { bytesRead = 0; return false; }
++            span.Slice(offset, _l).CopyTo((Span<byte>)result._identifier);
++            ((Span<byte>)result._identifier).Slice(_l).Clear(); offset += _l;
++        }
++        if (span.Length - offset < 8) { bytesRead = 0; return false; }
++        result.ExpectedRevision = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(offset));
++        offset += 8;
++        bytesRead = offset;
++        return true;
++    }
++
++    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
++    {
++        int offset = 0;
++        {
++            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_identifier).Length;
++            if (span.Length - offset < 1 + _l) { bytesWritten = 0; return false; }
++            span[offset] = (byte)_l; offset += 1;
++            ((ReadOnlySpan<byte>)_identifier).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
++        }
++        if (span.Length - offset < 8) { bytesWritten = 0; return false; }
++        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(offset), ExpectedRevision); offset += 8;
++        bytesWritten = offset;
++        return true;
++    }
++
++    public static bool TryRead(ReadOnlySpan<byte> span, out ProviderRemoveRequest result, out int bytesRead)
++        => TryReadCore(span, out result, out bytesRead);
++
++    public bool TryWrite(Span<byte> destination, out int bytesWritten)
++        => TryWriteCore(destination, out bytesWritten);
++
++    public static bool TryRead(Stream stream, out ProviderRemoveRequest result, out int bytesRead)
++    {
++        Span<byte> buf = stackalloc byte[StructMaxSize];
++        int n = stream.Read(buf);
++        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
++        return TryReadCore(buf, out result, out bytesRead);
++    }
++
++    public bool TryWrite(Stream stream, out int bytesWritten)
++    {
++        Span<byte> buf = stackalloc byte[StructMaxSize];
++        if (!TryWriteCore(buf, out bytesWritten)) return false;
++        stream.Write(buf.Slice(0, bytesWritten));
++        return true;
++    }
++}
++
+ [StructLayout(LayoutKind.Auto)]
+ public partial struct ScreenSummary
+ {
+diff --git a/Espmon.Service/Protocol/service_protocol.h b/Espmon.Service/Protocol/service_protocol.h
+index c8bc5ef..6569cc6 100644
+--- a/Espmon.Service/Protocol/service_protocol.h
++++ b/Espmon.Service/Protocol/service_protocol.h
+@@ -43,6 +43,17 @@
+ //   deliberate overwrites. Successful changes are broadcast to every
+ //   subscribed client, including the one that made the change.
+ //
++//   A provider added with CmdProviderAdd is announced with EventProviderChanged,
++//   like any other change to a provider.
++//
++// PROVIDER PLUGINS
++//   Besides the providers built into the service, a provider can be a Native AOT
++//   DLL in the "providers" folder of the install folder. The service runs as
++//   SYSTEM, so adding one is for administrators: Espmon.Elevation copies the DLL
++//   in and then sends CmdProviderAdd itself, and the service refuses it from any
++//   connection whose client isn't an elevated administrator. Removing one is open
++//   to everyone, like every other edit. Built-in providers can't be removed.
++//
+ //   A device's screen_index is runtime state (it changes whenever someone
+ //   presses the button on the device), so it does not bump the device
+ //   revision and is not checked for conflicts.
+@@ -51,7 +62,7 @@
+ #include <stddef.h>
+ #include <stdbool.h>
+ 
+-#define SERVICE_PROTOCOL_VERSION 5 // bump on any protocol change; clients must match exactly
++#define SERVICE_PROTOCOL_VERSION 6 // bump on any protocol change; clients must match exactly
+ 
+ enum frame_flags {
+     FrameFlagNone = 0,
+@@ -63,7 +74,7 @@ typedef enum {
+     CmdHello = 1,              // hello_request_t            -> hello_response_t
+     CmdSubscribe,              // subscribe_request_t        -> empty_response_t
+     CmdHardwareEvaluate,       // hardware_evaluate_request_t-> hardware_evaluate_response_t (chunked)
+-    CmdProviderList,           // empty_request_t            -> provider_list_response_t
++    CmdProviderList,           // empty_request_t            -> provider_list_response_t (chunked)
+     CmdProviderSetStarted,     // provider_set_started_request_t -> provider_response_t
+     CmdScreenList,             // empty_request_t            -> screen_list_response_t (chunked)
+     CmdScreenGet,              // name_key_t                 -> screen_response_t
+@@ -94,6 +105,8 @@ typedef enum {
+     CmdSettingsSet,            // settings_t                 -> settings_response_t
+     CmdWebPairingGet,          // empty_request_t            -> web_pairing_response_t
+     CmdWebForgetBrowsers,      // empty_request_t            -> web_pairing_response_t (unpairs every browser, new code)
++    CmdProviderAdd,            // provider_add_request_t     -> provider_response_t (elevated administrators only; see PROVIDER PLUGINS)
++    CmdProviderRemove,         // provider_remove_request_t  -> provider_response_t (plugins only)
+ 
+     // events (service -> client, request_id 0)
+     EventSessionChanged = 128, // session_info_t       (group: EventsSessions)
+@@ -109,7 +122,8 @@ typedef enum {
+     EventProviderChanged,      // provider_info_t      (group: EventsProviders)
+     EventLockChanged,          // lock_info_t          (group: EventsLocks)
+     EventSettingsChanged,      // settings_t           (group: EventsSettings)
+-    EventWebPairingChanged     // web_pairing_t        (group: EventsSettings)
++    EventWebPairingChanged,    // web_pairing_t        (group: EventsSettings)
++    EventProviderRemoved       // name_key_t (the identifier) (group: EventsProviders)
+ } service_command_t;
+ 
+ // bit flags for subscribe_request_t.events
+@@ -321,6 +335,7 @@ typedef struct {
+     char description[512];
+     bool is_started;
+     uint64_t revision;
++    bool is_removable;        // a plugin; built-in providers can only be switched off
+ } provider_info_t;
+ 
+ typedef struct {
+@@ -340,6 +355,15 @@ typedef struct {
+     provider_info_t provider;
+ } provider_response_t;
+ 
++typedef struct {
++    char file_name[260];      // a DLL already in the providers folder, e.g. "MyProvider.dll"
++} provider_add_request_t;
++
++typedef struct {
++    char identifier[64];
++    uint64_t expected_revision;
++} provider_remove_request_t;
++
+ // ---- screens (definitions travel as the same JSON as *.screen.json) ------
+ 
+ typedef struct {
+diff --git a/Espmon.Service/Web/lib/client.js b/Espmon.Service/Web/lib/client.js
+index ef6294e..0450994 100644
+--- a/Espmon.Service/Web/lib/client.js
++++ b/Espmon.Service/Web/lib/client.js
+@@ -3,7 +3,7 @@
+ // WebSocket message carries exactly one frame.
+ import * as P from './protocol/service_protocol_buffers.js';
+ 
+-export const PROTOCOL_VERSION = 5; // SERVICE_PROTOCOL_VERSION
++export const PROTOCOL_VERSION = 6; // SERVICE_PROTOCOL_VERSION
+ 
+ export class ServiceError extends Error {
+   constructor(result, message) {
+diff --git a/Espmon.Service/Web/lib/protocol/service_protocol_buffers.js b/Espmon.Service/Web/lib/protocol/service_protocol_buffers.js
+index 160bc10..e82b304 100644
+--- a/Espmon.Service/Web/lib/protocol/service_protocol_buffers.js
++++ b/Espmon.Service/Web/lib/protocol/service_protocol_buffers.js
+@@ -25,10 +25,12 @@ export const LOCK_KEY_SIZE = 130;
+ export const LOCK_INFO_SIZE = 200;
+ export const LOCK_RESPONSE_SIZE = 459;
+ export const LOCK_LIST_RESPONSE_SIZE = 13063;
+-export const PROVIDER_INFO_SIZE = 717;
+-export const PROVIDER_LIST_RESPONSE_SIZE = 11735;
++export const PROVIDER_INFO_SIZE = 718;
++export const PROVIDER_LIST_RESPONSE_SIZE = 11751;
+ export const PROVIDER_SET_STARTED_REQUEST_SIZE = 74;
+-export const PROVIDER_RESPONSE_SIZE = 976;
++export const PROVIDER_RESPONSE_SIZE = 977;
++export const PROVIDER_ADD_REQUEST_SIZE = 262;
++export const PROVIDER_REMOVE_REQUEST_SIZE = 73;
+ export const SCREEN_SUMMARY_SIZE = 137;
+ export const SCREEN_LIST_RESPONSE_SIZE = 9031;
+ export const SCREEN_INFO_SIZE = 16523;
+@@ -65,7 +67,7 @@ export const WEB_PAIRING_RESPONSE_SIZE = 924;
+ export const FIRMWARE_BOARD_SIZE = 194;
+ export const FIRMWARE_LIST_RESPONSE_SIZE = 6471;
+ 
+-export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141 });
++export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, CmdProviderAdd: 35, CmdProviderRemove: 36, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141, EventProviderRemoved: 142 });
+ export const ServiceResult = Object.freeze({ ResultOk: 0, ResultError: 1, ResultNotFound: 2, ResultConflict: 3, ResultAlreadyExists: 4, ResultInvalid: 5, ResultUnavailable: 6, ResultUnknownCommand: 7, ResultLocked: 8 });
+ export const LockKind = Object.freeze({ LockScreen: 0, LockDevice: 1 });
+ export const SessionStatus = Object.freeze({ Closed: 0, Connecting: 1, Resetting: 2, Negotiating: 3, Busy: 4, ReadyForData: 5, NeedScreen: 6, RequiresFlash: 7, Flashing: 8 });
+@@ -1397,6 +1399,9 @@ export function providerInfoRead(u8, offset = 0, outBytesRead = null) {
+   if (off + 8 > u8.byteLength) return null;
+   result.revision = dv.getBigUint64(off, true);
+   off += 8;
++  if (off + 1 > u8.byteLength) return null;
++  result.isRemovable = (u8[off]) !== 0;
++  off += 1;
+   if (outBytesRead) outBytesRead[0] = off - offset;
+   return result;
+ }
+@@ -1435,6 +1440,9 @@ export function providerInfoWrite(obj, u8, offset = 0) {
+   if (off + 8 > u8.byteLength) return -1;
+   dv.setBigUint64(off, BigInt(obj.revision), true);
+   off += 8;
++  if (off + 1 > u8.byteLength) return -1;
++  u8[off] = (obj.isRemovable ? 1 : 0) & 0xFF;
++  off += 1;
+   return off - offset;
+ }
+ 
+@@ -1445,6 +1453,7 @@ export function providerInfoSize(obj) {
+   size += 2 + utf8Bounded(obj.description, 512);
+   size += 1;
+   size += 8;
++  size += 1;
+   return size;
+ }
+ 
+@@ -1615,6 +1624,89 @@ export function providerResponseSize(obj) {
+   return size;
+ }
+ 
++export function providerAddRequestRead(u8, offset = 0, outBytesRead = null) {
++  u8 = asBytes(u8);
++  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
++  const result = {};
++  let off = offset;
++  { // string fileName
++    if (off + 2 > u8.byteLength) return null;
++    const len = dv.getUint16(off, true);
++    off += 2;
++    if (len > 260 || off + len > u8.byteLength) return null;
++    result.fileName = decodeUtf8(u8, off, len);
++    off += len;
++  }
++  if (outBytesRead) outBytesRead[0] = off - offset;
++  return result;
++}
++
++export function providerAddRequestWrite(obj, u8, offset = 0) {
++  u8 = asBytes(u8);
++  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
++  let off = offset;
++  { // string fileName
++    const enc = encodeUtf8Bounded(obj.fileName, 260);
++    if (off + 2 + enc.length > u8.byteLength) return -1;
++    dv.setUint16(off, enc.length, true);
++    off += 2;
++    u8.set(enc, off);
++    off += enc.length;
++  }
++  return off - offset;
++}
++
++export function providerAddRequestSize(obj) {
++  let size = 0;
++  size += 2 + utf8Bounded(obj.fileName, 260);
++  return size;
++}
++
++export function providerRemoveRequestRead(u8, offset = 0, outBytesRead = null) {
++  u8 = asBytes(u8);
++  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
++  const result = {};
++  let off = offset;
++  { // string identifier
++    if (off + 1 > u8.byteLength) return null;
++    const len = u8[off];
++    off += 1;
++    if (len > 64 || off + len > u8.byteLength) return null;
++    result.identifier = decodeUtf8(u8, off, len);
++    off += len;
++  }
++  if (off + 8 > u8.byteLength) return null;
++  result.expectedRevision = dv.getBigUint64(off, true);
++  off += 8;
++  if (outBytesRead) outBytesRead[0] = off - offset;
++  return result;
++}
++
++export function providerRemoveRequestWrite(obj, u8, offset = 0) {
++  u8 = asBytes(u8);
++  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
++  let off = offset;
++  { // string identifier
++    const enc = encodeUtf8Bounded(obj.identifier, 64);
++    if (off + 1 + enc.length > u8.byteLength) return -1;
++    u8[off] = enc.length & 0xFF;
++    off += 1;
++    u8.set(enc, off);
++    off += enc.length;
++  }
++  if (off + 8 > u8.byteLength) return -1;
++  dv.setBigUint64(off, BigInt(obj.expectedRevision), true);
++  off += 8;
++  return off - offset;
++}
++
++export function providerRemoveRequestSize(obj) {
++  let size = 0;
++  size += 1 + utf8Bounded(obj.identifier, 64);
++  size += 8;
++  return size;
++}
++
+ export function screenSummaryRead(u8, offset = 0, outBytesRead = null) {
+   u8 = asBytes(u8);
+   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+diff --git a/Espmon.slnx b/Espmon.slnx
+index 1816df0..e8089be 100644
+--- a/Espmon.slnx
++++ b/Espmon.slnx
+@@ -53,4 +53,9 @@
+   <Project Path="Uninstall/Uninstall.csproj">
+     <Platform Project="x64" />
+   </Project>
++  <Folder Name="/samples/">
++    <Project Path="samples/SampleProvider/SampleProvider.csproj">
++      <Platform Project="x64" />
++    </Project>
++  </Folder>
+ </Solution>
+diff --git a/Espmon/Core/Entries.cs b/Espmon/Core/Entries.cs
+index 48cea7d..b833f47 100644
+--- a/Espmon/Core/Entries.cs
++++ b/Espmon/Core/Entries.cs
+@@ -154,6 +154,8 @@ public sealed partial class ProviderEntry : ObservableEntry
+     public string Name => _info.Name;
+     public string Description => _info.Description;
+     public string[] Paths => _paths;
++    /// <summary>A plugin from the providers folder. Built-in providers can't be removed.</summary>
++    public bool IsRemovable => _info.IsRemovable;
+ 
+     public bool IsStarted
+     {
+diff --git a/Espmon/Core/ServiceStore.cs b/Espmon/Core/ServiceStore.cs
+index 4f58104..2cd5317 100644
+--- a/Espmon/Core/ServiceStore.cs
++++ b/Espmon/Core/ServiceStore.cs
+@@ -28,6 +28,7 @@ public sealed class ServiceStore
+         client.SessionChanged += OnSessionChanged;
+         client.SessionRemoved += OnSessionRemoved;
+         client.ProviderChanged += OnProviderChanged;
++        client.ProviderRemoved += OnProviderRemoved;
+         client.LockChanged += OnLockChanged;
+     }
+ 
+@@ -235,10 +236,27 @@ public sealed class ServiceStore
+         Sessions.Insert(index, entry);
+     }
+ 
++    public ProviderEntry? FindProvider(string identifier)
++        => Providers.FirstOrDefault(p => p.Identifier.Equals(identifier, StringComparison.OrdinalIgnoreCase));
++
+     void OnProviderChanged(ProviderInfo info)
+     {
+-        var entry = Providers.FirstOrDefault(p => p.Identifier.Equals(info.Identifier, StringComparison.OrdinalIgnoreCase));
+-        entry?.Update(info);
++        var entry = FindProvider(info.Identifier);
++        if (entry != null)
++        {
++            entry.Update(info);
++            return;
++        }
++        // A provider was added (a plugin, from any Espmon window).
++        entry = new ProviderEntry(this, info);
++        Providers.Add(entry);
++        _ = entry.RefreshPathsAsync();
++    }
++
++    void OnProviderRemoved(string identifier)
++    {
++        var entry = FindProvider(identifier);
++        if (entry != null) Providers.Remove(entry);
+     }
+ 
+     void OnLockChanged(LockInfo info)
+diff --git a/Espmon/Elevator.cs b/Espmon/Elevator.cs
+index 06d8258..706451d 100644
+--- a/Espmon/Elevator.cs
++++ b/Espmon/Elevator.cs
+@@ -35,6 +35,18 @@ static class Elevator
+         return RunAsync(ElevatedCommand.RunInstaller, new RunInstallerRequest { Path = installerPath, Sha256 = sha256 });
+     }
+ 
++    /// <summary>
++    /// Adds a provider plugin: the helper copies the DLL into the install folder's providers
++    /// folder and has the service load it (the service only takes that from an administrator).
++    /// Throws <see cref="OperationCanceledException"/> if the user declines the UAC prompt.
++    /// </summary>
++    /// <param name="dllPath">Full path of the plugin DLL the user picked.</param>
++    public static Task AddProviderAsync(string dllPath)
++    {
++        if (dllPath.Length > 1024) throw new PathTooLongException("The provider's path is too long.");
++        return RunAsync(ElevatedCommand.AddProvider, new AddProviderRequest { Path = dllPath });
++    }
++
+     static async Task RunAsync<T>(ElevatedCommand command, T request) where T : struct
+     {
+         try
+@@ -60,6 +72,7 @@ static class Elevator
+             StartRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
+             InstallRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
+             RunInstallerRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
++            AddProviderRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
+             _ => throw new ArgumentException("Unsupported request", nameof(request))
+         };
+         await WriteAsync(pipe, (byte)command, payload);
+diff --git a/Espmon/MainWindow.xaml b/Espmon/MainWindow.xaml
+index ffe01ed..5575a23 100644
+--- a/Espmon/MainWindow.xaml
++++ b/Espmon/MainWindow.xaml
+@@ -214,16 +214,40 @@
+                 </Grid.ColumnDefinitions>
+ 
+                 <Border Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
+-                    <ListView x:Name="providerList"
+-                              ItemsSource="{x:Bind ViewModel.ProviderEntries, Mode=OneWay}"
+-                              SelectedItem="{x:Bind ViewModel.SelectedProviderEntry, Mode=TwoWay}"
+-                              SelectionMode="Single">
+-                        <ListView.ItemTemplate>
+-                            <DataTemplate x:DataType="local:ProviderEntry">
+-                                <TextBlock Text="{x:Bind Identifier, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0"/>
+-                            </DataTemplate>
+-                        </ListView.ItemTemplate>
+-                    </ListView>
++                    <StackPanel>
++                        <!-- A plugin runs inside the service as SYSTEM, so adding one asks for
++                             administrator permission (Espmon.Elevation), hence the shield. -->
++                        <Button x:Name="providerAddButton" Click="providerAddButton_Click"
++                                IsEnabled="{x:Bind ViewModel.CanAddProvider, Mode=OneWay}"
++                                ToolTipService.ToolTip="Add a provider plugin (needs administrator permission)">
++                            <StackPanel Orientation="Horizontal" Spacing="6">
++                                <FontIcon Glyph="&#xE7EF;" FontSize="14"/>
++                                <TextBlock Text="Add provider" VerticalAlignment="Center"/>
++                            </StackPanel>
++                        </Button>
++                        <TextBlock Text="{x:Bind ViewModel.ProvidersMessage, Mode=OneWay}" TextWrapping="Wrap" Margin="4" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
++                        <ListView x:Name="providerList"
++                                  ItemsSource="{x:Bind ViewModel.ProviderEntries, Mode=OneWay}"
++                                  SelectedItem="{x:Bind ViewModel.SelectedProviderEntry, Mode=TwoWay}"
++                                  SelectionMode="Single">
++                            <ListView.ItemTemplate>
++                                <DataTemplate x:DataType="local:ProviderEntry">
++                                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="32">
++                                        <Grid.ColumnDefinitions>
++                                            <ColumnDefinition Width="*"/>
++                                            <ColumnDefinition Width="Auto"/>
++                                        </Grid.ColumnDefinitions>
++                                        <TextBlock Grid.Column="0" Text="{x:Bind Identifier, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0"/>
++                                        <!-- Only plugins: built-in providers can be switched off but not removed. -->
++                                        <Button Grid.Column="1" x:Name="providerDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center"
++                                                ToolTipService.ToolTip="Remove" Click="providerDeleteButton_Click" Visibility="{x:Bind DeleteVisibility, Mode=OneWay}">
++                                            <FontIcon Glyph="&#xE74D;" FontSize="14"/>
++                                        </Button>
++                                    </Grid>
++                                </DataTemplate>
++                            </ListView.ItemTemplate>
++                        </ListView>
++                    </StackPanel>
+                 </Border>
+ 
+                 <Grid Grid.Column="2" Visibility="{x:Bind ViewModel.ProviderPanelVisibility, Mode=OneWay}" RowSpacing="12" Padding="16">
+diff --git a/Espmon/MainWindow.xaml.cs b/Espmon/MainWindow.xaml.cs
+index c1f3a74..6ba59a7 100644
+--- a/Espmon/MainWindow.xaml.cs
++++ b/Espmon/MainWindow.xaml.cs
+@@ -492,4 +492,32 @@ public sealed partial class MainWindow : Window
+     {
+         if (((Button)sender).DataContext is SessionEntry entry) await ViewModel.DeleteDeviceAsync(entry);
+     }
++
++    // ---- providers --------------------------------------------------------------
++
++    private async void providerAddButton_Click(object sender, RoutedEventArgs e)
++    {
++        var openPicker = new FileOpenPicker(AppWindow.Id) { SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
++        openPicker.FileTypeFilter.Add(".dll");
++        var result = await openPicker.PickSingleFileAsync();
++        if (result == null) return;
++
++        var dialog = new ContentDialog
++        {
++            XamlRoot = Content.XamlRoot,
++            Title = "Add this provider?",
++            Content = $"{System.IO.Path.GetFileName(result.Path)} will run inside the Espmon service, which has full control of this PC. " +
++                      "Only add providers from someone you trust.\n\nWindows will ask for administrator permission.",
++            PrimaryButtonText = "Add",
++            CloseButtonText = "Cancel",
++            DefaultButton = ContentDialogButton.Close
++        };
++        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
++        await ViewModel.AddProviderAsync(result.Path);
++    }
++
++    private async void providerDeleteButton_Click(object sender, RoutedEventArgs e)
++    {
++        if (((Button)sender).DataContext is ProviderEntry entry) await ViewModel.RemoveProviderAsync(entry);
++    }
+ }
+\ No newline at end of file
+diff --git a/Espmon/Models/Entries.Ui.cs b/Espmon/Models/Entries.Ui.cs
+index 231e58c..e9c6ef7 100644
+--- a/Espmon/Models/Entries.Ui.cs
++++ b/Espmon/Models/Entries.Ui.cs
+@@ -13,6 +13,12 @@ public sealed partial class ScreenListEntry
+     public string LockToolTip => LockOwner == null ? string.Empty : $"Being edited in another Espmon window ({LockOwner})";
+ }
+ 
++public sealed partial class ProviderEntry
++{
++    /// <summary>Plugins get a trash icon; built-in providers don't.</summary>
++    public Visibility DeleteVisibility => IsRemovable ? Visibility.Visible : Visibility.Collapsed;
++}
++
+ public sealed partial class SessionEntry
+ {
+     public Color TextColor => IsOpen ? Colors.White : Colors.LightGray;
+diff --git a/Espmon/Models/MainViewModel.cs b/Espmon/Models/MainViewModel.cs
+index 5e39a11..36c1fc5 100644
+--- a/Espmon/Models/MainViewModel.cs
++++ b/Espmon/Models/MainViewModel.cs
+@@ -652,6 +652,56 @@ public sealed class MainViewModel : INotifyPropertyChanged
+ 
+     public Visibility ProviderPanelVisibility => _selectedProvider != null ? Visibility.Visible : Visibility.Collapsed;
+ 
++    string _providersMessage = string.Empty;
++    bool _addingProvider;
++
++    public string ProvidersMessage { get => _providersMessage; private set { _providersMessage = value; Notify(); } }
++
++    /// <summary>False while a provider is being added (the UAC prompt may be up).</summary>
++    public bool CanAddProvider => _store != null && !_addingProvider;
++
++    /// <summary>
++    /// Adds a provider plugin through Espmon.Elevation, which asks for administrator
++    /// permission. The new provider arrives as a ProviderChanged event and is selected.
++    /// </summary>
++    public async Task AddProviderAsync(string dllPath)
++    {
++        if (_store == null || _addingProvider) return;
++        _addingProvider = true;
++        Notify(nameof(CanAddProvider));
++        var before = _store.Providers.Select(p => p.Identifier).ToHashSet(StringComparer.OrdinalIgnoreCase);
++        try
++        {
++            ProvidersMessage = string.Empty;
++            await Elevator.AddProviderAsync(dllPath);
++            // The event may land just after the answer; give it a moment, then select the newcomer.
++            for (var i = 0; i < 20 && _store.Providers.All(p => before.Contains(p.Identifier)); i++) await Task.Delay(50);
++            var added = _store.Providers.FirstOrDefault(p => !before.Contains(p.Identifier));
++            if (added != null) SelectedProviderEntry = added;
++        }
++        catch (OperationCanceledException)
++        {
++            // The user said no to the UAC prompt.
++        }
++        catch (Exception ex)
++        {
++            ProvidersMessage = $"Could not add the provider. {ex.Message}";
++        }
++        finally
++        {
++            _addingProvider = false;
++            Notify(nameof(CanAddProvider));
++        }
++    }
++
++    /// <summary>Removes a plugin provider. Built-in providers have no trash icon, and the service refuses them.</summary>
++    public async Task RemoveProviderAsync(ProviderEntry entry)
++    {
++        if (_store == null || !entry.IsRemovable) return;
++        if (entry == _selectedProvider) SelectedProviderEntry = null;
++        await Run(() => _store.Client.RemoveProviderAsync(entry.Identifier, 0), m => ProvidersMessage = m);
++    }
++
+     // ---- settings -----------------------------------------------------------------
+     // Kept by the service; these mirror it and change it.
+ 
+diff --git a/HWKit/HardwareInfoCollection.cs b/HWKit/HardwareInfoCollection.cs
+index 782d770..0d6d95f 100644
+--- a/HWKit/HardwareInfoCollection.cs
++++ b/HWKit/HardwareInfoCollection.cs
+@@ -44,7 +44,7 @@ namespace HWKit
+ 
+             public void Clear()
+             {
+-                foreach(var item in _parent._entries.Keys)
++                foreach(var item in _parent._entries.Keys.ToArray())
+                 {
+                     _parent.RemoveProvider(item);
+                 }
+@@ -71,6 +71,7 @@ namespace HWKit
+             {
+                 if (!Contains(item)) return false;
+                 _parent.RemoveProvider(item);
++                _parent._entries.Remove(item);
+                 CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, new object[] { item }));
+                 return true;
+             }
+@@ -123,14 +124,16 @@ namespace HWKit
+             {
+                 return false;
+             }
+-            if (provider.Status == HardwareInfoProviderStatus.Started)
++            // Unhook first, so a provider that is going away can't publish into the collection again.
++            provider.StateChanged -= Provider_StateChanged;
++            provider.Published -= Provider_Published;
++            provider.Revoked -= Provider_Revoked;
++            // A copy: RevokePath removes from the list.
++            foreach (var entry in _entries[provider].ToArray())
+             {
+-
+-                foreach (var entry in _entries[provider])
+-                {
+-                    RevokePath(provider,entry.Path!);
+-                }
++                RevokePath(provider,entry.Path!);
+             }
++            _cache.Clear();
+             return true;
+         }
+         private void Provider_Revoked(object? sender, HardwareInfoProviderRevokedEventArgs e)
+diff --git a/HWKit/Plugins/NativeProvider.cs b/HWKit/Plugins/NativeProvider.cs
+new file mode 100644
+index 0000000..17c6dec
+--- /dev/null
++++ b/HWKit/Plugins/NativeProvider.cs
+@@ -0,0 +1,298 @@
++using System.Runtime.InteropServices;
++
++namespace HWKit.Plugins;
++
++/// <summary>
++/// A provider that lives in a plugin DLL, seen through the ABI in ProviderAbi.cs as an
++/// ordinary <see cref="IHardwareInfoProvider"/>. The plugin has its own .NET runtime, so
++/// nothing but plain data crosses: values are read by id, expressions travel as text and
++/// suggestion keys as ints.
++///
++/// This class only loads. Which files are trusted, and where they come from, is up to the
++/// host: check a file before calling <see cref="Load"/>.
++/// </summary>
++public sealed unsafe partial class NativeProvider : IHardwareInfoProvider
++{
++    ProviderApi _api;
++    GCHandle _self;
++    volatile bool _isDisposed;
++    string _identifier = string.Empty;
++
++    NativeProvider(string name) { Name = name; }
++
++    /// <summary>The plugin's file name, for messages.</summary>
++    public string Name { get; }
++
++    /// <summary>
++    /// Loads a plugin DLL and creates its provider. The DLL's own dependencies are looked for
++    /// only next to it and in System32, never in the current directory or on PATH.
++    /// The DLL stays loaded for the life of the process: a Native AOT library can't be
++    /// unloaded. Loading the same file again reuses it, and makes another provider.
++    /// Throws <see cref="InvalidDataException"/>, with a message fit to show a user, if it can't.
++    /// </summary>
++    public static NativeProvider Load(string path)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(path);
++        path = Path.GetFullPath(path);
++        var name = Path.GetFileName(path);
++        nint module;
++        if (OperatingSystem.IsWindows())
++        {
++            const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x100, LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800;
++            module = LoadLibraryExW(path, 0, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
++            if (module == 0)
++            {
++                throw new InvalidDataException($"{name} could not be loaded ({new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()).Message}).");
++            }
++        }
++        else
++        {
++            try { module = NativeLibrary.Load(path); }
++            catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
++            {
++                throw new InvalidDataException($"{name} could not be loaded ({ex.Message}).", ex);
++            }
++        }
++        return Create(name, module);
++    }
++
++    /// <summary>Creates a provider from a plugin that is already loaded.</summary>
++    public static NativeProvider Create(string name, nint module)
++    {
++        if (!NativeLibrary.TryGetExport(module, ProviderAbi.CreateEntryPoint, out var create))
++        {
++            throw new InvalidDataException($"{name} isn't a HWKit provider: it has no {ProviderAbi.CreateEntryPoint} function.");
++        }
++        return Create(name, (delegate* unmanaged<ProviderHostApi*, ProviderApi*, int>)create);
++    }
++
++    /// <summary>Creates a provider by calling a plugin's create function.</summary>
++    public static NativeProvider Create(string name, delegate* unmanaged<ProviderHostApi*, ProviderApi*, int> create)
++    {
++        if (create == null) throw new ArgumentNullException(nameof(create));
++        var provider = new NativeProvider(name);
++        provider._self = GCHandle.Alloc(provider);
++        try
++        {
++            var host = new ProviderHostApi
++            {
++                AbiVersion = ProviderAbi.Version,
++                Size = sizeof(ProviderHostApi),
++                Context = GCHandle.ToIntPtr(provider._self),
++                Published = &OnPublished,
++                Revoked = &OnRevoked,
++                StateChanged = &OnStateChanged
++            };
++            ProviderApi api = default;
++            var result = create(&host, &api);
++            if (result == ProviderAbi.VersionMismatch)
++            {
++                throw new InvalidDataException($"{name} was built for a different version of HWKit.");
++            }
++            if (result != ProviderAbi.Ok) throw new InvalidDataException($"{name} could not create its provider (error {result}).");
++            if (api.AbiVersion != ProviderAbi.Version || api.Size < sizeof(ProviderApi))
++            {
++                throw new InvalidDataException($"{name} was built for a different version of HWKit.");
++            }
++            if (api.GetText == null || api.GetStatus == null || api.Start == null || api.Stop == null ||
++                api.GetValue == null || api.GetSuggestions == null || api.ApplySuggestion == null || api.Dispose == null)
++            {
++                throw new InvalidDataException($"{name} left part of its function table empty.");
++            }
++            provider._api = api;
++            // Hosts key providers on their identifier and paths start with it, so read it
++            // once: a plugin can't change it underneath the host.
++            var identifier = provider.GetText(ProviderAbi.TextIdentifier);
++            if (string.IsNullOrWhiteSpace(identifier) || identifier.Contains('/'))
++            {
++                throw new InvalidDataException($"{name} gave its provider an invalid identifier, \"{identifier}\".");
++            }
++            provider._identifier = identifier;
++            return provider;
++        }
++        catch
++        {
++            // Once the plugin has a provider, let it free that too; before then, just our handle.
++            if (provider._api.Dispose != null) provider.Dispose();
++            else if (provider._self.IsAllocated) provider._self.Free();
++            throw;
++        }
++    }
++
++    // ---- IHardwareInfoProvider --------------------------------------------------
++
++    public event EventHandler<HardwareInfoProviderPublishedEventArgs>? Published;
++    public event EventHandler<HardwareInfoProviderRevokedEventArgs>? Revoked;
++    public event EventHandler<EventArgs>? StateChanged;
++
++    public string Identifier => _identifier;
++    public string DisplayName => SafeText(ProviderAbi.TextDisplayName, _identifier);
++    public string Description => SafeText(ProviderAbi.TextDescription, string.Empty);
++
++    public HardwareInfoProviderStatus Status
++    {
++        get
++        {
++            if (_isDisposed) return HardwareInfoProviderStatus.Stopped;
++            return _api.GetStatus(_api.Context) != 0 ? HardwareInfoProviderStatus.Started : HardwareInfoProviderStatus.Stopped;
++        }
++    }
++
++    public void Start()
++    {
++        ObjectDisposedException.ThrowIf(_isDisposed, this);
++        if (_api.Start(_api.Context) != ProviderAbi.Ok) throw new InvalidOperationException(LastError("start"));
++    }
++
++    public void Stop()
++    {
++        if (_isDisposed) return;
++        if (_api.Stop(_api.Context) != ProviderAbi.Ok) throw new InvalidOperationException(LastError("stop"));
++    }
++
++    public HardwareInfoSuggestion[] GetSuggestions(HardwareInfoSuggestionContext context)
++    {
++        if (_isDisposed) return [];
++        var (text, hasError) = Describe(context);
++        var result = new List<HardwareInfoSuggestion>();
++        var sink = GCHandle.Alloc(result);
++        try
++        {
++            fixed (char* expression = text)
++            {
++                _api.GetSuggestions(_api.Context, expression, hasError, GCHandle.ToIntPtr(sink), &OnSuggestion);
++            }
++        }
++        finally
++        {
++            sink.Free();
++        }
++        return result.ToArray();
++    }
++
++    public HardwareInfoExpression? ApplySuggestion(HardwareInfoSuggestionContext context, object key)
++    {
++        if (_isDisposed || key is not int k) return null;
++        var (text, hasError) = Describe(context);
++        string? applied;
++        fixed (char* expression = text)
++        {
++            var e = expression;
++            applied = AbiStrings.Call((buffer, capacity) => _api.ApplySuggestion(_api.Context, e, hasError, k, (char*)buffer, capacity));
++        }
++        return string.IsNullOrWhiteSpace(applied) ? null : HardwareInfoExpression.Parse(applied);
++    }
++
++    /// <summary>
++    /// Frees the plugin's provider. The DLL itself stays loaded: a Native AOT library can't
++    /// be unloaded, so it goes when the process ends.
++    /// </summary>
++    public void Dispose()
++    {
++        if (_isDisposed) return;
++        _isDisposed = true;
++        try { _api.Dispose(_api.Context); } catch { }
++        if (_self.IsAllocated) _self.Free();
++    }
++
++    // ---- helpers -----------------------------------------------------------------
++
++    float GetValue(int id)
++    {
++        if (_isDisposed) return float.NaN;
++        return _api.GetValue(_api.Context, id);
++    }
++
++    string GetText(int which)
++        => AbiStrings.Call((buffer, capacity) => _api.GetText(_api.Context, which, (char*)buffer, capacity)) ?? string.Empty;
++
++    string SafeText(int which, string fallback)
++    {
++        if (_isDisposed) return fallback;
++        try
++        {
++            var text = GetText(which);
++            return string.IsNullOrEmpty(text) ? fallback : text;
++        }
++        catch { return fallback; }
++    }
++
++    string LastError(string action)
++    {
++        var message = SafeText(ProviderAbi.TextLastError, string.Empty);
++        return message.Length > 0 ? message : $"The provider in {Name} failed to {action}.";
++    }
++
++    static (string Text, int HasParseError) Describe(HardwareInfoSuggestionContext context)
++        => (context.ParseException != null || context.Expression == null || context.Expression.IsEmpty
++                ? string.Empty
++                : context.Expression.ToString() ?? string.Empty,
++            context.ParseException != null ? 1 : 0);
++
++    static NativeProvider? From(nint context)
++    {
++        try { return GCHandle.FromIntPtr(context).Target as NativeProvider; }
++        catch { return null; }
++    }
++
++    static string NormalizePath(char* path)
++    {
++        var internalPath = AbiStrings.Read(path);
++        return internalPath.StartsWith('/') ? internalPath : "/" + internalPath;
++    }
++
++    // Callbacks from native code: nothing may escape them. A handler that throws is the
++    // host's bug, and there's nowhere to report it from here, so it is dropped.
++
++    [UnmanagedCallersOnly]
++    static void OnPublished(nint context, int id, char* path, char* unit)
++    {
++        try
++        {
++            var provider = From(context);
++            if (provider == null || provider._isDisposed) return;
++            provider.Published?.Invoke(provider,
++                new HardwareInfoProviderPublishedEventArgs(provider, NormalizePath(path), AbiStrings.Read(unit), () => provider.GetValue(id)));
++        }
++        catch { }
++    }
++
++    [UnmanagedCallersOnly]
++    static void OnRevoked(nint context, char* path)
++    {
++        try
++        {
++            var provider = From(context);
++            if (provider == null || provider._isDisposed) return;
++            provider.Revoked?.Invoke(provider, new HardwareInfoProviderRevokedEventArgs(provider, NormalizePath(path)));
++        }
++        catch { }
++    }
++
++    [UnmanagedCallersOnly]
++    static void OnStateChanged(nint context)
++    {
++        try
++        {
++            var provider = From(context);
++            if (provider == null || provider._isDisposed) return;
++            provider.StateChanged?.Invoke(provider, EventArgs.Empty);
++        }
++        catch { }
++    }
++
++    [UnmanagedCallersOnly]
++    static void OnSuggestion(nint sink, int key, char* action, char* description, char* category)
++    {
++        try
++        {
++            if (GCHandle.FromIntPtr(sink).Target is not List<HardwareInfoSuggestion> list) return;
++            list.Add(new HardwareInfoSuggestion(key, AbiStrings.Read(action), AbiStrings.Read(description),
++                category == null ? null : AbiStrings.Read(category)));
++        }
++        catch { /* a malformed suggestion (e.g. empty action) is skipped */ }
++    }
++
++    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
++    private static partial nint LoadLibraryExW(string fileName, nint file, uint flags);
++}
+diff --git a/HWKit/Plugins/ProviderAbi.cs b/HWKit/Plugins/ProviderAbi.cs
+new file mode 100644
+index 0000000..4afafa6
+--- /dev/null
++++ b/HWKit/Plugins/ProviderAbi.cs
+@@ -0,0 +1,164 @@
++using System.Runtime.InteropServices;
++
++namespace HWKit.Plugins;
++
++// The C ABI between a host and a provider plugin.
++//
++// A plugin is a Native AOT shared library (a .dll) with its own copy of the .NET runtime,
++// so no .NET object can cross between it and the host. Everything crosses as plain data:
++// ints, floats, UTF-16 strings and function pointers in the two tables below.
++//
++// The plugin exports one function:
++//
++//   int hwkit_provider_create(ProviderHostApi* host, ProviderApi* provider)
++//
++// The host fills in *host, calls it, and the plugin fills in *provider. It returns
++// ProviderAbi.Ok, or an error code. A host may call it more than once (each call makes a
++// new provider), because a Native AOT library can't be unloaded and loaded again.
++//
++// On the plugin side, ProviderExport does all of this for an ordinary IHardwareInfoProvider.
++// On the host side, NativeProvider turns the table back into an IHardwareInfoProvider.
++//
++// Rules for both sides:
++// - A string passed in (char*) is UTF-16, NUL-terminated, and only valid during the call.
++//   Copy it if you need it later. A null char* means "none".
++// - A string passed out goes into a buffer the caller supplies (char* buffer, int capacity
++//   in chars). The function returns the length it needs, including the NUL. If that is more
++//   than capacity, nothing useful was written and the caller calls again with a bigger buffer.
++// - No exception may leave a function in these tables. An exception that crosses into
++//   native code ends the process.
++// - The host callbacks may be called from any thread. The provider functions are called
++//   from whichever thread the host uses for its providers, except GetValue, which may come
++//   from any thread.
++
++/// <summary>Constants for the provider plugin ABI.</summary>
++public static class ProviderAbi
++{
++    /// <summary>
++    /// Bumped whenever either table changes shape. A host refuses a plugin built against a
++    /// different version, and <see cref="ProviderExport"/> refuses a host likewise.
++    /// </summary>
++    public const int Version = 1;
++
++    /// <summary>The name of the function every plugin exports.</summary>
++    public const string CreateEntryPoint = "hwkit_provider_create";
++
++    public const int Ok = 0;
++    public const int Error = -1;
++    public const int VersionMismatch = -2;
++
++    /// <summary>Which string <see cref="ProviderApi.GetText"/> returns.</summary>
++    public const int TextIdentifier = 0;
++    public const int TextDisplayName = 1;
++    public const int TextDescription = 2;
++    /// <summary>The message of the last error a provider function reported, or empty.</summary>
++    public const int TextLastError = 3;
++}
++
++/// <summary>What the host gives a plugin: callbacks for the provider's events.</summary>
++[StructLayout(LayoutKind.Sequential)]
++public unsafe struct ProviderHostApi
++{
++    public int AbiVersion;
++    /// <summary>sizeof(ProviderHostApi), so later versions can add members at the end.</summary>
++    public int Size;
++    /// <summary>The host's own pointer. Pass it back as the first argument of every callback.</summary>
++    public nint Context;
++
++    /// <summary>
++    /// (context, valueId, internalPath, unit). The provider has a new value. The host
++    /// reads it later with <see cref="ProviderApi.GetValue"/>(valueId). internalPath is the
++    /// path inside the provider, such as "/gpu/0/load"; the host puts "/identifier" in front.
++    /// </summary>
++    public delegate* unmanaged<nint, int, char*, char*, void> Published;
++
++    /// <summary>(context, internalPath). A value published earlier is gone.</summary>
++    public delegate* unmanaged<nint, char*, void> Revoked;
++
++    /// <summary>(context). The provider started or stopped.</summary>
++    public delegate* unmanaged<nint, void> StateChanged;
++}
++
++/// <summary>What a plugin gives the host: one HWKit provider as a table of functions.</summary>
++[StructLayout(LayoutKind.Sequential)]
++public unsafe struct ProviderApi
++{
++    public int AbiVersion;
++    /// <summary>sizeof(ProviderApi).</summary>
++    public int Size;
++    /// <summary>The plugin's own pointer. The host passes it back as the first argument.</summary>
++    public nint Context;
++
++    /// <summary>(context, which, buffer, capacity) → required length. which is ProviderAbi.Text*.</summary>
++    public delegate* unmanaged<nint, int, char*, int, int> GetText;
++
++    /// <summary>(context) → 1 if started, 0 if stopped.</summary>
++    public delegate* unmanaged<nint, int> GetStatus;
++
++    /// <summary>(context) → Ok or Error. On Error, GetText(TextLastError) says why.</summary>
++    public delegate* unmanaged<nint, int> Start;
++
++    /// <summary>(context) → Ok or Error.</summary>
++    public delegate* unmanaged<nint, int> Stop;
++
++    /// <summary>(context, valueId) → the value now, or NaN. Must be cheap: it is polled.</summary>
++    public delegate* unmanaged<nint, int, float> GetValue;
++
++    /// <summary>
++    /// (context, expression, hasParseError, sink, add) → Ok or Error.
++    /// expression is the query being edited, as text (empty when there is none).
++    /// The plugin calls add(sink, key, action, description, category) once per suggestion,
++    /// before returning; category may be null. A key identifies the suggestion to
++    /// <see cref="ApplySuggestion"/>.
++    /// </summary>
++    public delegate* unmanaged<nint, char*, int, nint, delegate* unmanaged<nint, int, char*, char*, char*, void>, int> GetSuggestions;
++
++    /// <summary>
++    /// (context, expression, hasParseError, key, buffer, capacity) → required length.
++    /// Writes the expression that results from applying the suggestion, as text.
++    /// Returns 0 (and writes nothing) when the suggestion doesn't apply.
++    /// </summary>
++    public delegate* unmanaged<nint, char*, int, int, char*, int, int> ApplySuggestion;
++
++    /// <summary>(context). The host is done with the provider; free everything.</summary>
++    public delegate* unmanaged<nint, void> Dispose;
++}
++
++/// <summary>Helpers for the string rules above, used on both sides.</summary>
++public static unsafe class AbiStrings
++{
++    /// <summary>Copies a string out to a caller's buffer. Returns the length needed, NUL included.</summary>
++    public static int CopyOut(string? value, char* buffer, int capacity)
++    {
++        value ??= string.Empty;
++        var needed = value.Length + 1;
++        if (buffer != null && capacity >= needed)
++        {
++            value.AsSpan().CopyTo(new Span<char>(buffer, capacity));
++            buffer[value.Length] = '\0';
++        }
++        return needed;
++    }
++
++    /// <summary>Reads a NUL-terminated UTF-16 string. Null reads as empty.</summary>
++    public static string Read(char* value) => value == null ? string.Empty : new string(value);
++
++    /// <summary>
++    /// Calls a function that copies a string out, growing the buffer until it fits.
++    /// Returns null if the function returns 0 or less (nothing to report).
++    /// </summary>
++    public static string? Call(Func<IntPtr, int, int> call)
++    {
++        var capacity = 256;
++        for (var attempt = 0; attempt < 8; attempt++)
++        {
++            var buffer = new char[capacity];
++            int needed;
++            fixed (char* p = buffer) needed = call((IntPtr)p, capacity);
++            if (needed <= 0) return null;
++            if (needed <= capacity) return new string(buffer, 0, needed - 1);
++            capacity = needed;
++        }
++        throw new InvalidOperationException("The provider kept asking for a bigger buffer.");
++    }
++}
+diff --git a/HWKit/Plugins/ProviderExport.cs b/HWKit/Plugins/ProviderExport.cs
+new file mode 100644
+index 0000000..9ce2388
+--- /dev/null
++++ b/HWKit/Plugins/ProviderExport.cs
+@@ -0,0 +1,298 @@
++using System.Runtime.InteropServices;
++
++namespace HWKit.Plugins;
++
++/// <summary>
++/// The plugin side of the ABI. It wraps an ordinary HWKit provider in the function table
++/// the host calls, so a plugin is written like any built-in provider: subclass
++/// <see cref="HardwareInfoProviderBase"/> (or implement <see cref="IHardwareInfoProvider"/>)
++/// and export one function that hands it to <see cref="Create"/>:
++/// <code>
++/// public static unsafe class Exports
++/// {
++///     [UnmanagedCallersOnly(EntryPoint = ProviderAbi.CreateEntryPoint)]
++///     public static int Create(ProviderHostApi* host, ProviderApi* provider)
++///         => ProviderExport.Create(host, provider, () => new MyProvider());
++/// }
++/// </code>
++/// The export has to be in the plugin's own project: Native AOT only exports
++/// [UnmanagedCallersOnly] methods from the project being published.
++/// </summary>
++public static unsafe class ProviderExport
++{
++    /// <summary>Creates the provider and fills in the function table. Never throws.</summary>
++    public static int Create(ProviderHostApi* host, ProviderApi* api, Func<IHardwareInfoProvider> factory)
++    {
++        try
++        {
++            if (host == null || api == null) return ProviderAbi.Error;
++            if (host->AbiVersion != ProviderAbi.Version || host->Size < sizeof(ProviderHostApi)) return ProviderAbi.VersionMismatch;
++            var exported = new Exported(*host, factory());
++            var handle = GCHandle.Alloc(exported);
++            *api = new ProviderApi
++            {
++                AbiVersion = ProviderAbi.Version,
++                Size = sizeof(ProviderApi),
++                Context = GCHandle.ToIntPtr(handle),
++                GetText = &GetText,
++                GetStatus = &GetStatus,
++                Start = &Start,
++                Stop = &Stop,
++                GetValue = &GetValue,
++                GetSuggestions = &GetSuggestions,
++                ApplySuggestion = &ApplySuggestion,
++                Dispose = &Dispose
++            };
++            return ProviderAbi.Ok;
++        }
++        catch
++        {
++            return ProviderAbi.Error;
++        }
++    }
++
++    /// <summary>One exported provider and the state the ABI needs around it.</summary>
++    sealed class Exported
++    {
++        readonly ProviderHostApi _host;
++        readonly object _sync = new();
++        // Value ids are indexes into _getters. A revoked path keeps its slot, so an id
++        // the host still holds never points at someone else's value.
++        readonly List<Func<float>?> _getters = [];
++        readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal);
++        // Suggestion keys are objects; the host gets an index into this list instead.
++        readonly List<object> _keys = [];
++        readonly Dictionary<object, int> _keyIds = new(ReferenceEqualityComparer.Instance);
++
++        public Exported(ProviderHostApi host, IHardwareInfoProvider provider)
++        {
++            _host = host;
++            Provider = provider;
++            provider.Published += OnPublished;
++            provider.Revoked += OnRevoked;
++            provider.StateChanged += OnStateChanged;
++        }
++
++        public IHardwareInfoProvider Provider { get; }
++        public string LastError { get; set; } = string.Empty;
++
++        public float GetValue(int id)
++        {
++            Func<float>? getter;
++            lock (_sync) getter = id >= 0 && id < _getters.Count ? _getters[id] : null;
++            return getter?.Invoke() ?? float.NaN;
++        }
++
++        public int KeyId(object key)
++        {
++            if (!_keyIds.TryGetValue(key, out var id))
++            {
++                id = _keys.Count;
++                _keys.Add(key);
++                _keyIds.Add(key, id);
++            }
++            return id;
++        }
++
++        public object? Key(int id) => id >= 0 && id < _keys.Count ? _keys[id] : null;
++
++        public void Detach()
++        {
++            Provider.Published -= OnPublished;
++            Provider.Revoked -= OnRevoked;
++            Provider.StateChanged -= OnStateChanged;
++        }
++
++        void OnPublished(object? sender, HardwareInfoProviderPublishedEventArgs e)
++        {
++            int id;
++            lock (_sync)
++            {
++                if (_ids.TryGetValue(e.InternalPath, out id))
++                {
++                    _getters[id] = e.Getter;
++                }
++                else
++                {
++                    id = _getters.Count;
++                    _getters.Add(e.Getter);
++                    _ids.Add(e.InternalPath, id);
++                }
++            }
++            try
++            {
++                fixed (char* path = e.InternalPath)
++                fixed (char* unit = e.Unit)
++                {
++                    _host.Published(_host.Context, id, path, unit);
++                }
++            }
++            catch { /* the host's callbacks don't throw; nothing to do if one did */ }
++        }
++
++        void OnRevoked(object? sender, HardwareInfoProviderRevokedEventArgs e)
++        {
++            lock (_sync)
++            {
++                if (_ids.TryGetValue(e.InternalPath, out var id)) _getters[id] = null;
++            }
++            try
++            {
++                fixed (char* path = e.InternalPath) _host.Revoked(_host.Context, path);
++            }
++            catch { }
++        }
++
++        void OnStateChanged(object? sender, EventArgs e)
++        {
++            try { _host.StateChanged(_host.Context); } catch { }
++        }
++    }
++
++    static Exported? From(nint context)
++    {
++        try { return GCHandle.FromIntPtr(context).Target as Exported; }
++        catch { return null; }
++    }
++
++    [UnmanagedCallersOnly]
++    static int GetText(nint context, int which, char* buffer, int capacity)
++    {
++        try
++        {
++            var e = From(context);
++            if (e == null) return 0;
++            var text = which switch
++            {
++                ProviderAbi.TextIdentifier => e.Provider.Identifier,
++                ProviderAbi.TextDisplayName => e.Provider.DisplayName,
++                ProviderAbi.TextDescription => e.Provider.Description,
++                ProviderAbi.TextLastError => e.LastError,
++                _ => string.Empty
++            };
++            return AbiStrings.CopyOut(text, buffer, capacity);
++        }
++        catch
++        {
++            return 0;
++        }
++    }
++
++    [UnmanagedCallersOnly]
++    static int GetStatus(nint context)
++    {
++        try { return From(context)?.Provider.Status == HardwareInfoProviderStatus.Started ? 1 : 0; }
++        catch { return 0; }
++    }
++
++    [UnmanagedCallersOnly]
++    static int Start(nint context) => Run(context, p => p.Start());
++
++    [UnmanagedCallersOnly]
++    static int Stop(nint context) => Run(context, p => p.Stop());
++
++    static int Run(nint context, Action<IHardwareInfoProvider> action)
++    {
++        var e = From(context);
++        if (e == null) return ProviderAbi.Error;
++        try
++        {
++            action(e.Provider);
++            e.LastError = string.Empty;
++            return ProviderAbi.Ok;
++        }
++        catch (Exception ex)
++        {
++            e.LastError = ex.Message;
++            return ProviderAbi.Error;
++        }
++    }
++
++    [UnmanagedCallersOnly]
++    static float GetValue(nint context, int id)
++    {
++        try { return From(context)?.GetValue(id) ?? float.NaN; }
++        catch { return float.NaN; }
++    }
++
++    [UnmanagedCallersOnly]
++    static int GetSuggestions(nint context, char* expression, int hasParseError, nint sink,
++        delegate* unmanaged<nint, int, char*, char*, char*, void> add)
++    {
++        try
++        {
++            var e = From(context);
++            if (e == null || add == null) return ProviderAbi.Error;
++            var suggestions = e.Provider.GetSuggestions(MakeContext(AbiStrings.Read(expression), hasParseError != 0));
++            foreach (var s in suggestions)
++            {
++                var key = e.KeyId(s.Key);
++                fixed (char* action = s.Action)
++                fixed (char* description = s.Description)
++                fixed (char* category = s.Category) // null stays null
++                {
++                    add(sink, key, action, description, category);
++                }
++            }
++            return ProviderAbi.Ok;
++        }
++        catch
++        {
++            return ProviderAbi.Error;
++        }
++    }
++
++    [UnmanagedCallersOnly]
++    static int ApplySuggestion(nint context, char* expression, int hasParseError, int key, char* buffer, int capacity)
++    {
++        try
++        {
++            var e = From(context);
++            var k = e?.Key(key);
++            if (e == null || k == null) return 0;
++            var result = e.Provider.ApplySuggestion(MakeContext(AbiStrings.Read(expression), hasParseError != 0), k);
++            return result == null ? 0 : AbiStrings.CopyOut(result.ToString(), buffer, capacity);
++        }
++        catch
++        {
++            return 0;
++        }
++    }
++
++    [UnmanagedCallersOnly]
++    static void Dispose(nint context)
++    {
++        try
++        {
++            var handle = GCHandle.FromIntPtr(context);
++            if (handle.Target is Exported e)
++            {
++                e.Detach();
++                try { e.Provider.Dispose(); } catch { }
++            }
++            handle.Free();
++        }
++        catch { }
++    }
++
++    /// <summary>
++    /// Rebuilds the suggestion context on this side. Only the expression and whether it
++    /// failed to parse cross the boundary: the live matches and the other providers are
++    /// objects in the host's runtime, so a plugin sees them as empty.
++    /// </summary>
++    static HardwareInfoSuggestionContext MakeContext(string expression, bool hasParseError)
++    {
++        HardwareInfoExpression? parsed = null;
++        HardwareInfoParseException? parseError = null;
++        if (hasParseError)
++        {
++            parseError = new HardwareInfoParseException("The expression has a syntax error.", default);
++        }
++        else if (!string.IsNullOrWhiteSpace(expression))
++        {
++            try { parsed = HardwareInfoExpression.Parse(expression); }
++            catch (HardwareInfoParseException ex) { parseError = ex; }
++        }
++        return new HardwareInfoSuggestionContext(parsed ?? new HardwareInfoEmptyExpression(), [], parseError, []);
++    }
++}
+diff --git a/HWKit/Plugins/README.md b/HWKit/Plugins/README.md
+new file mode 100644
+index 0000000..115033e
+--- /dev/null
++++ b/HWKit/Plugins/README.md
+@@ -0,0 +1,90 @@
++# HWKit provider plugins
++
++A provider plugin is a HWKit provider in a DLL of its own. It's written like any other
++provider and published with Native AOT, so it's a plain native DLL that carries its own copy
++of the .NET runtime. A host loads it with `NativeProvider.Load(path)` and gets back an
++ordinary `IHardwareInfoProvider`.
++
++Everything is in the `HWKit.Plugins` namespace:
++
++| | |
++|---|---|
++| `ProviderAbi.cs` | The C ABI: the two function tables, the version, and `hwkit_provider_create` |
++| `ProviderExport` | Plugin side: exposes any `IHardwareInfoProvider` through the ABI |
++| `NativeProvider` | Host side: loads a plugin DLL and wraps it as an `IHardwareInfoProvider` |
++
++## Writing a plugin
++
++1. Make a class library that references HWKit, and set it up to publish as a Native AOT
++   shared library (see `samples/SampleProvider/SampleProvider.csproj`):
++
++   ```xml
++   <RuntimeIdentifier>win-x64</RuntimeIdentifier>
++   <PublishAot>true</PublishAot>
++   <NativeLib>Shared</NativeLib>
++   <SelfContained>true</SelfContained>
++   <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
++   ```
++
++2. Write the provider as usual. Subclass `HardwareInfoProviderBase`, publish values with
++   `Publish(path, unit, getter)` and take them back with `Revoke(path)`. Override
++   `GetIdentifier()` with a short name made of letters, such as `mygpu`. Your values then
++   appear as `/mygpu/...`.
++
++3. Export the one function hosts look for. It must be in your own project, because Native
++   AOT only exports methods from the project being published:
++
++   ```csharp
++   public static unsafe class Exports
++   {
++       [UnmanagedCallersOnly(EntryPoint = ProviderAbi.CreateEntryPoint)]
++       public static int Create(ProviderHostApi* host, ProviderApi* provider)
++           => ProviderExport.Create(host, provider, () => new MyProvider());
++   }
++   ```
++
++4. Run `dotnet publish -c Release`. The plugin is the `.dll` in the `publish` folder.
++
++## Loading one
++
++```csharp
++var provider = NativeProvider.Load(@"C:\path\to\MyProvider.dll");
++collection.Providers.Add(provider);
++provider.Start();
++```
++
++`Load` only loads. It doesn't decide which files are safe to load. A plugin runs with the
++host's rights, so a host that runs elevated should check where a file came from first.
++Espmon does this for its service (see below).
++
++The DLL's own dependencies are searched for only next to it and in System32, never in the
++current directory or on PATH. A Native AOT library can't be unloaded, so the DLL stays
++loaded until the process ends. `Dispose` frees the provider, not the DLL. Loading the same
++file again reuses the loaded DLL and makes a new provider.
++
++## Things to know
++
++- **Don't let exceptions escape.** `ProviderExport` catches everything at the boundary, so a
++  provider that throws in `Start` just reports an error. But a crash in the plugin, for
++  example on a thread it started, takes the host process down with it.
++- **Getters must be cheap.** Hosts poll values, often many times a second.
++- **Suggestions see less.** The query editor's suggestions get the expression being edited,
++  and whether it failed to parse. `HardwareInfoSuggestionContext.Matches` and `.Providers`
++  are empty in a plugin, because those are live objects in the host's runtime.
++- **Versioning.** `ProviderAbi.Version` must match between the plugin and the host, or
++  `Load` refuses the plugin.
++- **One file.** Ship the plugin as a single DLL if you can. Hosts may copy only that file.
++  Espmon does.
++
++## In Espmon
++
++In Espmon, open **Providers**, click **Add provider** and pick the DLL. Windows asks for
++administrator permission. Espmon.Elevation then copies the DLL into the `providers` folder
++of the install folder, locks that folder so only administrators can change it, and asks the
++service to load the DLL. The service checks the folder's and the file's owner and
++permissions again every time it loads a plugin, because it runs as SYSTEM.
++
++The trash icon removes a plugin. The service deletes the file the next time it starts. To
++replace a plugin with a new build, remove it, restart the Espmon service, then add the new
++one. Built-in providers can be switched off but not removed. Espmon also requires a plugin's
++identifier to contain no dots.
+diff --git a/HWKit/README.md b/HWKit/README.md
+index db4ff51..4ba1a96 100644
+--- a/HWKit/README.md
++++ b/HWKit/README.md
+@@ -4,6 +4,8 @@
+ 
+ This code provides a query system and a series of values published at paths for various providers like /dxgi/framerate or /coretemp/cpu/0/core/0/temperature
+ 
++Providers can also come from plugin DLLs built with Native AOT. See [Plugins/README.md](Plugins/README.md).
++
+ 
+ # Hardware Monitor Query Language — Reference
+ 
+diff --git a/Installer/Program.cs b/Installer/Program.cs
+index 71e2120..063500f 100644
+--- a/Installer/Program.cs
++++ b/Installer/Program.cs
+@@ -33,6 +33,8 @@ internal static unsafe partial class Program
+     // The service keeps screens, devices and providers.json here, under the install root.
+     // Reinstalling over an existing install keeps this folder.
+     private const string DataFolderName = "data";
++    // Provider plugins added from the app (see Espmon.Service ProviderPlugins). Kept like data.
++    private const string ProvidersFolderName = "providers";
+     // -----------------------------------------------------------------------
+ 
+     // Set when the installer deletes and/or recreates the service during this run. A
+@@ -919,12 +921,13 @@ internal static unsafe partial class Program
+         {
+             try
+             {
+-                // Everything goes except the data folder, so reinstalling or upgrading keeps the
+-                // user's screens and devices. Clear read-only/hidden attributes first
+-                // (Directory.Delete throws on them).
++                // Everything goes except the data and providers folders, so reinstalling or upgrading
++                // keeps the user's screens, devices and plugins. Clear read-only/hidden attributes
++                // first (Directory.Delete throws on them).
+                 foreach (string dir in Directory.GetDirectories(root))
+                 {
+                     if (string.Equals(Path.GetFileName(dir), DataFolderName, StringComparison.OrdinalIgnoreCase)) continue;
++                    if (string.Equals(Path.GetFileName(dir), ProvidersFolderName, StringComparison.OrdinalIgnoreCase)) continue;
+                     foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                     {
+                         try { File.SetAttributes(file, FileAttributes.Normal); } catch { /* best effort */ }
+diff --git a/samples/SampleProvider/SampleProvider.cs b/samples/SampleProvider/SampleProvider.cs
+new file mode 100644
+index 0000000..84580c3
+--- /dev/null
++++ b/samples/SampleProvider/SampleProvider.cs
+@@ -0,0 +1,58 @@
++using HWKit;
++using HWKit.Plugins;
++
++using System.Diagnostics;
++using System.Runtime.InteropServices;
++
++namespace SampleProvider;
++
++/// <summary>
++/// A minimal HWKit provider plugin, as Espmon loads them. It publishes two values:
++///   /sample/uptime   seconds since the provider started
++///   /sample/wave     a sine wave between 0 and 100, for testing screens
++/// </summary>
++sealed class SampleProvider : HardwareInfoProviderBase
++{
++    Stopwatch? _clock;
++
++    protected override string GetIdentifier() => "sample";
++    protected override string GetDisplayName() => "Sample plugin";
++    protected override string GetDescription() => "An example provider loaded from a plugin DLL. Publishes an uptime counter and a test wave.";
++    protected override HardwareInfoProviderStatus GetState() => _clock != null ? HardwareInfoProviderStatus.Started : HardwareInfoProviderStatus.Stopped;
++
++    protected override void OnStart()
++    {
++        var clock = _clock = Stopwatch.StartNew();
++        Publish("/uptime", "sec", () => (float)clock.Elapsed.TotalSeconds);
++        Publish("/wave", "%", () => (float)(50 + 50 * Math.Sin(clock.Elapsed.TotalSeconds / 5)));
++    }
++
++    protected override void OnStop()
++    {
++        Revoke("/uptime");
++        Revoke("/wave");
++        _clock = null;
++    }
++
++    static readonly object _waveKey = new();
++
++    public override HardwareInfoSuggestion[] GetSuggestions(HardwareInfoSuggestionContext context)
++    {
++        if ((context.Expression == null || context.Expression.IsEmpty) && context.ParseException == null)
++        {
++            return [new HardwareInfoSuggestion(_waveKey, "Test wave", "A value that moves between 0 and 100", null)];
++        }
++        return [];
++    }
++
++    public override HardwareInfoExpression? ApplySuggestion(HardwareInfoSuggestionContext context, object key)
++        => key == _waveKey ? HardwareInfoExpression.Parse("/sample/wave") : null;
++}
++
++/// <summary>The one function a host looks for in the DLL.</summary>
++public static unsafe class Exports
++{
++    [UnmanagedCallersOnly(EntryPoint = ProviderAbi.CreateEntryPoint)]
++    public static int Create(ProviderHostApi* host, ProviderApi* provider)
++        => ProviderExport.Create(host, provider, () => new SampleProvider());
++}
+diff --git a/samples/SampleProvider/SampleProvider.csproj b/samples/SampleProvider/SampleProvider.csproj
+new file mode 100644
+index 0000000..8a3997f
+--- /dev/null
++++ b/samples/SampleProvider/SampleProvider.csproj
+@@ -0,0 +1,26 @@
++<Project Sdk="Microsoft.NET.Sdk">
++
++  <!-- An example Espmon provider plugin. Publish it to get the DLL Espmon loads:
++         dotnet publish -c Release -r win-x64
++       The plugin is bin\Release\net10.0\win-x64\publish\SampleProvider.dll.
++       In Espmon, open Providers, click Add provider and pick that file. -->
++  <PropertyGroup>
++    <TargetFramework>net10.0</TargetFramework>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <Nullable>enable</Nullable>
++    <Platforms>x64</Platforms>
++    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
++    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
++    <!-- A Native AOT shared library: a plain native DLL with its own runtime inside. -->
++    <OutputType>Library</OutputType>
++    <PublishAot>true</PublishAot>
++    <NativeLib>Shared</NativeLib>
++    <SelfContained>true</SelfContained>
++    <InvariantGlobalization>true</InvariantGlobalization>
++  </PropertyGroup>
++
++  <ItemGroup>
++    <!-- HWKit has everything a plugin needs (HWKit.Plugins). Outside this repo, use the HWKit package. -->
++    <ProjectReference Include="..\..\HWKit\HWKit.csproj" />
++  </ItemGroup>
++</Project>

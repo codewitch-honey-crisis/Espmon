@@ -4,6 +4,8 @@
 
 This code provides a query system and a series of values published at paths for various providers like /dxgi/framerate or /coretemp/cpu/0/core/0/temperature
 
+Providers can also come from plugin DLLs built with Native AOT. See [Plugins/README.md](Plugins/README.md).
+
 
 # Hardware Monitor Query Language — Reference
 

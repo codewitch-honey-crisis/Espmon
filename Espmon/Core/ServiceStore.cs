@@ -28,6 +28,7 @@ public sealed class ServiceStore
         client.SessionChanged += OnSessionChanged;
         client.SessionRemoved += OnSessionRemoved;
         client.ProviderChanged += OnProviderChanged;
+        client.ProviderRemoved += OnProviderRemoved;
         client.LockChanged += OnLockChanged;
     }
 
@@ -235,10 +236,27 @@ public sealed class ServiceStore
         Sessions.Insert(index, entry);
     }
 
+    public ProviderEntry? FindProvider(string identifier)
+        => Providers.FirstOrDefault(p => p.Identifier.Equals(identifier, StringComparison.OrdinalIgnoreCase));
+
     void OnProviderChanged(ProviderInfo info)
     {
-        var entry = Providers.FirstOrDefault(p => p.Identifier.Equals(info.Identifier, StringComparison.OrdinalIgnoreCase));
-        entry?.Update(info);
+        var entry = FindProvider(info.Identifier);
+        if (entry != null)
+        {
+            entry.Update(info);
+            return;
+        }
+        // A provider was added (a plugin, from any Espmon window).
+        entry = new ProviderEntry(this, info);
+        Providers.Add(entry);
+        _ = entry.RefreshPathsAsync();
+    }
+
+    void OnProviderRemoved(string identifier)
+    {
+        var entry = FindProvider(identifier);
+        if (entry != null) Providers.Remove(entry);
     }
 
     void OnLockChanged(LockInfo info)

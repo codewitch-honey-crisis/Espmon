@@ -53,4 +53,9 @@
   <Project Path="Uninstall/Uninstall.csproj">
     <Platform Project="x64" />
   </Project>
+  <Folder Name="/samples/">
+    <Project Path="samples/SampleProvider/SampleProvider.csproj">
+      <Platform Project="x64" />
+    </Project>
+  </Folder>
 </Solution>

@@ -135,15 +135,33 @@ sealed class RequestHandler
 
                 // ---- providers
                 case CmdProviderList:
-                    return One(cmd, id, new ProviderListResponse
+                    // Chunked now that plugins can make the list longer than one frame holds.
+                    return Chunk(cmd, id, _port.Providers, 16, items => new ProviderListResponse
                     {
                         Status = ServiceFrame.Ok,
-                        Providers = _port.Providers.Take(16).Select(ProtocolMapper.ToInfo).ToArray()
+                        Providers = items.Select(ProtocolMapper.ToInfo).ToArray()
                     });
                 case CmdProviderSetStarted:
                     {
                         var req = ServiceFrame.Decode<ProviderSetStartedRequest>(payload);
                         var provider = _port.SetProviderStarted(req.Identifier, req.IsStarted, req.ExpectedRevision);
+                        return One(cmd, id, new ProviderResponse { Status = ServiceFrame.Ok, Provider = ProtocolMapper.ToInfo(provider) });
+                    }
+                case CmdProviderAdd:
+                    {
+                        // A plugin runs inside this service, as SYSTEM. Only Espmon.Elevation, running
+                        // elevated after a UAC prompt, may add one.
+                        if (!client.IsElevatedAdministrator())
+                        {
+                            throw new ServiceException(ServiceResult.ResultInvalid, "Adding a provider needs administrator permission.");
+                        }
+                        var provider = _port.AddPluginProvider(ServiceFrame.Decode<ProviderAddRequest>(payload).FileName);
+                        return One(cmd, id, new ProviderResponse { Status = ServiceFrame.Ok, Provider = ProtocolMapper.ToInfo(provider) });
+                    }
+                case CmdProviderRemove:
+                    {
+                        var req = ServiceFrame.Decode<ProviderRemoveRequest>(payload);
+                        var provider = _port.RemoveProvider(req.Identifier, req.ExpectedRevision);
                         return One(cmd, id, new ProviderResponse { Status = ServiceFrame.Ok, Provider = ProtocolMapper.ToInfo(provider) });
                     }
 
@@ -458,6 +476,7 @@ sealed class RequestHandler
                 CmdScreenRename or CmdDeviceRename => ServiceFrame.Decode<RenameRequest>(payload).Name,
                 CmdScreenDelete or CmdDeviceDelete => ServiceFrame.Decode<DeleteRequest>(payload).Name,
                 CmdProviderSetStarted => ServiceFrame.Decode<ProviderSetStartedRequest>(payload).Identifier,
+                CmdProviderRemove => ServiceFrame.Decode<ProviderRemoveRequest>(payload).Identifier,
                 _ => null
             };
             switch (cmd)
@@ -466,7 +485,7 @@ sealed class RequestHandler
                     return ServiceFrame.Encode(cmd, id, false, new ScreenResponse { Status = status, Screen = ProtocolMapper.ToInfo(screen) });
                 case CmdDeviceUpdate or CmdDeviceRename or CmdDeviceDelete when _port.FindDevice(name!) is { } device:
                     return ServiceFrame.Encode(cmd, id, false, new DeviceResponse { Status = status, Device = ProtocolMapper.ToInfo(device) });
-                case CmdProviderSetStarted:
+                case CmdProviderSetStarted or CmdProviderRemove:
                     return ServiceFrame.Encode(cmd, id, false, new ProviderResponse { Status = status, Provider = ProtocolMapper.ToInfo(_port.GetProvider(name!)) });
             }
         }

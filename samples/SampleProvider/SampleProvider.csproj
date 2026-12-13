@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- An example Espmon provider plugin. Publish it to get the DLL Espmon loads:
+         dotnet publish -c Release -r win-x64
+       The plugin is bin\Release\net10.0\win-x64\publish\SampleProvider.dll.
+       In Espmon, open Providers, click Add provider and pick that file. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <!-- A Native AOT shared library: a plain native DLL with its own runtime inside. -->
+    <OutputType>Library</OutputType>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- HWKit has everything a plugin needs (HWKit.Plugins). Outside this repo, use the HWKit package. -->
+    <ProjectReference Include="..\..\HWKit\HWKit.csproj" />
+  </ItemGroup>
+</Project>

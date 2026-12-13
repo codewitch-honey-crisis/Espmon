@@ -16,6 +16,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Espmon.Elevation.Interface\Espmon.Elevation.Interface.csproj" />
+    <!-- To hand an added provider plugin to the service over its pipe. -->
+    <ProjectReference Include="..\Espmon.Service.Client\Espmon.Service.Client.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />

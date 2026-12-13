@@ -492,4 +492,44 @@ public sealed partial class MainWindow : Window
     {
         if (((Button)sender).DataContext is SessionEntry entry) await ViewModel.DeleteDeviceAsync(entry);
     }
+
+    // ---- providers --------------------------------------------------------------
+
+    private async void providerAddButton_Click(object sender, RoutedEventArgs e)
+    {
+        var openPicker = new FileOpenPicker(AppWindow.Id) { SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
+        openPicker.FileTypeFilter.Add(".dll");
+        var result = await openPicker.PickSingleFileAsync();
+        if (result == null) return;
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Add this provider?",
+            Content = $"{System.IO.Path.GetFileName(result.Path)} will run inside the Espmon service, which has full control of this PC. " +
+                      "Only add providers from someone you trust.\n\nWindows will ask for administrator permission.",
+            PrimaryButtonText = "Add",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        await ViewModel.AddProviderAsync(result.Path);
+    }
+
+    private async void providerDeleteButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (((Button)sender).DataContext is not ProviderEntry entry) return;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = $"Remove {entry.Name}?",
+            Content = "Its values stop right away, so screens that use them will show nothing. " +
+                      "Adding it back later needs administrator permission.",
+            PrimaryButtonText = "Remove",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        await ViewModel.RemoveProviderAsync(entry);
+    }
 }

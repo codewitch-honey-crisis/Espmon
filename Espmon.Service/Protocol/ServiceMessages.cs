@@ -35,6 +35,8 @@ public partial struct ProviderInfo : IServiceMessage<ProviderInfo> { }
 public partial struct ProviderListResponse : IServiceMessage<ProviderListResponse> { }
 public partial struct ProviderSetStartedRequest : IServiceMessage<ProviderSetStartedRequest> { }
 public partial struct ProviderResponse : IServiceMessage<ProviderResponse> { }
+public partial struct ProviderAddRequest : IServiceMessage<ProviderAddRequest> { }
+public partial struct ProviderRemoveRequest : IServiceMessage<ProviderRemoveRequest> { }
 public partial struct ScreenSummary : IServiceMessage<ScreenSummary> { }
 public partial struct ScreenListResponse : IServiceMessage<ScreenListResponse> { }
 public partial struct ScreenInfo : IServiceMessage<ScreenInfo> { }

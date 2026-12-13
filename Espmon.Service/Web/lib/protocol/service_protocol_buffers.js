@@ -25,10 +25,12 @@ export const LOCK_KEY_SIZE = 130;
 export const LOCK_INFO_SIZE = 200;
 export const LOCK_RESPONSE_SIZE = 459;
 export const LOCK_LIST_RESPONSE_SIZE = 13063;
-export const PROVIDER_INFO_SIZE = 717;
-export const PROVIDER_LIST_RESPONSE_SIZE = 11735;
+export const PROVIDER_INFO_SIZE = 718;
+export const PROVIDER_LIST_RESPONSE_SIZE = 11751;
 export const PROVIDER_SET_STARTED_REQUEST_SIZE = 74;
-export const PROVIDER_RESPONSE_SIZE = 976;
+export const PROVIDER_RESPONSE_SIZE = 977;
+export const PROVIDER_ADD_REQUEST_SIZE = 262;
+export const PROVIDER_REMOVE_REQUEST_SIZE = 73;
 export const SCREEN_SUMMARY_SIZE = 137;
 export const SCREEN_LIST_RESPONSE_SIZE = 9031;
 export const SCREEN_INFO_SIZE = 16523;
@@ -65,7 +67,7 @@ export const WEB_PAIRING_RESPONSE_SIZE = 924;
 export const FIRMWARE_BOARD_SIZE = 194;
 export const FIRMWARE_LIST_RESPONSE_SIZE = 6471;
 
-export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141 });
+export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, CmdProviderAdd: 35, CmdProviderRemove: 36, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141, EventProviderRemoved: 142 });
 export const ServiceResult = Object.freeze({ ResultOk: 0, ResultError: 1, ResultNotFound: 2, ResultConflict: 3, ResultAlreadyExists: 4, ResultInvalid: 5, ResultUnavailable: 6, ResultUnknownCommand: 7, ResultLocked: 8 });
 export const LockKind = Object.freeze({ LockScreen: 0, LockDevice: 1 });
 export const SessionStatus = Object.freeze({ Closed: 0, Connecting: 1, Resetting: 2, Negotiating: 3, Busy: 4, ReadyForData: 5, NeedScreen: 6, RequiresFlash: 7, Flashing: 8 });
@@ -1397,6 +1399,9 @@ export function providerInfoRead(u8, offset = 0, outBytesRead = null) {
   if (off + 8 > u8.byteLength) return null;
   result.revision = dv.getBigUint64(off, true);
   off += 8;
+  if (off + 1 > u8.byteLength) return null;
+  result.isRemovable = (u8[off]) !== 0;
+  off += 1;
   if (outBytesRead) outBytesRead[0] = off - offset;
   return result;
 }
@@ -1435,6 +1440,9 @@ export function providerInfoWrite(obj, u8, offset = 0) {
   if (off + 8 > u8.byteLength) return -1;
   dv.setBigUint64(off, BigInt(obj.revision), true);
   off += 8;
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = (obj.isRemovable ? 1 : 0) & 0xFF;
+  off += 1;
   return off - offset;
 }
 
@@ -1445,6 +1453,7 @@ export function providerInfoSize(obj) {
   size += 2 + utf8Bounded(obj.description, 512);
   size += 1;
   size += 8;
+  size += 1;
   return size;
 }
 
@@ -1612,6 +1621,89 @@ export function providerResponseSize(obj) {
   let size = 0;
   size += statusSize(obj.status);
   size += providerInfoSize(obj.provider);
+  return size;
+}
+
+export function providerAddRequestRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  { // string fileName
+    if (off + 2 > u8.byteLength) return null;
+    const len = dv.getUint16(off, true);
+    off += 2;
+    if (len > 260 || off + len > u8.byteLength) return null;
+    result.fileName = decodeUtf8(u8, off, len);
+    off += len;
+  }
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function providerAddRequestWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  { // string fileName
+    const enc = encodeUtf8Bounded(obj.fileName, 260);
+    if (off + 2 + enc.length > u8.byteLength) return -1;
+    dv.setUint16(off, enc.length, true);
+    off += 2;
+    u8.set(enc, off);
+    off += enc.length;
+  }
+  return off - offset;
+}
+
+export function providerAddRequestSize(obj) {
+  let size = 0;
+  size += 2 + utf8Bounded(obj.fileName, 260);
+  return size;
+}
+
+export function providerRemoveRequestRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  { // string identifier
+    if (off + 1 > u8.byteLength) return null;
+    const len = u8[off];
+    off += 1;
+    if (len > 64 || off + len > u8.byteLength) return null;
+    result.identifier = decodeUtf8(u8, off, len);
+    off += len;
+  }
+  if (off + 8 > u8.byteLength) return null;
+  result.expectedRevision = dv.getBigUint64(off, true);
+  off += 8;
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function providerRemoveRequestWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  { // string identifier
+    const enc = encodeUtf8Bounded(obj.identifier, 64);
+    if (off + 1 + enc.length > u8.byteLength) return -1;
+    u8[off] = enc.length & 0xFF;
+    off += 1;
+    u8.set(enc, off);
+    off += enc.length;
+  }
+  if (off + 8 > u8.byteLength) return -1;
+  dv.setBigUint64(off, BigInt(obj.expectedRevision), true);
+  off += 8;
+  return off - offset;
+}
+
+export function providerRemoveRequestSize(obj) {
+  let size = 0;
+  size += 1 + utf8Bounded(obj.identifier, 64);
+  size += 8;
   return size;
 }
 

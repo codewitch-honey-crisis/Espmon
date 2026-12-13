@@ -43,6 +43,17 @@
 //   deliberate overwrites. Successful changes are broadcast to every
 //   subscribed client, including the one that made the change.
 //
+//   A provider added with CmdProviderAdd is announced with EventProviderChanged,
+//   like any other change to a provider.
+//
+// PROVIDER PLUGINS
+//   Besides the providers built into the service, a provider can be a Native AOT
+//   DLL in the "providers" folder of the install folder. The service runs as
+//   SYSTEM, so adding one is for administrators: Espmon.Elevation copies the DLL
+//   in and then sends CmdProviderAdd itself, and the service refuses it from any
+//   connection whose client isn't an elevated administrator. Removing one is open
+//   to everyone, like every other edit. Built-in providers can't be removed.
+//
 //   A device's screen_index is runtime state (it changes whenever someone
 //   presses the button on the device), so it does not bump the device
 //   revision and is not checked for conflicts.
@@ -51,7 +62,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define SERVICE_PROTOCOL_VERSION 5 // bump on any protocol change; clients must match exactly
+#define SERVICE_PROTOCOL_VERSION 6 // bump on any protocol change; clients must match exactly
 
 enum frame_flags {
     FrameFlagNone = 0,
@@ -63,7 +74,7 @@ typedef enum {
     CmdHello = 1,              // hello_request_t            -> hello_response_t
     CmdSubscribe,              // subscribe_request_t        -> empty_response_t
     CmdHardwareEvaluate,       // hardware_evaluate_request_t-> hardware_evaluate_response_t (chunked)
-    CmdProviderList,           // empty_request_t            -> provider_list_response_t
+    CmdProviderList,           // empty_request_t            -> provider_list_response_t (chunked)
     CmdProviderSetStarted,     // provider_set_started_request_t -> provider_response_t
     CmdScreenList,             // empty_request_t            -> screen_list_response_t (chunked)
     CmdScreenGet,              // name_key_t                 -> screen_response_t
@@ -94,6 +105,8 @@ typedef enum {
     CmdSettingsSet,            // settings_t                 -> settings_response_t
     CmdWebPairingGet,          // empty_request_t            -> web_pairing_response_t
     CmdWebForgetBrowsers,      // empty_request_t            -> web_pairing_response_t (unpairs every browser, new code)
+    CmdProviderAdd,            // provider_add_request_t     -> provider_response_t (elevated administrators only; see PROVIDER PLUGINS)
+    CmdProviderRemove,         // provider_remove_request_t  -> provider_response_t (plugins only)
 
     // events (service -> client, request_id 0)
     EventSessionChanged = 128, // session_info_t       (group: EventsSessions)
@@ -109,7 +122,8 @@ typedef enum {
     EventProviderChanged,      // provider_info_t      (group: EventsProviders)
     EventLockChanged,          // lock_info_t          (group: EventsLocks)
     EventSettingsChanged,      // settings_t           (group: EventsSettings)
-    EventWebPairingChanged     // web_pairing_t        (group: EventsSettings)
+    EventWebPairingChanged,    // web_pairing_t        (group: EventsSettings)
+    EventProviderRemoved       // name_key_t (the identifier) (group: EventsProviders)
 } service_command_t;
 
 // bit flags for subscribe_request_t.events
@@ -321,6 +335,7 @@ typedef struct {
     char description[512];
     bool is_started;
     uint64_t revision;
+    bool is_removable;        // a plugin; built-in providers can only be switched off
 } provider_info_t;
 
 typedef struct {
@@ -339,6 +354,15 @@ typedef struct {
     status_t status;
     provider_info_t provider;
 } provider_response_t;
+
+typedef struct {
+    char file_name[260];      // a DLL already in the providers folder, e.g. "MyProvider.dll"
+} provider_add_request_t;
+
+typedef struct {
+    char identifier[64];
+    uint64_t expected_revision;
+} provider_remove_request_t;
 
 // ---- screens (definitions travel as the same JSON as *.screen.json) ------
 

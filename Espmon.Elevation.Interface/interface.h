@@ -11,7 +11,12 @@ enum ElevatedCommand
     // Runs a downloaded Installer.exe (an update) elevated. The helper copies it
     // somewhere only administrators can write, checks its SHA-256, starts it and
     // answers right away without waiting for it to finish.
-    RunInstaller
+    RunInstaller,
+    // Adds a provider plugin. The helper copies the DLL into the providers folder of
+    // the install folder (which only administrators can change), then asks the
+    // service to load it over the service pipe. The service only takes that request
+    // from an elevated administrator, which the helper is.
+    AddProvider
 };
 struct InstalledCheck {
     // returns Success if installed, otherwise not
@@ -39,6 +44,10 @@ struct StopRequest {
 };
 struct ShutdownRequest {
 
+};
+struct AddProviderRequest {
+    // Full path of the plugin DLL the user picked.
+    wchar_t Path[1024];
 };
 struct RunInstallerRequest {
     // Full path of the downloaded Installer.exe.

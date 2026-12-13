@@ -33,6 +33,8 @@ internal static unsafe partial class Program
     // The service keeps screens, devices and providers.json here, under the install root.
     // Reinstalling over an existing install keeps this folder.
     private const string DataFolderName = "data";
+    // Provider plugins added from the app (see Espmon.Service ProviderPlugins). Kept like data.
+    private const string ProvidersFolderName = "providers";
     // -----------------------------------------------------------------------
 
     // Set when the installer deletes and/or recreates the service during this run. A
@@ -919,12 +921,13 @@ internal static unsafe partial class Program
         {
             try
             {
-                // Everything goes except the data folder, so reinstalling or upgrading keeps the
-                // user's screens and devices. Clear read-only/hidden attributes first
-                // (Directory.Delete throws on them).
+                // Everything goes except the data and providers folders, so reinstalling or upgrading
+                // keeps the user's screens, devices and plugins. Clear read-only/hidden attributes
+                // first (Directory.Delete throws on them).
                 foreach (string dir in Directory.GetDirectories(root))
                 {
                     if (string.Equals(Path.GetFileName(dir), DataFolderName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(Path.GetFileName(dir), ProvidersFolderName, StringComparison.OrdinalIgnoreCase)) continue;
                     foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
                     {
                         try { File.SetAttributes(file, FileAttributes.Normal); } catch { /* best effort */ }

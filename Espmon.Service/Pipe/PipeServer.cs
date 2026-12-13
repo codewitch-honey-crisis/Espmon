@@ -165,6 +165,8 @@ sealed class PipeServer
             Broadcast(ServiceEvents.EventsDevices, ServiceCommand.EventDeviceRemoved, () => new NameKey { Name = name });
         _port.ProviderChanged += provider =>
             Broadcast(ServiceEvents.EventsProviders, ServiceCommand.EventProviderChanged, () => ProtocolMapper.ToInfo(provider));
+        _port.ProviderRemoved += identifier =>
+            Broadcast(ServiceEvents.EventsProviders, ServiceCommand.EventProviderRemoved, () => new NameKey { Name = identifier });
         _locks.Changed += info =>
             Broadcast(ServiceEvents.EventsLocks, ServiceCommand.EventLockChanged, () => info);
         // These two can be raised off the controller thread (the web server pairs

@@ -652,6 +652,56 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public Visibility ProviderPanelVisibility => _selectedProvider != null ? Visibility.Visible : Visibility.Collapsed;
 
+    string _providersMessage = string.Empty;
+    bool _addingProvider;
+
+    public string ProvidersMessage { get => _providersMessage; private set { _providersMessage = value; Notify(); } }
+
+    /// <summary>False while a provider is being added (the UAC prompt may be up).</summary>
+    public bool CanAddProvider => _store != null && !_addingProvider;
+
+    /// <summary>
+    /// Adds a provider plugin through Espmon.Elevation, which asks for administrator
+    /// permission. The new provider arrives as a ProviderChanged event and is selected.
+    /// </summary>
+    public async Task AddProviderAsync(string dllPath)
+    {
+        if (_store == null || _addingProvider) return;
+        _addingProvider = true;
+        Notify(nameof(CanAddProvider));
+        var before = _store.Providers.Select(p => p.Identifier).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            ProvidersMessage = string.Empty;
+            await Elevator.AddProviderAsync(dllPath);
+            // The event may land just after the answer; give it a moment, then select the newcomer.
+            for (var i = 0; i < 20 && _store.Providers.All(p => before.Contains(p.Identifier)); i++) await Task.Delay(50);
+            var added = _store.Providers.FirstOrDefault(p => !before.Contains(p.Identifier));
+            if (added != null) SelectedProviderEntry = added;
+        }
+        catch (OperationCanceledException)
+        {
+            // The user said no to the UAC prompt.
+        }
+        catch (Exception ex)
+        {
+            ProvidersMessage = $"Could not add the provider. {ex.Message}";
+        }
+        finally
+        {
+            _addingProvider = false;
+            Notify(nameof(CanAddProvider));
+        }
+    }
+
+    /// <summary>Removes a plugin provider. Built-in providers have no trash icon, and the service refuses them.</summary>
+    public async Task RemoveProviderAsync(ProviderEntry entry)
+    {
+        if (_store == null || !entry.IsRemovable) return;
+        if (entry == _selectedProvider) SelectedProviderEntry = null;
+        await Run(() => _store.Client.RemoveProviderAsync(entry.Identifier, 0), m => ProvidersMessage = m);
+    }
+
     // ---- settings -----------------------------------------------------------------
     // Kept by the service; these mirror it and change it.
 

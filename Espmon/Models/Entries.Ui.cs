@@ -13,6 +13,12 @@ public sealed partial class ScreenListEntry
     public string LockToolTip => LockOwner == null ? string.Empty : $"Being edited in another Espmon window ({LockOwner})";
 }
 
+public sealed partial class ProviderEntry
+{
+    /// <summary>Plugins get a trash icon; built-in providers don't.</summary>
+    public Visibility DeleteVisibility => IsRemovable ? Visibility.Visible : Visibility.Collapsed;
+}
+
 public sealed partial class SessionEntry
 {
     public Color TextColor => IsOpen ? Colors.White : Colors.LightGray;
