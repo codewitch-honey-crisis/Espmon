@@ -54,11 +54,13 @@ Several copies of the application can be open at once, for example on two user a
 
 Open `Espmon.slnx` in Visual Studio, right click on the Installer project, and click Publish to create a distribution (Installer.exe in the solution folder). See [Developer notes](#developer-notes) for details.
 
-![Espmon 4 Application](espmon4app.jpg)
-![Espmon 4 Application (Device screen)](espmon4app2.jpg)
-![Espmon 4 Firmware](espmon4.jpg)
+![Espmon 4 Application](espmon_app.jpg)
+![Espmon 4 Application (Device screen)](espmon_app2.jpg)
+![Espmon 4 Firmware](espmon.jpg)
 
 # Web access (phones and other PCs)
+
+![Espmon 4 Phone Interface](espmon_phone.jpg)
 
 The Espmon service also serves a web page, so you can look at your screens and switch what your devices show from a phone, a tablet or another PC on your home network. The application doesn't need to be running.
 
