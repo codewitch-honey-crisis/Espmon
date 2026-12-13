@@ -7,7 +7,11 @@ enum ElevatedCommand
     StartService,
     StopService,
     StartedCheck,
-    Shutdown
+    Shutdown,
+    // Runs a downloaded Installer.exe (an update) elevated. The helper copies it
+    // somewhere only administrators can write, checks its SHA-256, starts it and
+    // answers right away without waiting for it to finish.
+    RunInstaller
 };
 struct InstalledCheck {
     // returns Success if installed, otherwise not
@@ -35,4 +39,11 @@ struct StopRequest {
 };
 struct ShutdownRequest {
 
+};
+struct RunInstallerRequest {
+    // Full path of the downloaded Installer.exe.
+    wchar_t Path[1024];
+    // SHA-256 of that file as 64 hex digits. The helper refuses to run the file
+    // unless its own copy hashes to this.
+    wchar_t Sha256[72];
 };

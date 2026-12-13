@@ -19,7 +19,7 @@ The application allows you to flash the devices straight from the application.
 
 The monitoring runs in the Espmon service, which starts with Windows, so your devices show data as soon as Windows boots, whether or not anyone runs the application. The application is how you edit screens, set up devices and flash them. It talks to the service, and needs the service running: if it isn't, the application tells you and offers to start it (this asks for administrator rights).
 
-To install, run Installer.exe and pick a folder. It installs the application and the service, sets the service to start automatically and starts it, and can create shortcuts. If you're upgrading from a version that kept your screens and devices in your user profile, the installer offers to copy them over. To remove Espmon, run Uninstall.exe from the install folder. It removes the service, the application, your screens and devices, and the shortcuts, so export any screens you want to keep first.
+To install, run Installer.exe and pick a folder. Tick **Launch Espmon after install** to have it open when the install finishes (it starts as you, not as administrator). It installs the application and the service, sets the service to start automatically and starts it, and can create shortcuts. If you're upgrading from a version that kept your screens and devices in your user profile, the installer offers to copy them over. To remove Espmon, run Uninstall.exe from the install folder. It removes the service, the application, your screens and devices, and the shortcuts, so export any screens you want to keep first.
 
 Your screens and devices live in the `data` folder inside the install folder. Reinstalling or upgrading keeps that folder.
 
@@ -110,6 +110,12 @@ A browser can look at screens and devices and switch which screen a device shows
 - **Enable devices**: when unchecked, Espmon releases every serial port so other tools (a serial monitor, a flasher) can use them, and opens none until you check it again. A device being flashed is left alone until the flash finishes.
 
 The service keeps both settings, so they apply whether or not the application is running.
+
+#### Updates
+
+While it's open, the application checks this repository's [releases](https://github.com/codewitch-honey-crisis/Espmon/releases) for a later version: a few seconds after it starts, then every 12 hours. Versions compare as numbers (5.20.1 is later than 5.5.1); drafts and pre-releases are skipped. When there is one, the gear on **Settings** gets a red dot and **Update to version x.y.z** appears next to the version number. Clicking it downloads that release's `Installer.exe`, checks it against the SHA-256 GitHub publishes for it, and runs it with administrator permission (through Espmon.Elevation, which copies it to a folder only administrators can write to and checks it again first). Espmon then closes so the installer can replace its files. The installer starts with the current install folder filled in and **Launch Espmon after install** ticked, so Espmon comes back when it's done.
+
+The check uses GitHub's public API without an account, well under its limit of 60 requests an hour, and repeats GitHub's ETag so unchanged answers don't count against it. Nothing is sent except the request itself.
 
 ### Network and security
 

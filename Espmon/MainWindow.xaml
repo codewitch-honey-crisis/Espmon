@@ -278,9 +278,21 @@
                                 IsEnabled="{x:Bind ViewModel.CanForgetBrowsers, Mode=OneWay}"/>
                     </StackPanel>
 
-                    <TextBlock Text="{x:Bind local:MainViewModel.VersionText}" Margin="0,16,0,0"
-                               Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                               IsTextSelectionEnabled="True"/>
+                    <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,16,0,0">
+                        <TextBlock Text="{x:Bind local:MainViewModel.VersionText}" VerticalAlignment="Center"
+                                   Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   IsTextSelectionEnabled="True"/>
+                        <!-- Shown when GitHub has a later release. Runs its installer elevated, hence the shield. -->
+                        <Button x:Name="updateButton" Click="updateButton_Click" Style="{ThemeResource AccentButtonStyle}"
+                                Visibility="{x:Bind ViewModel.UpdateVisibility, Mode=OneWay}" IsEnabled="{x:Bind ViewModel.CanInstallUpdate, Mode=OneWay}">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE7EF;" FontSize="16"/>
+                                <TextBlock Text="{x:Bind ViewModel.UpdateButtonText, Mode=OneWay}" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <ProgressRing IsActive="True" Width="20" Height="20" Visibility="{x:Bind ViewModel.UpdateProgressVisibility, Mode=OneWay}"/>
+                    </StackPanel>
+                    <TextBlock Text="{x:Bind ViewModel.UpdateMessage, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
                 </StackPanel>
             </ScrollViewer>
         </Grid>

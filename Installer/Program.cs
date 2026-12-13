@@ -43,9 +43,9 @@ internal static unsafe partial class Program
     //private static bool _serviceRecreated;
 
     private const int ID_EDIT = 101, ID_BROWSE = 102, ID_DESKTOP = 103,
-                      ID_STARTMENU = 104, ID_INSTALL = 105;
+                      ID_STARTMENU = 104, ID_INSTALL = 105, ID_LAUNCH = 106;
 
-    private static nint _hEdit, _hDesktop, _hStartMenu, _hFont;
+    private static nint _hEdit, _hDesktop, _hStartMenu, _hLaunch, _hFont;
     private static readonly StrategyBasedComWrappers Com = new();
 
     [STAThread]
@@ -74,7 +74,7 @@ internal static unsafe partial class Program
         nint hWnd = CreateWindowExW(
             0, clsName, AppName + " Installer",
             WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
-            CW_USEDEFAULT, CW_USEDEFAULT, 452, 248,
+            CW_USEDEFAULT, CW_USEDEFAULT, 452, 272,
             0, 0, hInstance, null);
 
         ShowWindow(hWnd, SW_SHOW);
@@ -119,7 +119,8 @@ internal static unsafe partial class Program
         nint hi = GetModuleHandleW(null);
         Child(hWnd, "STATIC", "Install location:", SS_LEFT, 16, 14, 410, 18, 0, hi);
 
-        string def = Path.Combine(
+        var (initialDir, launch) = ParseCommandLine();
+        string def = initialDir ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), AppName);
         _hEdit = Child(hWnd, "EDIT", def, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
                        16, 36, 320, 24, ID_EDIT, hi);
@@ -130,9 +131,59 @@ internal static unsafe partial class Program
                           BS_AUTOCHECKBOX | WS_TABSTOP, 16, 80, 410, 22, ID_DESKTOP, hi);
         _hStartMenu = Child(hWnd, "BUTTON", "Create Start Menu shortcut",
                             BS_AUTOCHECKBOX | WS_TABSTOP, 16, 106, 410, 22, ID_STARTMENU, hi);
+        _hLaunch = Child(hWnd, "BUTTON", "Launch " + AppName + " after install",
+                         BS_AUTOCHECKBOX | WS_TABSTOP, 16, 132, 410, 22, ID_LAUNCH, hi);
+        if (launch) SendMessageW(_hLaunch, BM_SETCHECK, BST_CHECKED, 0);
 
         Child(hWnd, "BUTTON", "Install", BS_DEFPUSHBUTTON | WS_TABSTOP,
-              328, 158, 100, 30, ID_INSTALL, hi);
+              328, 178, 100, 30, ID_INSTALL, hi);
+    }
+
+    // Command line:  Installer.exe [--launch] ["<install folder>"]
+    // An update started from Espmon (through Espmon.Elevation) passes both: the folder
+    // Espmon is installed in, so the box starts there instead of the default, and --launch,
+    // which ticks "Launch Espmon after install". Both are only defaults: the user still sees
+    // them and clicks Install. Drive roots are ignored, as ClearInstallDir refuses them anyway.
+    private static (string? InstallDir, bool Launch) ParseCommandLine()
+    {
+        string? dir = null;
+        bool launch = false;
+        string[] args = Environment.GetCommandLineArgs();
+        for (int i = 1; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (arg.Equals("--launch", StringComparison.OrdinalIgnoreCase) || arg.Equals("/launch", StringComparison.OrdinalIgnoreCase))
+            {
+                launch = true;
+            }
+            else if (dir is null && Path.IsPathFullyQualified(arg))
+            {
+                try
+                {
+                    string full = Path.GetFullPath(arg).TrimEnd('\\', '/');
+                    string? root = Path.GetPathRoot(full);
+                    if (root is not null && !root.TrimEnd('\\', '/').Equals(full, StringComparison.OrdinalIgnoreCase)) dir = full;
+                }
+                catch (Exception) { /* not a usable path: keep the default */ }
+            }
+        }
+        return (dir, launch);
+    }
+
+    // The installer runs elevated, and anything it starts directly would be elevated too.
+    // Espmon must not run as administrator (it asks through Espmon.Elevation when it needs
+    // to), so it's started through Explorer, which runs it as the signed-in user at normal
+    // integrity, just like starting it from the Start menu.
+    private static void LaunchUnelevated(string exe)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
+        {
+            UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(exe)!,
+        };
+        psi.ArgumentList.Add(exe);
+        using var p = System.Diagnostics.Process.Start(psi)
+            ?? throw new InvalidOperationException("explorer.exe could not be started");
     }
 
     private static nint Child(nint parent, string cls, string text, uint style,
@@ -267,6 +318,20 @@ internal static unsafe partial class Program
 
             MessageBoxW(hWnd, AppName + " was installed to:\n" + target +
                 "\n\nThe " + AppName + " service is running and will start with Windows.", AppName, MB_ICONINFORMATION);
+            // Only on a complete install: if the service couldn't be set up (handled above),
+            // the app would just complain that it isn't running.
+            if (IsChecked(_hLaunch))
+            {
+                try
+                {
+                    LaunchUnelevated(exe);
+                }
+                catch (Exception launchEx)
+                {
+                    MessageBoxW(hWnd, AppName + " is installed, but it couldn't be started:\n" + launchEx.Message +
+                        "\n\nStart it from " + exe, AppName, MB_ICONWARNING);
+                }
+            }
             MaybePromptReboot(hWnd);
             DestroyWindow(hWnd); // success: tear down -> WM_DESTROY -> PostQuitMessage -> exit
         }
@@ -965,7 +1030,7 @@ internal static unsafe partial class Program
 
     // ====================== constants =======================================
     private const uint WM_CREATE = 0x0001, WM_DESTROY = 0x0002, WM_CLOSE = 0x0010,
-                       WM_COMMAND = 0x0111, WM_SETFONT = 0x0030, BM_GETCHECK = 0x00F0;
+                       WM_COMMAND = 0x0111, WM_SETFONT = 0x0030, BM_GETCHECK = 0x00F0, BM_SETCHECK = 0x00F1;
     private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000, WS_THICKFRAME = 0x00040000,
                        WS_MAXIMIZEBOX = 0x00010000, WS_CHILD = 0x40000000,
                        WS_VISIBLE = 0x10000000, WS_BORDER = 0x00800000, WS_TABSTOP = 0x00010000;

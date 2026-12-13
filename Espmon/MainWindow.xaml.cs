@@ -5,6 +5,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
 
 using System;
@@ -14,6 +15,7 @@ using System.IO;
 using System.Runtime.Versioning;
 using System.Threading.Tasks;
 
+using Windows.Foundation;
 using Windows.System;
 
 namespace Espmon;
@@ -44,6 +46,19 @@ public sealed partial class MainWindow : Window
         };
         ViewModel.DeviceDataChanged += data => currentScreenView.ShowData(data);
         ViewModel.Log.CollectionChanged += Log_CollectionChanged;
+        ViewModel.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is null or nameof(MainViewModel.IsUpdateAvailable)) RefreshUpdateDot();
+        };
+        _updateDot = new Microsoft.UI.Xaml.Shapes.Ellipse
+        {
+            Width = UpdateDotSize,
+            Height = UpdateDotSize,
+            Fill = (Brush)Application.Current.Resources["SystemFillColorCriticalBrush"],
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHitTestVisible = false
+        };
         HideAllSecondaryPanels();
         // Connect once the content is loaded: the service dialog needs a XamlRoot.
         navView.Loaded += NavView_Loaded;
@@ -57,6 +72,11 @@ public sealed partial class MainWindow : Window
     {
         if (_started) return;
         _started = true;
+        // GitHub is asked directly, so this doesn't wait for the service.
+        ViewModel.StartUpdateChecks();
+        // The Settings item's template can be (re)applied at any time (pane modes, resizing),
+        // so the dot re-checks where the gear is after layout. Cheap, and a no-op without an update.
+        navView.LayoutUpdated += (_, _) => { if (ViewModel.IsUpdateAvailable) RefreshUpdateDot(); };
         await EnsureServiceAsync();
     }
 
@@ -177,6 +197,101 @@ public sealed partial class MainWindow : Window
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         await ViewModel.ForgetBrowsersAsync();
+    }
+
+    private async void updateButton_Click(object sender, RoutedEventArgs e)
+    {
+        // Once the installer is running, close (saving edits as usual) so it can replace our files.
+        if (await ViewModel.InstallUpdateAsync()) Close();
+    }
+
+    // ---- update dot on the Settings gear ---------------------------------------
+    // NavigationView's own InfoBadge sits at the far right of the row when the pane is
+    // open, so instead a small red dot is laid over the gear's upper left corner (as
+    // Phone Link does). It goes into the Grid of the Settings item's template that holds
+    // the icon, so it moves and hides with the item. If the template ever looks
+    // different, it falls back to the item's InfoBadge.
+
+    const double UpdateDotSize = 8;
+    readonly Microsoft.UI.Xaml.Shapes.Ellipse _updateDot;
+    FrameworkElement? _updateDotAnchor;
+
+    private void RefreshUpdateDot()
+    {
+        if (navView.SettingsItem is not NavigationViewItem item) return;
+        if (!ViewModel.IsUpdateAvailable)
+        {
+            DetachUpdateDot();
+            item.InfoBadge = null;
+            return;
+        }
+
+        if (_updateDotAnchor == null || !IsInside(_updateDotAnchor, item) || _updateDot.Parent is not Grid current || !IsInside(_updateDotAnchor, current))
+        {
+            DetachUpdateDot();
+            var anchor = FindDescendant(item, e => e.Name == "IconBox") ?? (item.Icon is { } icon && VisualTreeHelper.GetParent(icon) != null ? icon : null);
+            var host = anchor != null ? FindAncestor<Grid>(anchor, item) : null;
+            if (anchor == null || host == null)
+            {
+                // Template not applied yet, or not the one expected.
+                item.InfoBadge ??= new InfoBadge { Background = _updateDot.Fill };
+                return;
+            }
+            item.InfoBadge = null;
+            Grid.SetRowSpan(_updateDot, Math.Max(1, host.RowDefinitions.Count));
+            Grid.SetColumnSpan(_updateDot, Math.Max(1, host.ColumnDefinitions.Count));
+            host.Children.Add(_updateDot);
+            _updateDotAnchor = anchor;
+        }
+
+        Point corner;
+        try
+        {
+            corner = _updateDotAnchor.TransformToVisual((Grid)_updateDot.Parent).TransformPoint(new Point(0, 0));
+        }
+        catch (ArgumentException)
+        {
+            return; // mid template change; the next layout pass sorts it out
+        }
+        // Centered a little inside the gear's upper left corner.
+        var margin = new Thickness(Math.Round(corner.X - UpdateDotSize / 2 + 1), Math.Round(corner.Y - UpdateDotSize / 2 + 1), 0, 0);
+        if (!_updateDot.Margin.Equals(margin)) _updateDot.Margin = margin; // only on change: this runs after every layout pass
+    }
+
+    private void DetachUpdateDot()
+    {
+        if (_updateDot.Parent is Panel panel) panel.Children.Remove(_updateDot);
+        _updateDotAnchor = null;
+    }
+
+    private static bool IsInside(DependencyObject element, DependencyObject ancestor)
+    {
+        for (var e = VisualTreeHelper.GetParent(element); e != null; e = VisualTreeHelper.GetParent(e))
+        {
+            if (e == ancestor) return true;
+        }
+        return false;
+    }
+
+    private static T? FindAncestor<T>(DependencyObject element, DependencyObject stopAt) where T : class
+    {
+        for (var e = VisualTreeHelper.GetParent(element); e != null && e != stopAt; e = VisualTreeHelper.GetParent(e))
+        {
+            if (e is T match) return match;
+        }
+        return null;
+    }
+
+    private static FrameworkElement? FindDescendant(DependencyObject parent, Func<FrameworkElement, bool> match)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(parent);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is FrameworkElement fe && match(fe)) return fe;
+            if (FindDescendant(child, match) is { } found) return found;
+        }
+        return null;
     }
 
     // ---- screens ----------------------------------------------------------------

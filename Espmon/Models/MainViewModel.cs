@@ -12,6 +12,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Runtime.Versioning;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Espmon;
@@ -160,7 +161,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (_deviceEditor != null) await _deviceEditor.DiscardAsync();
     }
 
-    public Task ShutdownAsync() => _connection.DisconnectAsync();
+    public Task ShutdownAsync()
+    {
+        StopUpdateChecks();
+        return _connection.DisconnectAsync();
+    }
 
     // ---- screens ----------------------------------------------------------------
 
@@ -739,6 +744,133 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         bitmap.Invalidate();
         return bitmap;
+    }
+
+    // ---- updates ------------------------------------------------------------------
+    // Checked against the GitHub releases, which the app reaches directly (not through
+    // the service). Installing runs the downloaded Installer.exe through Espmon.Elevation.
+
+    readonly UpdateChecker _updates = new();
+    CancellationTokenSource? _updateChecks;
+    AvailableUpdate? _update;
+    bool _updating;
+    bool _downloading;
+    string _updateStatus = string.Empty;
+    string _updateMessage = string.Empty;
+
+    /// <summary>Checks now (after a short delay, so startup isn't slowed) and then every 12 hours.</summary>
+    public void StartUpdateChecks()
+    {
+        if (_updateChecks != null) return;
+        _updateChecks = new CancellationTokenSource();
+        _ = CheckForUpdatesAsync(_updateChecks.Token);
+    }
+
+    public void StopUpdateChecks()
+    {
+        _updateChecks?.Cancel();
+        _updateChecks = null;
+    }
+
+    async Task CheckForUpdatesAsync(CancellationToken cancel)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), cancel);
+            while (true)
+            {
+                try
+                {
+                    var update = await _updates.CheckAsync(cancel);
+                    if (!_updating && update != _update)
+                    {
+                        _update = update;
+                        NotifyUpdate();
+                    }
+                }
+                catch (Exception) when (!cancel.IsCancellationRequested)
+                {
+                    // Offline, GitHub unreachable or rate limited: nothing to tell the user, try again later.
+                }
+                await Task.Delay(UpdateChecker.CheckInterval, cancel);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>A later release is on GitHub. Drives the update button and the dot on Settings.</summary>
+    public bool IsUpdateAvailable => _update != null;
+    public Visibility UpdateVisibility => _update != null ? Visibility.Visible : Visibility.Collapsed;
+    public bool CanInstallUpdate => _update != null && !_updating;
+    public string UpdateButtonText => _updateStatus.Length != 0 ? _updateStatus : $"Update to version {_update?.Version}";
+    public Visibility UpdateProgressVisibility => _updating ? Visibility.Visible : Visibility.Collapsed;
+
+    public string UpdateMessage
+    {
+        get => _updateMessage;
+        private set { if (value == _updateMessage) return; _updateMessage = value; Notify(); }
+    }
+
+    void SetUpdateStatus(string status)
+    {
+        _updateStatus = status;
+        Notify(nameof(UpdateButtonText));
+    }
+
+    /// <summary>
+    /// Downloads the update's installer and runs it elevated. True once the installer is
+    /// running: the window should close then, so the installer can replace Espmon's files.
+    /// False if it failed (<see cref="UpdateMessage"/> says why) or the UAC prompt was declined.
+    /// </summary>
+    public async Task<bool> InstallUpdateAsync()
+    {
+        var update = _update;
+        if (update == null || _updating) return false;
+        _updating = true;
+        UpdateMessage = string.Empty;
+        NotifyUpdate();
+        var started = false;
+        try
+        {
+            _downloading = true;
+            SetUpdateStatus("Downloading\u2026");
+            var progress = new Progress<double>(p => { if (_downloading) SetUpdateStatus($"Downloading\u2026 {p * 100:0}%"); });
+            var (path, sha256) = await _updates.DownloadAsync(update, progress);
+            _downloading = false;
+            SetUpdateStatus("Waiting for permission\u2026");
+            await Elevator.RunInstallerAsync(path, sha256);
+            SetUpdateStatus("Closing for the installer\u2026");
+            started = true;
+            return true;
+        }
+        catch (OperationCanceledException ex) when (ex is not TaskCanceledException)
+        {
+            // The user said no to the UAC prompt; the button stays for next time.
+            // (TaskCanceledException is an HTTP timeout, reported below.)
+            return false;
+        }
+        catch (Exception ex)
+        {
+            UpdateMessage = $"Could not update. {ex.Message}";
+            return false;
+        }
+        finally
+        {
+            _downloading = false;
+            // Once the installer is running the button stays disabled, showing that we're closing.
+            _updating = started;
+            if (!started) _updateStatus = string.Empty;
+            NotifyUpdate();
+        }
+    }
+
+    void NotifyUpdate()
+    {
+        Notify(nameof(IsUpdateAvailable));
+        Notify(nameof(UpdateVisibility));
+        Notify(nameof(CanInstallUpdate));
+        Notify(nameof(UpdateButtonText));
+        Notify(nameof(UpdateProgressVisibility));
     }
 
     // ---- helpers ------------------------------------------------------------------

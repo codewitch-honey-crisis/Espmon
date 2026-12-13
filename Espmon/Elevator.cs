@@ -21,6 +21,20 @@ static class Elevator
     /// </summary>
     public static Task StartServiceAsync() => RunAsync(ElevatedCommand.StartService, new StartRequest());
 
+    /// <summary>
+    /// Runs a downloaded Installer.exe elevated. Returns once the installer has started
+    /// (it doesn't wait for it); the app should exit then, so its files can be replaced.
+    /// Throws <see cref="OperationCanceledException"/> if the user declines the UAC prompt.
+    /// </summary>
+    /// <param name="installerPath">Full path of the downloaded file.</param>
+    /// <param name="sha256">Its SHA-256 as hex; the helper refuses to run a file that doesn't match.</param>
+    public static Task RunInstallerAsync(string installerPath, string sha256)
+    {
+        // The protocol carries at most 1024 characters; a truncated path would point elsewhere.
+        if (installerPath.Length > 1024) throw new PathTooLongException("The installer's path is too long.");
+        return RunAsync(ElevatedCommand.RunInstaller, new RunInstallerRequest { Path = installerPath, Sha256 = sha256 });
+    }
+
     static async Task RunAsync<T>(ElevatedCommand command, T request) where T : struct
     {
         try
@@ -45,6 +59,7 @@ static class Elevator
         {
             StartRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
             InstallRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
+            RunInstallerRequest r => Serialize(r.SizeOfStruct, b => r.TryWrite(b, out _)),
             _ => throw new ArgumentException("Unsupported request", nameof(request))
         };
         await WriteAsync(pipe, (byte)command, payload);
