@@ -24,6 +24,9 @@ enum struct espmon_hit {
     graph
 };
 
+// A text label that fills its box: the font starts as big as the box is
+// across, then shrinks until the text spans at most 80% of the box's length.
+// Vertical (the default) reads bottom to top; horizontal reads left to right.
 template <typename ControlSurfaceType>
 class vvert_label : public uix::canvas_control<ControlSurfaceType> {
     using base_type = uix::canvas_control<ControlSurfaceType>;
@@ -37,11 +40,11 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
     gfx::canvas_path m_label_text_path;
     gfx::rectf m_label_text_bounds;
     bool m_label_text_dirty;
+    bool m_vertical;
     gfx::vector_pixel m_color;
     uix::uix_pixel m_background_color;
-    void build_label_path_untransformed() {
-        const float target_width = this->dimensions().height;
-        float fsize = this->dimensions().width;
+    // Builds the text's path at fsize and records its bounds.
+    void build_path(float fsize) {
         if (m_label_text_path.initialized()) {
             m_label_text_path.clear();
         } else {
@@ -51,25 +54,26 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
         m_label_text.font_size = fsize;
         m_label_text_path.text({0.f, 0.f}, m_label_text);
         m_label_text_bounds = m_label_text_path.bounds(false);
+    }
+    // The font size the text gets in a box this size, in either orientation.
+    float fit(bool vertical) {
+        const float across = vertical ? this->dimensions().width : this->dimensions().height;
+        const float along = vertical ? this->dimensions().height : this->dimensions().width;
+        build_path(across);
         float scale = 1.0f;
-        float tw = target_width * .8f;
-        while (true) {
-            gfx::rectf ro = m_label_text_bounds;
-            if (scale > 0.f && ((int)((ro.x2 - ro.x1 + 1.f) * scale)) >= tw) {
-                scale -= 0.01;
-            } else {
-                fsize *= scale;
-                m_label_text_path.clear();
-                m_label_text.font_size = fsize;
-                m_label_text_path.text({0.f, 0.f}, m_label_text);
-                m_label_text_bounds = m_label_text_path.bounds(false);
-                break;
-            }
-        }  // while (fsize*scale > 0.f && m_label_text_bounds.width() >= target_width);
+        const float tw = along * .8f;
+        gfx::rectf ro = m_label_text_bounds;
+        while (scale > 0.f && ((int)((ro.x2 - ro.x1 + 1.f) * scale)) >= tw) {
+            scale -= 0.01;
+        }
+        return scale > 0.f ? across * scale : 0.f;  // 0: no size fits (nothing drawn)
+    }
+    void build_label_path_untransformed() {
+        build_path(fit(m_vertical));
     }
 
    public:
-    vvert_label() : base_type(), m_label_text_dirty(true) {
+    vvert_label() : base_type(), m_label_text_dirty(true), m_vertical(true) {
         m_label_text.ttf_font = &monoxbold;
         m_label_text.text_sz("Label");
         m_label_text.encoding = &gfx::text_encoding::utf8;
@@ -91,6 +95,21 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
         m_label_text.text_sz(sz);
         m_label_text_dirty = true;
         this->invalidate();
+    }
+    bool vertical() const {
+        return m_vertical;
+    }
+    void vertical(bool value) {
+        if (value == m_vertical) return;
+        m_vertical = value;
+        m_label_text_dirty = true;
+        this->invalidate();
+    }
+    // The font size the current text would get in this orientation, for
+    // choosing one (the label's bounds must already be set).
+    float font_size_for(bool vertical) {
+        m_label_text_dirty = true;  // fit() reuses the path; rebuild it before painting
+        return fit(vertical);
     }
     uix::uix_pixel color() const {
         uix::uix_pixel result;
@@ -130,9 +149,15 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
         destination.style(si);
         // save the current transform
         gfx::matrix old = destination.transform();
-        gfx::matrix m = old.rotate(gfx::math::deg2rad(-90));
-
-        m = m.translate(-m_label_text_bounds.width() - ((destination.dimensions().height - m_label_text_bounds.width()) * 0.5f), m_label_text_bounds.height());
+        gfx::matrix m;
+        if (m_vertical) {
+            m = old.rotate(gfx::math::deg2rad(-90));
+            m = m.translate(-m_label_text_bounds.width() - ((destination.dimensions().height - m_label_text_bounds.width()) * 0.5f), m_label_text_bounds.height());
+        } else {
+            // centered both ways
+            m = old.translate(((destination.dimensions().width - m_label_text_bounds.width()) * 0.5f) - m_label_text_bounds.x1,
+                              ((destination.dimensions().height - m_label_text_bounds.height()) * 0.5f) - m_label_text_bounds.y1);
+        }
         destination.transform(m);
         destination.path(m_label_text_path);
         destination.render();
@@ -912,7 +937,6 @@ class espmon {
     typedef struct {
         char text[12];
         vert_label_t label;
-        label_t hlabel;
         value_entry_t value1;
         value_entry_t value2;
     } screen_entry_t;
@@ -998,15 +1022,6 @@ class espmon {
         m_top.label.color(uix_color_t::white);
         m_screen.register_control(m_top.label);
         gfx::srect16 b = m_top.label.bounds();
-        int16_t sh = m_screen.dimensions().height / section_height_divisor;
-        m_top.hlabel.bounds(gfx::srect16(0, m_top.label.bounds().y1, b.x2, sh).inflate(-2, -4));
-        m_top.hlabel.text("---");
-        m_top.hlabel.background_color(uix_color_t::black);
-        m_top.hlabel.color(uix_color_t::white);
-        m_top.hlabel.text_justify(uix::uix_justify::center);
-        m_screen.register_control(m_top.hlabel);
-        m_top.hlabel.visible(sh <= m_top.label.dimensions().width ? true : false);
-        m_top.label.visible(!m_top.hlabel.visible());
         gfx::srect16 vb(b.x2 + 2, b.y1, b.x2 + 1 + (m_screen.dimensions().width / 5), b.height() / 2 + b.y1);
         m_top.value1.label.bounds(vb);
         m_hit_boxes[(size_t)espmon_hit::top_value1] = m_top.value1.label.bounds();
@@ -1085,15 +1100,6 @@ class espmon {
         m_bottom.value1.label.bounds(m_top.value1.label.bounds().offset(0, m_screen.dimensions().height / section_height_divisor));
         m_hit_boxes[(size_t)espmon_hit::bottom_value1] = m_bottom.value1.label.bounds();
         b = m_top.value2.label.bounds();
-        sh = m_screen.dimensions().height / section_height_divisor;
-        m_bottom.hlabel.bounds(gfx::srect16(0, m_bottom.label.bounds().y1, b.x2, sh).inflate(-2, -4));
-        m_bottom.hlabel.text("---");
-        m_bottom.hlabel.background_color(uix_color_t::black);
-        m_bottom.hlabel.color(uix_color_t::white);
-        m_bottom.hlabel.text_justify(uix::uix_justify::center);
-        m_screen.register_control(m_bottom.hlabel);
-        m_bottom.hlabel.visible(sh <= m_bottom.label.dimensions().width ? true : false);
-        m_bottom.label.visible(!m_bottom.hlabel.visible());
 
         vb = b.offset(0, b.height() + 1);
         m_bottom.value1.label.font(m_top.value1.label.font());
@@ -1331,12 +1337,10 @@ class espmon {
         if (0 != strcmp(entry.text, rentry.label)) {
             copy_label(entry.text, sizeof(entry.text), rentry.label);
             entry.label.text(entry.text);
-            entry.hlabel.text(entry.text);
         }
         uix::uix_pixel col = to_color(rentry.color);
         if (col != entry.label.color()) {
             entry.label.color(col);
-            entry.hlabel.color(col);
         }
     }
 
@@ -1345,7 +1349,13 @@ class espmon {
         m_has_graph = true;
         m_is_monochrome = false;
         m_is_screen_populated = false;
+        m_is_connected = false;
         m_screen_needs_full = true;
+        // No size yet, so the first dimensions() call always lays the screen out.
+        // (gfx::size16's constructor leaves it uninitialized: with whatever a
+        // previous espmon left in this memory, a same-sized dimensions() call
+        // would be skipped and the screen never sized, drawing black.)
+        m_display_size = gfx::size16(0, 0);
         m_screen_index = -1;
         m_allocator = allocator;
         m_deallocator = deallocator;
@@ -1483,6 +1493,16 @@ class espmon {
             set_screen_value_entry(m_top.value2, 1, is_vert && (vert[1] > 1), scr.top.value2, full);
 
             set_screen_entry(m_bottom, scr.bottom);
+            // The section labels read vertically or horizontally, whichever lets
+            // both be bigger with the text they have now (a wide layout favors
+            // horizontal); like the units, both always go the same way.
+            {
+                const float tv = m_top.label.font_size_for(true), bv = m_bottom.label.font_size_for(true);
+                const float th = m_top.label.font_size_for(false), bh = m_bottom.label.font_size_for(false);
+                const bool horizontal = (th < bh ? th : bh) > (tv < bv ? tv : bv);
+                m_top.label.vertical(!horizontal);
+                m_bottom.label.vertical(!horizontal);
+            }
             set_screen_value_entry(m_bottom.value1, 2, is_vert && (vert[2] > 1), scr.bottom.value1, full);
             set_screen_value_entry(m_bottom.value2, 3, is_vert && (vert[3] > 1), scr.bottom.value2, full);
 

@@ -277,6 +277,10 @@
                         <Button x:Name="forgetBrowsersButton" Content="Forget all browsers" Click="forgetBrowsersButton_Click"
                                 IsEnabled="{x:Bind ViewModel.CanForgetBrowsers, Mode=OneWay}"/>
                     </StackPanel>
+
+                    <TextBlock Text="{x:Bind local:MainViewModel.VersionText}" Margin="0,16,0,0"
+                               Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               IsTextSelectionEnabled="True"/>
                 </StackPanel>
             </ScrollViewer>
         </Grid>

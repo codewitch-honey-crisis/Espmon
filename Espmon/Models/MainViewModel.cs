@@ -653,6 +653,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var n => $"{n} browsers are paired."
     };
     public bool CanForgetBrowsers => _pairing.PairedCount > 0;
+
+    /// <summary>"Espmon 5.5.1": EspmonVersion from Directory.Build.props, which every project
+    /// gets as its InformationalVersion.</summary>
+    public static string VersionText { get; } = "Espmon " + (System.Reflection.CustomAttributeExtensions
+        .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(MainViewModel).Assembly)?.InformationalVersion ?? "(unknown version)");
     public Visibility WebDetailsVisibility => _settings.WebEnabled && !string.IsNullOrEmpty(_pairing.Url) ? Visibility.Visible : Visibility.Collapsed;
     public Visibility WebNotListeningVisibility => _settings.WebEnabled && string.IsNullOrEmpty(_pairing.Url) && IsConnected ? Visibility.Visible : Visibility.Collapsed;
 
