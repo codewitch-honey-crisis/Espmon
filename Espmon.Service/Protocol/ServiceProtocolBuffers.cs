@@ -246,7 +246,7 @@ struct ServiceProtocolInlineFirmwareBoardLength32
 
 public struct ServiceProtocolMaxSize
 {
-    public const int Value = 37695;
+    public const int Value = 50759;
 }
 
 [StructLayout(LayoutKind.Auto)]
@@ -4474,7 +4474,7 @@ public partial struct DeviceChangedEvent
 [StructLayout(LayoutKind.Auto)]
 public partial struct SessionInfo
 {
-    public const int StructMaxSize = 530;
+    public const int StructMaxSize = 789;
 
     private ServiceProtocolInlineByteLength64 _serial_number;
     public string SerialNumber
@@ -4547,6 +4547,16 @@ public partial struct SessionInfo
     public DeviceInput Input;
     public ushort UsbVid;
     public ushort UsbPid;
+    private byte _auto_upgrading;
+    public bool AutoUpgrading { get => _auto_upgrading != 0; set => _auto_upgrading = value ? (byte)1 : (byte)0; }
+    private ServiceProtocolInlineByteLength256 _auto_upgrade_error;
+    public string AutoUpgradeError
+    {
+        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_auto_upgrade_error);
+        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_auto_upgrade_error));
+    }
+    [UnscopedRef] public ReadOnlySpan<byte> GetAutoUpgradeErrorSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_auto_upgrade_error);
+    public void SetAutoUpgradeError(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_auto_upgrade_error));
 
     public int SizeOfStruct
     {
@@ -4575,6 +4585,8 @@ public partial struct SessionInfo
             size += 1;
             size += 2;
             size += 2;
+            size += 1;
+            size += 2 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_auto_upgrade_error).Length;
             return size;
         }
     }
@@ -4676,6 +4688,16 @@ public partial struct SessionInfo
         if (span.Length - offset < 2) { bytesRead = 0; return false; }
         result.UsbPid = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset));
         offset += 2;
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result._auto_upgrading = (byte)(span[offset]);
+        offset += 1;
+        {
+            if (span.Length - offset < 2) { bytesRead = 0; return false; }
+            int _l = (int)(BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(offset))); offset += 2;
+            if (_l > 256 || span.Length - offset < _l) { bytesRead = 0; return false; }
+            span.Slice(offset, _l).CopyTo((Span<byte>)result._auto_upgrade_error);
+            ((Span<byte>)result._auto_upgrade_error).Slice(_l).Clear(); offset += _l;
+        }
         bytesRead = offset;
         return true;
     }
@@ -4754,6 +4776,14 @@ public partial struct SessionInfo
         BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), UsbVid); offset += 2;
         if (span.Length - offset < 2) { bytesWritten = 0; return false; }
         BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), UsbPid); offset += 2;
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = _auto_upgrading; offset += 1;
+        {
+            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_auto_upgrade_error).Length;
+            if (span.Length - offset < 2 + _l) { bytesWritten = 0; return false; }
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(offset), (ushort)_l); offset += 2;
+            ((ReadOnlySpan<byte>)_auto_upgrade_error).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
+        }
         bytesWritten = offset;
         return true;
     }
@@ -4784,7 +4814,7 @@ public partial struct SessionInfo
 [StructLayout(LayoutKind.Auto)]
 public partial struct SessionListResponse
 {
-    public const int StructMaxSize = 34183;
+    public const int StructMaxSize = 50759;
 
     public Status Status;
     private ServiceProtocolInlineSessionInfoLength64 _sessions;
@@ -4875,7 +4905,7 @@ public partial struct SessionListResponse
 [StructLayout(LayoutKind.Auto)]
 public partial struct SessionResponse
 {
-    public const int StructMaxSize = 789;
+    public const int StructMaxSize = 1048;
 
     public Status Status;
     public SessionInfo Session;
@@ -5392,18 +5422,21 @@ public partial struct FlashProgressEvent
 [StructLayout(LayoutKind.Auto)]
 public partial struct Settings
 {
-    public const int StructMaxSize = 2;
+    public const int StructMaxSize = 3;
 
     private byte _devices_enabled;
     public bool DevicesEnabled { get => _devices_enabled != 0; set => _devices_enabled = value ? (byte)1 : (byte)0; }
     private byte _web_enabled;
     public bool WebEnabled { get => _web_enabled != 0; set => _web_enabled = value ? (byte)1 : (byte)0; }
+    private byte _auto_upgrade_firmware;
+    public bool AutoUpgradeFirmware { get => _auto_upgrade_firmware != 0; set => _auto_upgrade_firmware = value ? (byte)1 : (byte)0; }
 
     public int SizeOfStruct
     {
         get
         {
             int size = 0;
+            size += 1;
             size += 1;
             size += 1;
             return size;
@@ -5420,6 +5453,9 @@ public partial struct Settings
         if (span.Length - offset < 1) { bytesRead = 0; return false; }
         result._web_enabled = (byte)(span[offset]);
         offset += 1;
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result._auto_upgrade_firmware = (byte)(span[offset]);
+        offset += 1;
         bytesRead = offset;
         return true;
     }
@@ -5431,6 +5467,8 @@ public partial struct Settings
         span[offset] = _devices_enabled; offset += 1;
         if (span.Length - offset < 1) { bytesWritten = 0; return false; }
         span[offset] = _web_enabled; offset += 1;
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = _auto_upgrade_firmware; offset += 1;
         bytesWritten = offset;
         return true;
     }
@@ -5461,7 +5499,7 @@ public partial struct Settings
 [StructLayout(LayoutKind.Auto)]
 public partial struct SettingsResponse
 {
-    public const int StructMaxSize = 261;
+    public const int StructMaxSize = 262;
 
     public Status Status;
     public Settings Settings;

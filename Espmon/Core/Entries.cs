@@ -94,12 +94,16 @@ public sealed partial class SessionEntry : ObservableEntry, IComparable<SessionE
     public int HorizontalResolution => _info.HorizontalResolution;
     public int VerticalResolution => _info.VerticalResolution;
     public FirmwareUpgrade Upgrade => _info.Upgrade;
+    /// <summary>The service is updating this board's firmware on its own ("Automatically upgrade device firmware").</summary>
+    public bool AutoUpgrading => !IsOffline && _info.AutoUpgrading;
+    /// <summary>Why the service gave up updating this board's firmware; empty if it didn't.</summary>
+    public string AutoUpgradeError => IsOffline ? string.Empty : _info.AutoUpgradeError;
 
     public bool IsOpen => Status != SessionStatus.Closed;
     public bool IsClosed => Status == SessionStatus.Closed;
     public bool IsFlashing => Status is SessionStatus.Flashing or SessionStatus.Resetting;
     public bool IsReady => HasDevice && Status is SessionStatus.Busy or SessionStatus.ReadyForData or SessionStatus.NeedScreen;
-    public bool CanFlash => !IsOffline && (!HasDevice || Upgrade != FirmwareUpgrade.NotRequired);
+    public bool CanFlash => !IsOffline && !AutoUpgrading && (!HasDevice || Upgrade != FirmwareUpgrade.NotRequired);
 
     /// <summary>The USB bridge chip (or native USB) behind the port, from its VID/PID.</summary>
     public UsbBridge Bridge => UsbBridges.Identify(_info.UsbVid, _info.UsbPid);

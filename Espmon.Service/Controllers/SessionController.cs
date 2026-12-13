@@ -24,7 +24,33 @@ public sealed class SessionController : IDisposable
     readonly EspSerialSession _transport;
     long _startIdentTicks;
     long _gotIdentTicks;
-    int _identRetries;
+    long _lastIdentSendTicks;
+    long _lastFrameTicks;
+    int _autoRetries;
+    long _autoRetryAfterTicks;
+
+    // How long to keep asking a board who it is before giving up. The firmware only
+    // resets its frame numbering after 5 s without hearing from us (main.cpp), and
+    // until then it rejects a fresh connection's frames. That happens whenever we
+    // reconnect within 5 s of the last connection (the service restarting, a dropped
+    // link) and was what made the old 3.3 s window fail "sometimes". 8 s covers it,
+    // and a board that rebooted as the port opened.
+    static readonly TimeSpan IdentTimeout = TimeSpan.FromSeconds(8);
+    static readonly TimeSpan IdentResendInterval = TimeSpan.FromSeconds(1);
+    // A running board sends a frame at least every 100 ms (a data request or a NOP).
+    // Hearing nothing valid for this long means the link is dead even though the port
+    // is still open: typically the PC slept (or Modern Standby paused us) long enough
+    // for the board to give up and reset its numbering, after which every frame
+    // either side sends is rejected and neither side ever recovers on its own.
+    static readonly TimeSpan LinkTimeout = TimeSpan.FromSeconds(4);
+    // After a failed ident, how long to wait before each automatic retry. Only for a
+    // port we know belongs to an Espmon board; see CanAutoRetry.
+    static readonly TimeSpan[] AutoRetryDelays =
+        [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30)];
+    // A location-based serial (CH34x and other bridges without a USB serial number) only
+    // names the USB socket, and whatever is plugged in now may not be ours, so it gets
+    // fewer retries.
+    const int LocationBasedAutoRetries = 2;
     int _needScreen = -1;
     bool _dataReady;
     // The value units the device was last sent as the screen's suffixes.
@@ -58,6 +84,25 @@ public sealed class SessionController : IDisposable
     /// still be a known device plugged into a new port, so it gets one automatic try.
     /// </summary>
     internal bool CanProbe { get; init; }
+    /// <summary>The port's serial number only says which USB socket it is (see <see cref="PortEntry.IsLocationBased"/>).</summary>
+    internal bool IsLocationBased { get; init; }
+
+    /// <summary>
+    /// The last ident failed, but this port belongs to an Espmon board, so it is worth
+    /// trying again: right after a resume or a service restart the board may simply
+    /// not have been ready. Bounded, with growing delays, so a board that really needs
+    /// flashing (or a CH34x socket now holding something else) is soon left alone.
+    /// A port no device is known for is never retried (TryConnectSessions probes it once).
+    /// </summary>
+    internal bool CanAutoRetry
+    {
+        get
+        {
+            if (!IdentFailed || (Device ?? CandidateDevice) == null) return false;
+            var max = IsLocationBased ? LocationBasedAutoRetries : AutoRetryDelays.Length;
+            return _autoRetries <= max && Stopwatch.GetTimestamp() >= _autoRetryAfterTicks;
+        }
+    }
     /// <summary>Set once the automatic try for a <see cref="CanProbe"/> port has been made.</summary>
     internal bool Probed { get; set; }
     public SessionStatus Status { get; private set; } = SessionStatus.Closed;
@@ -103,6 +148,36 @@ public sealed class SessionController : IDisposable
 
     public bool IsBusyFlashing => Status is SessionStatus.Flashing or SessionStatus.Resetting;
 
+    /// <summary>
+    /// True once the firmware answered the ident on the current connection, so the
+    /// version, build, slug and MAC above describe what is on the board right now.
+    /// </summary>
+    internal bool HasCurrentIdent => Status switch
+    {
+        SessionStatus.Busy or SessionStatus.ReadyForData or SessionStatus.NeedScreen => true,
+        // Only an ident that came back with an incompatible major version leaves it here
+        // with the port still claimed; a board that didn't answer sets IdentFailed.
+        SessionStatus.RequiresFlash => !IdentFailed && VersionMajor != 0,
+        _ => false
+    };
+
+    bool _autoUpgrading;
+    string _autoUpgradeError = string.Empty;
+
+    /// <summary>The service is updating this board's firmware on its own (see PortController).</summary>
+    public bool AutoUpgrading
+    {
+        get => _autoUpgrading;
+        internal set { if (_autoUpgrading == value) return; _autoUpgrading = value; Parent.NotifySessionChanged(this); }
+    }
+
+    /// <summary>Why the last automatic update failed; empty if it didn't.</summary>
+    public string AutoUpgradeError
+    {
+        get => _autoUpgradeError;
+        internal set { value ??= string.Empty; if (_autoUpgradeError == value) return; _autoUpgradeError = value; Parent.NotifySessionChanged(this); }
+    }
+
     void SetStatus(SessionStatus status)
     {
         if (Status == status) return;
@@ -125,6 +200,8 @@ public sealed class SessionController : IDisposable
                 _needScreen = ScreenIndex;
                 _startIdentTicks = 0;
                 _gotIdentTicks = 0;
+                _lastIdentSendTicks = 0;
+                _lastFrameTicks = Stopwatch.GetTimestamp();
                 _needsFlash = false;
                 _transport.Open();
                 SetStatus(SessionStatus.Connecting);
@@ -274,6 +351,8 @@ public sealed class SessionController : IDisposable
     void OnFrameReceived(object? sender, FrameReceivedEventArgs e)
     {
         if (!_transport.IsOpen) return;
+        // Only in-order, intact frames get here, so this is proof the link works.
+        _lastFrameTicks = Stopwatch.GetTimestamp();
         switch ((Command)e.Command)
         {
             case Command.CmdScreen:
@@ -301,13 +380,23 @@ public sealed class SessionController : IDisposable
     {
         if (_isDisposed) return;
         WriteLog();
+        if (Status is SessionStatus.Busy or SessionStatus.NeedScreen && _transport.IsOpen &&
+            Stopwatch.GetElapsedTime(_lastFrameTicks) > LinkTimeout)
+        {
+            // Dead link on an open port. Close it; TryConnectSessions reconnects within a
+            // second with fresh frame numbering, which the board accepts once its own 5 s
+            // timeout has reset it (the ident window allows for that).
+            Console.Error.WriteLine($"[Espmon.Service] {PortName}: nothing heard for {LinkTimeout.TotalSeconds:0} s, reconnecting");
+            Disconnect();
+            return;
+        }
         switch (Status)
         {
             case SessionStatus.Connecting:
                 if (_transport.IsOpen && _startIdentTicks == 0)
                 {
                     _startIdentTicks = Stopwatch.GetTimestamp();
-                    _identRetries = 3;
+                    _lastIdentSendTicks = _startIdentTicks;
                     if (TrySend(Command.CmdIdent, [])) SetStatus(SessionStatus.Negotiating);
                 }
                 break;
@@ -353,6 +442,7 @@ public sealed class SessionController : IDisposable
             PixelSize = _ident.PixelSize;
             Input = (DeviceInput)_ident.InputType;
             _ident.Slug = "";
+            _autoRetries = 0;
 
             var device = Parent.AttachDevice(this, MacAddress);
             Device = device;
@@ -370,25 +460,34 @@ public sealed class SessionController : IDisposable
             }
             Parent.NotifySessionChanged(this);
         }
-        else if (Stopwatch.GetElapsedTime(_startIdentTicks).TotalSeconds > 3)
+        else if (Stopwatch.GetElapsedTime(_startIdentTicks) < IdentTimeout)
         {
-            if (_identRetries > 0)
+            // Ask again every second, unless the last request is still unacknowledged:
+            // the transport is already resending that one, and the firmware answers each
+            // request it accepts, so extra copies would only queue up.
+            if (Stopwatch.GetElapsedTime(_lastIdentSendTicks) >= IdentResendInterval && !_transport.IsAwaitingAck)
             {
-                // Same cadence as before: after 3 seconds, retry on each tick.
-                _identRetries--;
+                _lastIdentSendTicks = Stopwatch.GetTimestamp();
                 TrySend(Command.CmdIdent, []);
             }
-            else
+        }
+        else
+        {
+            // No (or incompatible) firmware answered. Leave it to the
+            // application to offer a flash. Release the port so it isn't
+            // held (or re-opened every second) for something that isn't ours,
+            // and so other tools can use it.
+            _needsFlash = true;
+            IdentFailed = true;
+            var max = IsLocationBased ? LocationBasedAutoRetries : AutoRetryDelays.Length;
+            if (_autoRetries < max)
             {
-                // No (or incompatible) firmware answered. Leave it to the
-                // application to offer a flash. Release the port so it isn't
-                // held (or re-opened every second) for something that isn't ours,
-                // and so other tools can use it.
-                _needsFlash = true;
-                IdentFailed = true;
-                if (_transport.IsOpen) _transport.Close();
-                SetStatus(SessionStatus.RequiresFlash);
+                _autoRetryAfterTicks = Stopwatch.GetTimestamp() + (long)(AutoRetryDelays[_autoRetries].TotalSeconds * Stopwatch.Frequency);
             }
+            _autoRetries++;
+            Console.Error.WriteLine($"[Espmon.Service] {PortName}: no answer to ident (attempt {_autoRetries})");
+            if (_transport.IsOpen) _transport.Close();
+            SetStatus(SessionStatus.RequiresFlash);
         }
     }
 
@@ -420,6 +519,9 @@ public sealed class SessionController : IDisposable
             Disconnect();
         }
         SetStatus(SessionStatus.Flashing);
+        // An interrupted flash leaves the board unusable until it is flashed again,
+        // so hold off idle sleep until esptool is done.
+        using var keepAwake = PowerGuard.KeepAwake();
         var dataPath = Parent.DataPath;
         var files = new[] { "partition-table.bin", "bootloader.bin", "firmware.bin" };
         try
@@ -492,7 +594,44 @@ public sealed class SessionController : IDisposable
         if (wasOpen) Connect();
     }
 
-    static async Task RunEsptoolAsync(string args, IProgress<(string Action, int Progress)>? progress, CancellationToken cancellationToken)
+    /// <summary>
+    /// Asks the chip's ROM bootloader for its factory MAC (the same one the firmware
+    /// reports in its ident), so a board that no longer answers can still be identified.
+    /// Null if it couldn't be read.
+    /// </summary>
+    internal async Task<byte[]?> ReadMacAsync(CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        if (IsBusyFlashing) throw new InvalidOperationException("The session is already flashing or resetting.");
+        if (_transport.IsOpen) Disconnect();
+        var previous = Status;
+        SetStatus(SessionStatus.Resetting);
+        try
+        {
+            var output = await RunEsptoolAsync($"--port {PortName} read_mac", null, cancellationToken);
+            // "MAC: 24:0a:c4:12:34:56" (some chips print a second "BASE MAC:" line; take the first)
+            foreach (var raw in output.Split('\n'))
+            {
+                var line = raw.Trim();
+                if (!line.StartsWith("MAC:", StringComparison.OrdinalIgnoreCase)) continue;
+                var parts = line[4..].Trim().Split(':');
+                if (parts.Length != 6) continue;
+                var mac = new byte[6];
+                var ok = true;
+                for (var i = 0; i < 6 && ok; i++) ok = byte.TryParse(parts[i], System.Globalization.NumberStyles.HexNumber, null, out mac[i]);
+                if (ok) return mac;
+            }
+            return null;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) { return null; }
+        finally
+        {
+            SetStatus(previous == SessionStatus.Resetting ? SessionStatus.Closed : previous);
+        }
+    }
+
+    static async Task<string> RunEsptoolAsync(string args, IProgress<(string Action, int Progress)>? progress, CancellationToken cancellationToken)
     {
         var exe = Path.Combine(AppContext.BaseDirectory, "esptool.exe");
         if (!File.Exists(exe)) throw new FileNotFoundException("esptool.exe was not found next to the service", exe);
@@ -527,6 +666,7 @@ public sealed class SessionController : IDisposable
         {
             throw new InvalidOperationException($"esptool failed ({proc.ExitCode}): {await stderr}{Environment.NewLine}{stdout}");
         }
+        return stdout.ToString();
     }
 
     // ---- conversion to the device wire format ----------------------------

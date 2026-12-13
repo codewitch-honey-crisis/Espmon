@@ -68,6 +68,32 @@ public sealed class PortController : IDisposable
         }
     }
 
+    bool _autoUpgradeFirmware;
+
+    /// <summary>
+    /// When true, a device whose firmware build is older than the service's is flashed
+    /// automatically. Turning it off never interrupts a flash already running.
+    /// Controller thread only.
+    /// </summary>
+    public bool AutoUpgradeFirmware
+    {
+        get => _autoUpgradeFirmware;
+        set
+        {
+            if (_autoUpgradeFirmware == value) return;
+            _autoUpgradeFirmware = value;
+            // Either way, start over: turning it on again gives every board fresh attempts.
+            foreach (var (serial, state) in _autoUpgrade.ToArray())
+            {
+                if (!state.Running) _autoUpgrade.Remove(serial);
+            }
+            if (!value)
+            {
+                foreach (var session in _sessions) session.AutoUpgradeError = string.Empty;
+            }
+        }
+    }
+
     public IReadOnlyList<ProviderController> Providers => _providers;
     public IReadOnlyList<ScreenController> Screens => _screens;
     public IReadOnlyList<DeviceController> Devices => _devices;
@@ -107,6 +133,7 @@ public sealed class PortController : IDisposable
         LoadDevices();
         RefreshSessions();
         IsStarted = true;
+        _stopping = new CancellationTokenSource();
         _timerIteration = 0;
         _timer = new Timer(_ => OnTimer(), null, 100, 100);
     }
@@ -117,6 +144,10 @@ public sealed class PortController : IDisposable
         IsStarted = false;
         _timer?.Dispose();
         _timer = null;
+        // Abandons automatic flashes in progress (esptool is killed); the board is
+        // flashed again when the service next starts.
+        _stopping.Cancel();
+        _autoUpgrade.Clear();
         foreach (var session in _sessions)
         {
             try { session.Disconnect(); } catch { }
@@ -545,6 +576,7 @@ public sealed class PortController : IDisposable
                 {
                     CandidateDevice = device,
                     CanProbe = device == null && port.IsUsb,
+                    IsLocationBased = true,
                     UsbVid = port.UsbVid,
                     UsbPid = port.UsbPid
                 };
@@ -610,8 +642,9 @@ public sealed class PortController : IDisposable
             case 0:
                 RefreshForInterval(1000); // 1Hz
                 break;
-            case 9: // every second expire HWKit history and reconnect known devices
+            case 9: // every second expire HWKit history, update firmware and reconnect known devices
                 _hardwareInfo.ExpireTracking();
+                TryAutoUpgrade();
                 TryConnectSessions();
                 break;
         }
@@ -647,8 +680,11 @@ public sealed class PortController : IDisposable
     {
         foreach (var session in _sessions)
         {
-            // Nothing answered last time; wait for an unplug, a flash or an explicit connect.
-            if (session.IdentFailed) continue;
+            // Nothing answered last time. A port known to be an Espmon board gets a few
+            // more tries, spaced out (a board can miss the first one after a resume or a
+            // service restart); anything else waits for an unplug, a flash or an
+            // explicit connect.
+            if (session.IdentFailed && !session.CanAutoRetry) continue;
             var device = session.Device ?? session.CandidateDevice;
             if (device == null || device.MacAddress.All(b => b == 0))
             {
@@ -663,6 +699,144 @@ public sealed class PortController : IDisposable
                 try { session.Connect(); } catch { }
             }
         }
+    }
+
+    // ---- automatic firmware upgrade ------------------------------------------------
+
+    /// <summary>
+    /// Flashes per board before giving up, until the board reports the service's build
+    /// (flashed by hand, say), the setting is turned off and on, or the service restarts.
+    /// </summary>
+    const int MaxAutoUpgradeAttempts = 3;
+    static readonly TimeSpan AutoUpgradeRetryDelay = TimeSpan.FromSeconds(10);
+
+    /// <summary>Per serial number. Kept across unplugs so an interrupted flash can be finished.</summary>
+    sealed class AutoUpgradeState
+    {
+        public int Attempts;
+        public bool Running;
+        public DateTime NotBefore;
+        // What was being flashed, for finishing a flash that left the board unable to answer.
+        public string Slug = string.Empty;
+        public byte[] Mac = [];
+        public string Error = string.Empty;
+    }
+
+    readonly Dictionary<string, AutoUpgradeState> _autoUpgrade = new(StringComparer.OrdinalIgnoreCase);
+    CancellationTokenSource _stopping = new();
+
+    /// <summary>Starts an automatic flash for each board that needs one. Runs once a second.</summary>
+    void TryAutoUpgrade()
+    {
+        if (!_autoUpgradeFirmware) return;
+        var now = DateTime.UtcNow;
+        foreach (var session in _sessions.ToArray())
+        {
+            if (session.IsBusyFlashing) continue;
+            _autoUpgrade.TryGetValue(session.SerialNumber, out var state);
+            if (state is { Running: true }) continue;
+
+            if (session.HasCurrentIdent && session.Build >= FirmwareBuild.Timestamp)
+            {
+                // Up to date (perhaps thanks to us, perhaps flashed by hand): forget the attempts.
+                if (state != null) _autoUpgrade.Remove(session.SerialNumber);
+                session.AutoUpgradeError = string.Empty;
+                continue;
+            }
+            if (state != null && state.Attempts >= MaxAutoUpgradeAttempts)
+            {
+                // Given up. Say so on this board (also after it was unplugged and plugged
+                // back in), but not on some other board that turned up in the same USB port.
+                if (!session.HasCurrentIdent || session.MacAddress.AsSpan().SequenceEqual(state.Mac))
+                {
+                    session.AutoUpgradeError = state.Error.Length != 0
+                        ? $"Automatic firmware update failed after {MaxAutoUpgradeAttempts} attempts: {state.Error}"
+                        : $"Automatic firmware update gave up after {MaxAutoUpgradeAttempts} attempts: the device still reports older firmware after flashing.";
+                }
+                continue;
+            }
+
+            if (session.HasCurrentIdent)
+            {
+                // The firmware answered, so what it reports is what is on the board.
+                // Only a strictly newer build is flashed: never a downgrade.
+                if (session.Device == null) continue;
+                var firmware = FirmwareEntry.Find(session.Slug);
+                if (firmware == null) continue; // a board this version of Espmon has no firmware for
+                state ??= new AutoUpgradeState();
+                if (now < state.NotBefore) continue;
+                state.Slug = firmware.Slug;
+                state.Mac = session.MacAddress.ToArray();
+                _autoUpgrade[session.SerialNumber] = state;
+                _ = AutoUpgradeAsync(session, firmware, state, verifyMac: false);
+            }
+            else if (state != null && session.IdentFailed && state.Slug.Length != 0 && now >= state.NotBefore)
+            {
+                // An earlier automatic flash didn't finish and the board no longer answers
+                // (the PC slept, say). Finish it, once esptool confirms it's the same board:
+                // a location-based serial number only names the USB port.
+                var firmware = FirmwareEntry.Find(state.Slug);
+                if (firmware == null) { _autoUpgrade.Remove(session.SerialNumber); continue; }
+                _ = AutoUpgradeAsync(session, firmware, state, verifyMac: true);
+            }
+        }
+    }
+
+    async Task AutoUpgradeAsync(SessionController session, FirmwareEntry firmware, AutoUpgradeState state, bool verifyMac)
+    {
+        state.Running = true;
+        session.AutoUpgradeError = string.Empty;
+        session.AutoUpgrading = true;
+        var suspends = PowerGuard.SuspendCount;
+        var stopping = _stopping.Token;
+        try
+        {
+            if (verifyMac)
+            {
+                FlashProgress?.Invoke(session, "Checking the device before finishing its firmware update...", -1);
+                var mac = await session.ReadMacAsync(stopping);
+                if (mac == null || !mac.AsSpan().SequenceEqual(state.Mac))
+                {
+                    // Not the board we were flashing, or nothing answered. Leave it alone.
+                    _autoUpgrade.Remove(session.SerialNumber);
+                    return;
+                }
+            }
+            FlashProgress?.Invoke(session, $"Updating firmware automatically (attempt {state.Attempts + 1} of {MaxAutoUpgradeAttempts})...", -1);
+            await FlashAsync(session, firmware, stopping);
+            // A flash that worked still counts: the attempts are only forgotten once the
+            // board answers with the new build (TryAutoUpgrade). So firmware that keeps
+            // reporting an older build is flashed at most MaxAutoUpgradeAttempts times.
+            state.Attempts++;
+            state.Error = string.Empty;
+            state.NotBefore = DateTime.UtcNow + AutoUpgradeRetryDelay;
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+        {
+            // The service is stopping.
+        }
+        catch (Exception ex)
+        {
+            // A flash cut short by the PC sleeping doesn't count against the board.
+            if (PowerGuard.SuspendCount == suspends) state.Attempts++;
+            state.Error = FirstLine(ex.Message);
+            state.NotBefore = DateTime.UtcNow + AutoUpgradeRetryDelay;
+            Console.Error.WriteLine($"[Espmon.Service] automatic firmware update of {session.PortName} failed (attempt {state.Attempts} of {MaxAutoUpgradeAttempts}): {ex.Message}");
+        }
+        finally
+        {
+            state.Running = false;
+            // TryAutoUpgrade reports giving up on its next pass.
+            if (_sessions.Contains(session)) session.AutoUpgrading = false;
+        }
+    }
+
+    static string FirstLine(string text)
+    {
+        var line = text.AsSpan().Trim();
+        var end = line.IndexOfAny('\r', '\n');
+        if (end > -1) line = line[..end];
+        return line.Length > 200 ? string.Concat(line[..200], "...") : line.ToString();
     }
 
     // ---- helpers ----------------------------------------------------------------

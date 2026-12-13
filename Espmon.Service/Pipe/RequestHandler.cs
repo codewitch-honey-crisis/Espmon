@@ -283,6 +283,7 @@ sealed class RequestHandler
                         var settings = _settings.Update(ServiceFrame.Decode<Settings>(payload));
                         // Applied here as well as at startup; the web server follows the setting itself.
                         _port.DevicesEnabled = settings.DevicesEnabled;
+                        _port.AutoUpgradeFirmware = settings.AutoUpgradeFirmware;
                         return One(cmd, id, new SettingsResponse { Status = ServiceFrame.Ok, Settings = settings });
                     }
                 case CmdWebPairingGet:

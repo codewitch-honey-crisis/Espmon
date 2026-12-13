@@ -51,7 +51,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define SERVICE_PROTOCOL_VERSION 4 // bump on any protocol change; clients must match exactly
+#define SERVICE_PROTOCOL_VERSION 5 // bump on any protocol change; clients must match exactly
 
 enum frame_flags {
     FrameFlagNone = 0,
@@ -489,6 +489,8 @@ typedef struct {
     device_input_t input;
     uint16_t usb_vid;       // USB vendor ID of the port's USB device, 0 if not USB
     uint16_t usb_pid;       // USB product ID, 0 if not USB
+    bool auto_upgrading;    // the service is updating this board's firmware on its own (settings_t.auto_upgrade_firmware)
+    char auto_upgrade_error[256]; // why the last automatic update failed; empty if it didn't
 } session_info_t;
 
 typedef struct {
@@ -536,6 +538,7 @@ typedef struct {
 typedef struct {
     bool devices_enabled; // false: every serial port is released and none are opened
     bool web_enabled;     // false: the browser UI is not served
+    bool auto_upgrade_firmware; // true: flash known devices whose firmware is older than the service's (off by default)
 } settings_t;
 
 typedef struct {

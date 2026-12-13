@@ -3,7 +3,7 @@
 // WebSocket message carries exactly one frame.
 import * as P from './protocol/service_protocol_buffers.js';
 
-export const PROTOCOL_VERSION = 4; // SERVICE_PROTOCOL_VERSION
+export const PROTOCOL_VERSION = 5; // SERVICE_PROTOCOL_VERSION
 
 export class ServiceError extends Error {
   constructor(result, message) {

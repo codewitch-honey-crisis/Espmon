@@ -57,7 +57,11 @@ public sealed class EspmonService : BackgroundService
         _port = await _thread.InvokeAsync(() =>
         {
             // Before Start, so switched-off devices are never opened
-            var port = new PortController(dataPath, _thread) { DevicesEnabled = _settings.Current.DevicesEnabled };
+            var port = new PortController(dataPath, _thread)
+            {
+                DevicesEnabled = _settings.Current.DevicesEnabled,
+                AutoUpgradeFirmware = _settings.Current.AutoUpgradeFirmware
+            };
             port.Start();
             return port;
         });

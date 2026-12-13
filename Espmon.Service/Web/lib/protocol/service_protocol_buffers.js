@@ -2,7 +2,7 @@
 // Wire format: little-endian, variable-length strings.
 import { asBytes, decodeUtf8, decodeUtf16, encodeUtf8Fixed, encodeUtf16Fixed, encodeUtf8Bounded, utf8Bounded, utf16Units, encodeUtf16Into } from './buffers.js';
 
-export const SERVICE_PROTOCOL_MAX_SIZE = 37695;
+export const SERVICE_PROTOCOL_MAX_SIZE = 50759;
 export const FRAME_HEADER_SIZE = 10;
 export const STATUS_SIZE = 259;
 export const EMPTY_REQUEST_SIZE = 0;
@@ -50,16 +50,16 @@ export const DEVICE_INFO_SIZE = 4235;
 export const DEVICE_RESPONSE_SIZE = 4494;
 export const DEVICE_UPDATE_REQUEST_SIZE = 4235;
 export const DEVICE_CHANGED_EVENT_SIZE = 4364;
-export const SESSION_INFO_SIZE = 530;
-export const SESSION_LIST_RESPONSE_SIZE = 34183;
-export const SESSION_RESPONSE_SIZE = 789;
+export const SESSION_INFO_SIZE = 789;
+export const SESSION_LIST_RESPONSE_SIZE = 50759;
+export const SESSION_RESPONSE_SIZE = 1048;
 export const SESSION_SET_SCREEN_REQUEST_SIZE = 69;
 export const SESSION_FLASH_REQUEST_SIZE = 130;
 export const SESSION_SCREEN_EVENT_SIZE = 228;
 export const SESSION_DATA_EVENT_SIZE = 101;
 export const FLASH_PROGRESS_EVENT_SIZE = 198;
-export const SETTINGS_SIZE = 2;
-export const SETTINGS_RESPONSE_SIZE = 261;
+export const SETTINGS_SIZE = 3;
+export const SETTINGS_RESPONSE_SIZE = 262;
 export const WEB_PAIRING_SIZE = 665;
 export const WEB_PAIRING_RESPONSE_SIZE = 924;
 export const FIRMWARE_BOARD_SIZE = 194;
@@ -2905,6 +2905,17 @@ export function sessionInfoRead(u8, offset = 0, outBytesRead = null) {
   if (off + 2 > u8.byteLength) return null;
   result.usbPid = dv.getUint16(off, true);
   off += 2;
+  if (off + 1 > u8.byteLength) return null;
+  result.autoUpgrading = (u8[off]) !== 0;
+  off += 1;
+  { // string autoUpgradeError
+    if (off + 2 > u8.byteLength) return null;
+    const len = dv.getUint16(off, true);
+    off += 2;
+    if (len > 256 || off + len > u8.byteLength) return null;
+    result.autoUpgradeError = decodeUtf8(u8, off, len);
+    off += len;
+  }
   if (outBytesRead) outBytesRead[0] = off - offset;
   return result;
 }
@@ -3020,6 +3031,17 @@ export function sessionInfoWrite(obj, u8, offset = 0) {
   if (off + 2 > u8.byteLength) return -1;
   dv.setUint16(off, obj.usbPid, true);
   off += 2;
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = (obj.autoUpgrading ? 1 : 0) & 0xFF;
+  off += 1;
+  { // string autoUpgradeError
+    const enc = encodeUtf8Bounded(obj.autoUpgradeError, 256);
+    if (off + 2 + enc.length > u8.byteLength) return -1;
+    dv.setUint16(off, enc.length, true);
+    off += 2;
+    u8.set(enc, off);
+    off += enc.length;
+  }
   return off - offset;
 }
 
@@ -3047,6 +3069,8 @@ export function sessionInfoSize(obj) {
   size += 1;
   size += 2;
   size += 2;
+  size += 1;
+  size += 2 + utf8Bounded(obj.autoUpgradeError, 256);
   return size;
 }
 
@@ -3449,6 +3473,9 @@ export function settingsRead(u8, offset = 0, outBytesRead = null) {
   if (off + 1 > u8.byteLength) return null;
   result.webEnabled = (u8[off]) !== 0;
   off += 1;
+  if (off + 1 > u8.byteLength) return null;
+  result.autoUpgradeFirmware = (u8[off]) !== 0;
+  off += 1;
   if (outBytesRead) outBytesRead[0] = off - offset;
   return result;
 }
@@ -3463,11 +3490,15 @@ export function settingsWrite(obj, u8, offset = 0) {
   if (off + 1 > u8.byteLength) return -1;
   u8[off] = (obj.webEnabled ? 1 : 0) & 0xFF;
   off += 1;
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = (obj.autoUpgradeFirmware ? 1 : 0) & 0xFF;
+  off += 1;
   return off - offset;
 }
 
 export function settingsSize(obj) {
   let size = 0;
+  size += 1;
   size += 1;
   size += 1;
   return size;

@@ -163,6 +163,8 @@
                         <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel2Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
                             <local:ScreenView x:Name="currentScreenView" ScalingMode="DpiAware" Width="{x:Bind ViewModel.SelectedSessionEntry.HorizontalResolution, Mode=OneWay}" Height="{x:Bind ViewModel.SelectedSessionEntry.VerticalResolution, Mode=OneWay}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}" />
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.WaitingText, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360" Visibility="{x:Bind ViewModel.SelectedSessionEntry.WaitingVisibility, Mode=OneWay}"/>
+                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeError, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360"
+                                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeErrorVisibility, Mode=OneWay}"/>
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.DisplayName, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionScreenMetrics, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.Input, Mode=OneWay}" HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}"/>
@@ -176,8 +178,8 @@
                         </StackPanel>
                         <!-- flash -->
                         <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel3Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
-                            <TextBlock Text="Flash firmware to device" HorizontalAlignment="Center"/>
-                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" PlaceholderText="Choose...">
+                            <TextBlock Text="{x:Bind ViewModel.FlashPanelTitle, Mode=OneWay}" HorizontalAlignment="Center"/>
+                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" PlaceholderText="Choose..." Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}">
                                 <ComboBox.ItemTemplate>
                                     <DataTemplate x:DataType="local:FirmwareItem">
                                         <TextBlock Text="{x:Bind DisplayName,Mode=OneTime}"/>
@@ -194,8 +196,10 @@
                                 </ItemsControl>
                             </ScrollViewer>
                             <TextBlock Text="{x:Bind ViewModel.FlashMessage,Mode=OneWay}" TextWrapping="Wrap" />
-                            <Button x:Name="flashButton" Content="Flash" HorizontalAlignment="Center" Click="flashButton_Click" />
-                            <Button x:Name="retryConnectButton" Content="Retry Connection" HorizontalAlignment="Center" Click="retryConnectButton_Click"/>
+                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeError, Mode=OneWay}" TextWrapping="Wrap" MaxWidth="360"
+                                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeErrorVisibility, Mode=OneWay}"/>
+                            <Button x:Name="flashButton" Content="Flash" HorizontalAlignment="Center" Click="flashButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}" />
+                            <Button x:Name="retryConnectButton" Content="Retry Connection" HorizontalAlignment="Center" Click="retryConnectButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"/>
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>
@@ -252,6 +256,10 @@
 
                     <CheckBox Content="Enable devices" IsChecked="{x:Bind ViewModel.DevicesEnabled, Mode=TwoWay}"/>
                     <TextBlock Text="When this is off, Espmon releases every serial port so other tools can use them." TextWrapping="Wrap"
+                               Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="28,-8,0,0"/>
+
+                    <CheckBox Content="Automatically upgrade device firmware" IsChecked="{x:Bind ViewModel.AutoUpgradeFirmware, Mode=TwoWay}"/>
+                    <TextBlock Text="When a known device has older firmware than this version of Espmon, flash the new firmware automatically. Idle sleep is held off while a device is being flashed." TextWrapping="Wrap"
                                Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="28,-8,0,0"/>
 
                     <CheckBox Content="Allow web access" IsChecked="{x:Bind ViewModel.WebEnabled, Mode=TwoWay}"/>

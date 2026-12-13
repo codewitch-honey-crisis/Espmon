@@ -31,7 +31,8 @@ public sealed class ServiceSettings
     {
         lock (_sync)
         {
-            if (settings.DevicesEnabled == _current.DevicesEnabled && settings.WebEnabled == _current.WebEnabled) return _current;
+            if (settings.DevicesEnabled == _current.DevicesEnabled && settings.WebEnabled == _current.WebEnabled
+                && settings.AutoUpgradeFirmware == _current.AutoUpgradeFirmware) return _current;
             Save(_path, settings);
             _current = settings;
         }
@@ -39,7 +40,8 @@ public sealed class ServiceSettings
         return settings;
     }
 
-    static Settings Defaults => new() { DevicesEnabled = true, WebEnabled = true };
+    // Automatic firmware updates are off unless the user turns them on.
+    static Settings Defaults => new() { DevicesEnabled = true, WebEnabled = true, AutoUpgradeFirmware = false };
 
     static Settings Load(string path)
     {
@@ -51,6 +53,7 @@ public sealed class ServiceSettings
             if (JsonObject.ReadFrom(reader) is not JsonObject doc) return result;
             if (doc.TryGetValue("devices_enabled", out var devices) && devices is bool d) result.DevicesEnabled = d;
             if (doc.TryGetValue("web_enabled", out var web) && web is bool w) result.WebEnabled = w;
+            if (doc.TryGetValue("auto_upgrade_firmware", out var auto) && auto is bool a) result.AutoUpgradeFirmware = a;
         }
         catch (Exception ex)
         {
@@ -65,7 +68,8 @@ public sealed class ServiceSettings
         var doc = new JsonObject
         {
             { "devices_enabled", settings.DevicesEnabled },
-            { "web_enabled", settings.WebEnabled }
+            { "web_enabled", settings.WebEnabled },
+            { "auto_upgrade_firmware", settings.AutoUpgradeFirmware }
         };
         // Write then replace, so a crash mid-write can't leave a truncated file.
         var temp = path + ".tmp";

@@ -58,6 +58,8 @@ static class ProtocolMapper
         PixelSize = session.PixelSize,
         Input = session.Input,
         UsbVid = session.UsbVid,
-        UsbPid = session.UsbPid
+        UsbPid = session.UsbPid,
+        AutoUpgrading = session.AutoUpgrading,
+        AutoUpgradeError = session.AutoUpgradeError
     };
 }

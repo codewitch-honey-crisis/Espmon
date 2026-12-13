@@ -192,6 +192,7 @@ internal partial class EspSerialSession : IDisposable
 
     byte _txSeq = 0x3F;                  // last DATA seq sent; first send -> 0
     byte _expectedRxSeq = 0;                     // next DATA seq we expect to receive
+    bool _rxSynced;                              // false until the first DATA frame after Open
     bool _awaiting;                             // a sent DATA frame is unacked
     byte[]? _retain;                            // last DATA frame bytes, for resend
                                                 // chunk 2 also adds: _ackTimeoutMs, _maxRetries, _retries, _sendQueue, _ackTimer
@@ -646,6 +647,15 @@ internal partial class EspSerialSession : IDisposable
         }
         return tcs.Task;
     }
+    /// <summary>
+    /// A sent frame hasn't been acknowledged yet. The ARQ timer keeps resending it on its
+    /// own, so there's no point queueing another copy behind it.
+    /// </summary>
+    public bool IsAwaitingAck
+    {
+        get { lock (_arq) return _awaiting; }
+    }
+
     public bool IsOpen
     {
         get
@@ -730,7 +740,21 @@ internal partial class EspSerialSession : IDisposable
         }
 
         byte cmd = (byte)(rawCmd - 128);               // DATA frame
-        byte expected; lock (_arq) expected = _expectedRxSeq;
+        byte expected;
+        lock (_arq)
+        {
+            // The board only resets its numbering after 5 s without hearing from us, so
+            // when we reconnect sooner (service restart, recovered link) its frames carry
+            // on from where they were. Take the first intact frame's seq as the start
+            // instead of insisting on 0, which would NACK it forever. The CRC has been
+            // checked, so the seq is trustworthy.
+            if (!_rxSynced)
+            {
+                _expectedRxSeq = seq;
+                _rxSynced = true;
+            }
+            expected = _expectedRxSeq;
+        }
 
         if (seq == expected)
         {
@@ -756,6 +780,7 @@ internal partial class EspSerialSession : IDisposable
         {
             _txSeq = 0x3F;          // first Send -> seq 0
             _expectedRxSeq = 0;
+            _rxSynced = false;
             _awaiting = false;
             _retries = 0;
             _sendQueue.Clear();

@@ -23,7 +23,8 @@ public sealed partial class SessionEntry
     public Visibility WaitingVisibility => !IsReady ? Visibility.Visible : Visibility.Collapsed;
     public string WaitingText => IsOffline
         ? "This device isn't plugged in. Changes to its screens apply the next time it's connected."
-        : "Waiting for device...";
+        : AutoUpgrading ? "Updating the device's firmware..." : "Waiting for device...";
+    public Visibility AutoUpgradeErrorVisibility => AutoUpgradeError.Length != 0 ? Visibility.Visible : Visibility.Collapsed;
     public Visibility DeleteVisibility => HasDevice ? Visibility.Visible : Visibility.Collapsed;
     public Visibility CanFlashVisibility => CanFlash ? Visibility.Visible : Visibility.Collapsed;
 

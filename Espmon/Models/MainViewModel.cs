@@ -43,6 +43,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     ProviderEntry? _selectedProvider;
     int _devicePanelIndex;
     bool _flashInProgress;
+    // The flash panel is showing an update the service started on its own.
+    bool _showingAutoUpgrade;
     FlashLog? _flashLog;
     string _screensMessage = string.Empty;
     string _devicesMessage = string.Empty;
@@ -95,7 +97,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         client.SessionScreen += e => { if (IsSelectedSession(e.SerialNumber)) DeviceScreenChanged?.Invoke(e.Format); };
         client.SessionCleared += serial => { if (IsSelectedSession(serial)) DeviceScreenChanged?.Invoke(null); };
         client.SessionData += e => { if (IsSelectedSession(e.SerialNumber)) DeviceDataChanged?.Invoke(e.Data); };
-        client.FlashProgress += e => { if (IsSelectedSession(e.SerialNumber)) _flashLog?.Report(e.Action, e.Progress); };
+        client.FlashProgress += e =>
+        {
+            if (!IsSelectedSession(e.SerialNumber)) return;
+            if (_flashLog == null) SyncAutoUpgrade();
+            _flashLog?.Report(e.Action, e.Progress);
+        };
         client.SessionChanged += info => { if (IsSelectedSession(info.SerialNumber)) OnSelectedSessionChanged(); };
         store.Sessions.CollectionChanged += (_, _) =>
         {
@@ -142,6 +149,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _screenEditor?.Session?.Reset();
         _deviceEditor?.Session?.Reset();
         _flashInProgress = false;
+        _showingAutoUpgrade = false;
+        _flashLog = null;
         Notify(nameof(IsConnected));
         Notify(nameof(WebNotListeningVisibility));
         ServiceLost?.Invoke(this, EventArgs.Empty);
@@ -325,6 +334,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         FlashMessage = string.Empty;
         DevicesMessage = string.Empty;
         Log.Clear();
+        if (_showingAutoUpgrade) _flashLog = null;
+        _showingAutoUpgrade = false;
+        SyncAutoUpgrade();
         UpdateDevicePanel(selectionChanged: true);
         NotifySessionProperties();
         await ShowCurrentDeviceScreenAsync();
@@ -339,6 +351,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var device = _selectedSession is { HasDevice: true } s ? s.DeviceName : null;
         // The device answered (or was forgotten): show its screen list.
         if (_deviceEditor != null && !string.Equals(oldDevice, device, StringComparison.OrdinalIgnoreCase)) _ = _deviceEditor.SelectAsync(device);
+        SyncAutoUpgrade();
         UpdateDevicePanel(selectionChanged: false);
         NotifySessionProperties();
     }
@@ -372,10 +385,38 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Notify(nameof(DevicePanel3Visibility));
         Notify(nameof(SelectedSessionScreenMetrics));
         Notify(nameof(ConnectVisibility));
+        Notify(nameof(FlashPanelTitle));
+        Notify(nameof(ManualFlashVisibility));
         Notify(nameof(SessionScreenListVisibility));
         Notify(nameof(SelectedDeviceScreenIndex));
         Notify(nameof(DeviceScreenListReadOnlyMessage));
         Notify(nameof(SelectedSessionEntry));
+    }
+
+    /// <summary>
+    /// Shows an automatic firmware update of the selected device (the service starts
+    /// these itself when "Automatically upgrade device firmware" is on) on the flash
+    /// panel, with its progress, the same way as a flash started from here.
+    /// </summary>
+    void SyncAutoUpgrade()
+    {
+        if (_flashInProgress) return; // a flash started from here owns the log
+        var running = _selectedSession is { AutoUpgrading: true };
+        if (running && !_showingAutoUpgrade)
+        {
+            _showingAutoUpgrade = true;
+            Log.Clear();
+            _flashLog = new FlashLog(Log);
+            FlashMessage = string.Empty;
+        }
+        else if (!running && _showingAutoUpgrade)
+        {
+            _showingAutoUpgrade = false;
+            _flashLog = null;
+            Log.Clear();
+            // As after a flash from here: leave the flash panel for whatever the device does next.
+            DevicePanelIndex = 0;
+        }
     }
 
     /// <summary>Picks the panel for the selected port: connect (0), live view (1) or flash (2).</summary>
@@ -386,6 +427,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (s == null) { DevicePanelIndex = 0; return; }
         // Not plugged in: the live view panel, which shows its screen list.
         if (s.IsOffline) { DevicePanelIndex = 1; return; }
+        if (s.AutoUpgrading) { DevicePanelIndex = 2; return; }
         switch (s.Status)
         {
             case SessionStatus.RequiresFlash:
@@ -419,6 +461,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public Visibility DevicePanel1Visibility => _devicePanelIndex == 0 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility DevicePanel2Visibility => _devicePanelIndex == 1 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility DevicePanel3Visibility => _devicePanelIndex == 2 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
+    public string FlashPanelTitle => _selectedSession is { AutoUpgrading: true } ? "Updating firmware automatically" : "Flash firmware to device";
+    /// <summary>The board list and buttons on the flash panel; hidden while the service flashes on its own.</summary>
+    public Visibility ManualFlashVisibility => _selectedSession is { AutoUpgrading: true } ? Visibility.Collapsed : Visibility.Visible;
     public Visibility ConnectVisibility => _selectedSession is { IsClosed: true, IsOffline: false } ? Visibility.Visible : Visibility.Collapsed;
     // A device that isn't plugged in can still have its screen list edited.
     public Visibility SessionScreenListVisibility => _selectedSession is { IsReady: true } or { IsOffline: true } ? Visibility.Visible : Visibility.Collapsed;
@@ -639,6 +684,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    public bool AutoUpgradeFirmware
+    {
+        get => _settings.AutoUpgradeFirmware;
+        set
+        {
+            if (value == _settings.AutoUpgradeFirmware) return;
+            var wanted = _settings;
+            wanted.AutoUpgradeFirmware = value;
+            _ = ApplySettingsAsync(wanted);
+        }
+    }
+
     public string SettingsMessage
     {
         get => _settingsMessage;
@@ -706,6 +763,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         Notify(nameof(DevicesEnabled));
         Notify(nameof(WebEnabled));
+        Notify(nameof(AutoUpgradeFirmware));
         Notify(nameof(WebUrl));
         Notify(nameof(WebUri));
         Notify(nameof(PairingCode));
