@@ -64,7 +64,7 @@ Espmon runs one service for the whole PC, because only one program can drive the
 ### To build:
 - you need Visual Studio 2026 (C# and C++)
 - you need a recent copy of python installed and in your path.
-- You need the ESP-IDF 5.x Installed
+- You need the ESP-IDF ~5.5 Installed
 
 Open `Espmon.slnx` in Visual Studio, right click on the Installer project, and click Publish to create a distribution (Installer.exe in the solution folder). See [Developer notes](#developer-notes) for details.
 
@@ -394,7 +394,7 @@ buffers_gen_cs12.py               htcw_buffers C# generator
 
 ## Building
 
-To build the solution, you need Visual Studio 2026 with C# and C++ workloads installed. You also need Python on your PATH and ESP-IDF 5.x installed.
+To build the solution, you need Visual Studio 2026 with C# and C++ workloads installed. You also need Python on your PATH and ESP-IDF ~5.5 installed.
 
 In order to build the complete solution, you simply need to publish the Installer project. That will build everything else as needed, and create the Installer.exe and a zip file with all the other binaries.
 
