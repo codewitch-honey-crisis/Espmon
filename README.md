@@ -21,7 +21,9 @@ The application allows you to flash the devices straight from the application.
 
 The monitoring runs in the Espmon service, which starts with Windows, so your devices show data as soon as Windows boots, whether or not anyone runs the application. The application is how you edit screens, set up devices and flash them. It talks to the service, and needs the service running: if it isn't, the application tells you and offers to start it (this asks for administrator rights).
 
-To install, run Installer.exe and pick a folder. Tick **Launch Espmon after install** to have it open when the install finishes (it starts as you, not as administrator). It installs the application and the service, sets the service to start automatically and starts it, and can create shortcuts. If you're upgrading from a version that kept your screens and devices in your user profile, the installer offers to copy them over. To remove Espmon, run Uninstall.exe from the install folder. It removes the service, the application, your screens and devices, and the shortcuts, so export any screens you want to keep first.
+To install, run Installer.exe, pick a folder, and choose who can edit: **Just me** or **Everyone on this PC** (see [Who can edit](#who-can-edit)). Windows asks for administrator permission, because the service is installed for the whole PC; if someone else types the administrator password, the install is still for you. Tick **Launch Espmon after install** to have it open when the install finishes (it starts as you, not as administrator). It installs the application and the service, sets the service to start automatically and starts it, and can create shortcuts. If you're upgrading from a version that kept your screens and devices in your user profile, the installer offers to copy them over.
+
+Espmon appears in Settings > Apps. Uninstalling it from there (or running Uninstall.exe from the install folder) removes Espmon for everyone: the service, the application, the screens and devices, and everyone's shortcuts, so export any screens you want to keep first. When Espmon is installed per person, an editor is first offered **Remove my access** instead, which leaves Espmon running for everyone else and needs no administrator permission.
 
 Your screens and devices live in the `data` folder inside the install folder. Reinstalling or upgrading keeps that folder.
 
@@ -48,6 +50,16 @@ Several copies of the application can be open at once, for example on two user a
 - Changes are saved as you type, as long as every field is valid. While a field is invalid, nothing is saved, the editor says what's wrong, and you keep the lock until you fix it or click **Discard changes**.
 - After 10 seconds without typing, with everything valid, the lock is released.
 - Closing the application, or the application crashing, releases its locks.
+
+### Who can edit
+
+Espmon runs one service for the whole PC, because only one program can drive the devices. Anyone signed in to the PC can **view**: open Espmon, look at the screens and devices, switch which screen a device shows, and pair a phone, just as anyone in the room can look at the devices and tap them. **Editing** (changing screens and devices, flashing, settings and providers) is for the members of a local Windows group called **Espmon Users**.
+
+- **Just me**: you're added to Espmon Users. Others who run the installer and choose Just me are added too. Everyone else can view, and Espmon tells them so.
+- **Everyone on this PC**: the group holds *Authenticated Users*, so everyone can edit, as in earlier versions.
+- If Espmon is already installed for everyone, choosing Just me only adds your shortcuts. The installer never narrows who can edit, so upgrading an earlier version keeps everyone editing. To limit it, remove *Authenticated Users* from Espmon Users and add the people who should edit, in Computer Management or with `net localgroup "Espmon Users" <name> /add` (Windows Home has no Computer Management for groups).
+- Changes take effect within 30 seconds, without signing out or restarting Espmon. Someone taken out of the group drops to view only, and loses any edit in progress that wasn't saved.
+- Administrators can always add themselves, so this keeps people on the PC from changing each other's setup; it isn't protection from an administrator.
 
 ### To build:
 - you need Visual Studio 2026 (C# and C++)

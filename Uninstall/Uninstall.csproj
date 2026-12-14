@@ -31,4 +31,12 @@
     <!-- the executable host -->
   </PropertyGroup>
 
+  <!-- Who can edit, and the Programs list entries: shared with the installer. -->
+  <ItemGroup>
+    <Compile Include="..\Installer\AccessSetup.cs" Link="AccessSetup.cs" />
+  </ItemGroup>
+  <!-- "Remove my access" asks the service, over its pipe. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Espmon.Service.Client\Espmon.Service.Client.csproj" />
+  </ItemGroup>
 </Project>

@@ -78,6 +78,29 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public bool IsConnected => _store != null;
 
+    // ---- access -------------------------------------------------------------------
+
+    /// <summary>
+    /// This Windows account may change things. When false it may only look at screens and
+    /// devices and switch which screen a device shows; the rest of the UI is disabled.
+    /// </summary>
+    public bool IsEditor => _store?.Client.IsEditor ?? true;
+
+    /// <summary>The "view only" banner across the top of the window.</summary>
+    public Visibility ViewOnlyVisibility => _store != null && !IsEditor ? Visibility.Visible : Visibility.Collapsed;
+
+    void NotifyAccess()
+    {
+        Notify(nameof(IsEditor));
+        Notify(nameof(ViewOnlyVisibility));
+        Notify(nameof(CanAddProvider));
+        Notify(nameof(CanForgetBrowsers));
+        Notify(nameof(IsDeviceScreenListReadOnly));
+        Notify(nameof(DeviceScreenListReadOnlyMessage));
+        Notify(nameof(ConnectVisibility));
+        Notify(nameof(ManualFlashVisibility));
+    }
+
     /// <summary>Connects to the service and loads everything. False if it isn't running.</summary>
     public async Task<bool> ConnectAsync()
     {
@@ -133,6 +156,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         client.SettingsChanged += settings => { _settings = settings; NotifySettings(); };
         client.WebPairingChanged += SetPairing;
+        client.AccessChanged += _ => { NotifyAccess(); ProgramsEntry.Sync(client.IsEditor); };
+        ProgramsEntry.Sync(client.IsEditor);
         await Run(async () =>
         {
             _settings = await client.GetSettingsAsync();
@@ -463,8 +488,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public Visibility DevicePanel3Visibility => _devicePanelIndex == 2 && _selectedSession != null ? Visibility.Visible : Visibility.Collapsed;
     public string FlashPanelTitle => _selectedSession is { AutoUpgrading: true } ? "Updating firmware automatically" : "Flash firmware to device";
     /// <summary>The board list and buttons on the flash panel; hidden while the service flashes on its own.</summary>
-    public Visibility ManualFlashVisibility => _selectedSession is { AutoUpgrading: true } ? Visibility.Collapsed : Visibility.Visible;
-    public Visibility ConnectVisibility => _selectedSession is { IsClosed: true, IsOffline: false } ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ManualFlashVisibility => _selectedSession is { AutoUpgrading: true } || !IsEditor ? Visibility.Collapsed : Visibility.Visible;
+    // Opening a port and flashing are for editors; a viewer sees the device once someone else has connected it.
+    public Visibility ConnectVisibility => _selectedSession is { IsClosed: true, IsOffline: false } && IsEditor ? Visibility.Visible : Visibility.Collapsed;
     // A device that isn't plugged in can still have its screen list edited.
     public Visibility SessionScreenListVisibility => _selectedSession is { IsReady: true } or { IsOffline: true } ? Visibility.Visible : Visibility.Collapsed;
 
@@ -500,13 +526,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (_deviceSession?.ValidationMessage is { } message) DevicesMessage = message;
     }
 
-    /// <summary>Someone else is editing the selected device's screen list.</summary>
-    public bool IsDeviceScreenListReadOnly => _deviceEditor?.Session?.IsLockedElsewhere == true;
+    /// <summary>
+    /// Someone else is editing the selected device's screen list, or this account may only
+    /// view. Either way the device's current screen can still be switched.
+    /// </summary>
+    public bool IsDeviceScreenListReadOnly => _deviceEditor?.Session?.IsLockedElsewhere == true || (_store != null && !IsEditor);
 
     public string DeviceScreenListReadOnlyMessage
-        => _deviceEditor?.Session is { IsLockedElsewhere: true } session
-            ? $"This device is being edited in another Espmon window{(string.IsNullOrEmpty(session.LockOwner) ? "" : $" ({session.LockOwner})")}."
-            : string.Empty;
+        => _store != null && !IsEditor
+            ? "You can switch which screen this device shows, but not change its list."
+            : _deviceEditor?.Session is { IsLockedElsewhere: true } session
+                ? $"This device is being edited in another Espmon window{(string.IsNullOrEmpty(session.LockOwner) ? "" : $" ({session.LockOwner})")}."
+                : string.Empty;
 
     public string DevicesMessage { get => _devicesMessage; private set { _devicesMessage = value; Notify(); } }
     public string ConnectMessage { get => _connectMessage; private set { _connectMessage = value; Notify(); } }
@@ -658,7 +689,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public string ProvidersMessage { get => _providersMessage; private set { _providersMessage = value; Notify(); } }
 
     /// <summary>False while a provider is being added (the UAC prompt may be up).</summary>
-    public bool CanAddProvider => _store != null && !_addingProvider;
+    public bool CanAddProvider => _store != null && !_addingProvider && IsEditor;
 
     /// <summary>
     /// Adds a provider plugin through Espmon.Elevation, which asks for administrator
@@ -764,7 +795,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         1 => "1 browser is paired.",
         var n => $"{n} browsers are paired."
     };
-    public bool CanForgetBrowsers => _pairing.PairedCount > 0;
+    public bool CanForgetBrowsers => _pairing.PairedCount > 0 && IsEditor;
 
     /// <summary>"Espmon 5.5.1": EspmonVersion from Directory.Build.props, which every project
     /// gets as its InformationalVersion.</summary>

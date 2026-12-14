@@ -9,7 +9,7 @@
     <StackPanel>
         <local:ScreenView x:Name="screenView" Hit="screenView_Hit" MinWidth="640" MinHeight="480" MaxHeight="600" MaxWidth="1024" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
         <InfoBar x:Name="lockBanner"
-                 IsOpen="{x:Bind IsLockedElsewhere, Mode=OneWay}"
+                 IsOpen="{x:Bind IsReadOnly, Mode=OneWay}"
                  IsClosable="False"
                  Severity="Warning"
                  Title="Read only"

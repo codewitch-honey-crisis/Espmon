@@ -52,7 +52,20 @@
 //   SYSTEM, so adding one is for administrators: Espmon.Elevation copies the DLL
 //   in and then sends CmdProviderAdd itself, and the service refuses it from any
 //   connection whose client isn't an elevated administrator. Removing one is open
-//   to everyone, like every other edit. Built-in providers can't be removed.
+//   to every editor, like every other edit. Built-in providers can't be removed.
+//
+// ACCESS
+//   Every connection is a viewer or an editor (access_level_t). Browsers are
+//   always viewers. A pipe client's level is decided on its first frame, from
+//   the Windows account it runs as: members of the local group named in the
+//   data folder's access.json are editors (if that group holds Authenticated
+//   Users, every signed-in user is), as are SYSTEM and elevated administrators.
+//   Everyone else is a viewer. Without an access.json (a development build, or
+//   a service not yet set up by the installer) every pipe client is an editor.
+//   hello_response_t says which level the connection got. The service re-checks
+//   every 30 seconds and sends EventAccessChanged to a connection whose level
+//   changed, whatever it subscribed to; a demoted connection loses its edit locks.
+//   A command a viewer may not use fails with ResultAccessDenied.
 //
 //   A device's screen_index is runtime state (it changes whenever someone
 //   presses the button on the device), so it does not bump the device
@@ -62,7 +75,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define SERVICE_PROTOCOL_VERSION 6 // bump on any protocol change; clients must match exactly
+#define SERVICE_PROTOCOL_VERSION 7 // bump on any protocol change; clients must match exactly
 
 enum frame_flags {
     FrameFlagNone = 0,
@@ -107,6 +120,7 @@ typedef enum {
     CmdWebForgetBrowsers,      // empty_request_t            -> web_pairing_response_t (unpairs every browser, new code)
     CmdProviderAdd,            // provider_add_request_t     -> provider_response_t (elevated administrators only; see PROVIDER PLUGINS)
     CmdProviderRemove,         // provider_remove_request_t  -> provider_response_t (plugins only)
+    CmdRemoveOwnAccess,        // empty_request_t            -> remove_own_access_response_t (editors; see ACCESS)
 
     // events (service -> client, request_id 0)
     EventSessionChanged = 128, // session_info_t       (group: EventsSessions)
@@ -123,7 +137,8 @@ typedef enum {
     EventLockChanged,          // lock_info_t          (group: EventsLocks)
     EventSettingsChanged,      // settings_t           (group: EventsSettings)
     EventWebPairingChanged,    // web_pairing_t        (group: EventsSettings)
-    EventProviderRemoved       // name_key_t (the identifier) (group: EventsProviders)
+    EventProviderRemoved,      // name_key_t (the identifier) (group: EventsProviders)
+    EventAccessChanged         // access_changed_event_t (to the one connection whose level changed; no group)
 } service_command_t;
 
 // bit flags for subscribe_request_t.events
@@ -149,13 +164,19 @@ typedef enum {
     ResultInvalid,
     ResultUnavailable,
     ResultUnknownCommand,
-    ResultLocked              // someone else holds the edit lock
+    ResultLocked,             // someone else holds the edit lock
+    ResultAccessDenied        // a viewer asked for something only an editor may do
 } service_result_t;
 
 typedef enum {
     LockScreen = 0,
     LockDevice = 1
 } lock_kind_t;
+
+typedef enum {
+    AccessViewer = 0,   // look at screens and devices, switch a device's screen
+    AccessEditor = 1    // everything else too
+} access_level_t;
 
 typedef enum {
     Closed = 0,
@@ -236,7 +257,23 @@ typedef struct {
     uint16_t firmware_version_minor;
     uint64_t firmware_build;
     uint32_t client_id;       // identifies this connection in lock_info_t.owner_id
+    access_level_t access_level;
 } hello_response_t;
+
+// ---- access ----------------------------------------------------------------
+
+// CmdRemoveOwnAccess takes the caller's own Windows account out of the editors'
+// group. Only that account: the service takes it from the connection, never
+// from the request. The connection becomes a viewer (EventAccessChanged follows).
+// Fails with ResultInvalid when every signed-in user is an editor.
+typedef struct {
+    status_t status;
+    bool group_empty;         // nobody is left who can edit
+} remove_own_access_response_t;
+
+typedef struct {
+    access_level_t access_level;
+} access_changed_event_t;
 
 typedef struct {
     uint32_t events; // service_events flags; replaces the previous mask

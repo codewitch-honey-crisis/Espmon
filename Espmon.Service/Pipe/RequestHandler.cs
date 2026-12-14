@@ -36,15 +36,58 @@ sealed class RequestHandler
     const ServiceEvents BrowserEvents = ServiceEvents.EventsScreens | ServiceEvents.EventsDevices
         | ServiceEvents.EventsSessions | ServiceEvents.EventsSessionData;
 
-    public RequestHandler(PortController port, ControllerThread thread, EditLocks locks, ServiceSettings settings, BrowserPairing pairing, CancellationToken stopping)
+    // What a viewer's application may do: what a browser may, plus the read-only lists the
+    // application shows (who is editing what, providers, firmware, settings), looking for
+    // newly plugged-in ports, and the pairing code, so a viewer can pair a phone. No sensor
+    // queries: a viewer sees only saved screens.
+    static readonly HashSet<ServiceCommand> ViewerCommands =
+    [
+        .. BrowserCommands,
+        CmdLockList, CmdProviderList, CmdFirmwareList, CmdSettingsGet, CmdWebPairingGet, CmdSessionRefresh
+    ];
+
+    public RequestHandler(PortController port, ControllerThread thread, EditLocks locks, ServiceSettings settings, BrowserPairing pairing, AccessPolicy access, CancellationToken stopping)
     {
         _port = port;
         _thread = thread;
         _locks = locks;
         _settings = settings;
         _pairing = pairing;
+        Access = access;
         _queries = new HardwareQueries(port);
         _stopping = stopping;
+    }
+
+    /// <summary>Who may edit. Read by each connection on its first frame.</summary>
+    public AccessPolicy Access { get; }
+
+    /// <summary>Raised after someone left the editors' group, so every connection is re-checked now.</summary>
+    public event Action? MembershipChanged;
+
+    static bool IsAllowed(ClientConnection client, ServiceCommand cmd) =>
+        client.IsBrowser ? BrowserCommands.Contains(cmd) : client.IsEditor || ViewerCommands.Contains(cmd);
+
+    static byte[] Denied(ClientConnection client, ServiceCommand cmd, uint id) => client.IsBrowser
+        ? Error(cmd, id, ServiceResult.ResultUnknownCommand, "Not available from a browser.")
+        : Error(cmd, id, ServiceResult.ResultAccessDenied, "You can only view Espmon on this PC. Ask someone who can edit it to add you.");
+
+    /// <summary>
+    /// Gives <paramref name="client"/> a new level. A connection that can no longer edit loses
+    /// its edit locks and drafts, as if it had disconnected. Either way it is told. Controller thread only.
+    /// </summary>
+    public void ApplyLevel(ClientConnection client, AccessLevel level)
+    {
+        if (client.IsBrowser || client.Level == level) return;
+        client.Level = level;
+        if (level != AccessLevel.AccessEditor) Forget(client);
+        try
+        {
+            client.Send(ServiceFrame.Encode(ServiceCommand.EventAccessChanged, 0, false, new AccessChangedEvent { AccessLevel = level }));
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Espmon.Service] could not tell client {client.Name} its access changed: {ex.Message}");
+        }
     }
 
     /// <summary>A client disconnected: drop its locks and cached state. Controller thread only.</summary>
@@ -63,14 +106,20 @@ sealed class RequestHandler
     {
         var cmd = header.Command;
         var id = header.RequestID;
-        if (client.IsBrowser && !BrowserCommands.Contains(cmd))
+        if (!IsAllowed(client, cmd))
         {
-            client.Send(Error(cmd, id, ServiceResult.ResultUnknownCommand, "Not available from a browser."));
+            client.Send(Denied(client, cmd, id));
             return;
         }
+        // Checked again on the controller thread, where levels change, so a request already
+        // queued when its connection lost editing is refused rather than run.
         var work = cmd is CmdSessionFlash or CmdSessionReset
-            ? _thread.InvokeAsync(() => HandleLongRunningAsync(cmd, id, payload))
-            : _thread.InvokeAsync(() => Handle(client, cmd, id, payload));
+            ? _thread.InvokeAsync(() => IsAllowed(client, cmd)
+                ? HandleLongRunningAsync(cmd, id, payload)
+                : Task.FromResult<List<byte[]>>([Denied(client, cmd, id)]))
+            : _thread.InvokeAsync(() => IsAllowed(client, cmd)
+                ? Handle(client, cmd, id, payload)
+                : [Denied(client, cmd, id)]);
         List<byte[]> frames;
         try
         {
@@ -102,13 +151,26 @@ sealed class RequestHandler
                             FirmwareVersionMajor = FirmwareBuild.VersionMajor,
                             FirmwareVersionMinor = FirmwareBuild.VersionMinor,
                             FirmwareBuild = FirmwareBuild.Timestamp,
-                            ClientID = client.Id
+                            ClientID = client.Id,
+                            AccessLevel = client.Level
                         });
                     }
                 case CmdSubscribe:
+                    // A viewer's application may follow everything it can see, editors' changes included.
                     client.Subscriptions = (ServiceEvents)(byte)(ServiceFrame.Decode<SubscribeRequest>(payload).Events
                         & (uint)(client.IsBrowser ? BrowserEvents : ServiceEvents.EventsAll));
                     return Ok(cmd, id);
+
+                case CmdRemoveOwnAccess:
+                    {
+                        // Only the account this connection was identified as, never one named by the client.
+                        var user = client.UserSid
+                            ?? throw new ServiceException(ServiceResult.ResultInvalid, "Could not tell which Windows account you are.");
+                        var empty = Access.RemoveMember(user);
+                        // Answer first, then re-check: the AccessChanged event follows the response.
+                        _thread.Post(_ => MembershipChanged?.Invoke(), null);
+                        return One(cmd, id, new RemoveOwnAccessResponse { Status = ServiceFrame.Ok, GroupEmpty = empty });
+                    }
 
                 case CmdHardwareEvaluate:
                     return EvaluateHardware(cmd, id, ServiceFrame.Decode<HardwareEvaluateRequest>(payload).Query);
@@ -204,9 +266,10 @@ sealed class RequestHandler
                 case CmdScreenEvaluate:
                     {
                         var req = ServiceFrame.Decode<ScreenEvaluateRequest>(payload);
-                        if (client.IsBrowser && !string.IsNullOrWhiteSpace(req.Json))
+                        if (!client.IsEditor && !string.IsNullOrWhiteSpace(req.Json))
                         {
-                            throw new ServiceException(ServiceResult.ResultInvalid, "A browser can only evaluate saved screens.");
+                            throw new ServiceException(client.IsBrowser ? ServiceResult.ResultInvalid : ServiceResult.ResultAccessDenied,
+                                "Only saved screens can be shown here; previewing unsaved changes is for editors.");
                         }
                         var screen = string.IsNullOrWhiteSpace(req.Json)
                             ? _port.GetScreen(req.Name)

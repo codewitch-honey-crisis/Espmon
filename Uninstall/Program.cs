@@ -1,6 +1,10 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+using Espmon.Service;
+using Espmon.Setup;
 
 // Espmon uninstaller.
 //
@@ -16,9 +20,17 @@ using System.Runtime.InteropServices;
 // the reboot flag; the temp copy schedules its own removal on reboot silently, since that
 // leftover is harmless and clears at the next boot regardless.
 //
+// Who it removes:
+//   * Installed for everyone (or by a version from before access levels): Espmon, for
+//     everyone, after a UAC prompt.
+//   * Installed per user, run by someone who can edit: a choice between removing only their
+//     own access (no UAC: the service, running as SYSTEM, takes the caller out of the
+//     editors' group) and removing Espmon for everyone (UAC). The last editor to leave is
+//     asked whether to remove Espmon too.
+//
 // Build notes (outside this file):
-//   * Ship with a requireAdministrator manifest, like the installer -- SCM control and
-//     HKLM PendingFileRenameOperations both need elevation.
+//   * Ships with an asInvoker manifest: it runs as the person, and relaunches itself as
+//     administrator (--full) only to remove Espmon for everyone.
 //   * Compile as WinExe (OutputType) so there's no console-window flash; all UI is
 //     message boxes with a NULL owner.
 internal static unsafe partial class Program
@@ -43,9 +55,14 @@ internal static unsafe partial class Program
     {
         try
         {
-            // The relocated worker is launched with two args: [installDir, parentPid].
-            // A bare launch (no args) is the original instance.
-            if (args.Length >= 2)
+            // --full [pid]: the elevated copy that removes Espmon for everyone (already confirmed).
+            // --remove-user <sid>: the elevated fallback for "Remove my access" when the service is down.
+            // [installDir, pid...]: the relocated worker. No arguments: the person's own launch.
+            if (args.Length >= 1 && args[0] == "--full")
+                RunFull(args.Length >= 2 && int.TryParse(args[1], out int caller) ? caller : 0);
+            else if (args.Length >= 2 && args[0] == "--remove-user")
+                return RemoveUserElevated(args[1]);
+            else if (args.Length >= 2)
                 RunWorker(args);
             else
                 RunFirstInstance();
@@ -79,12 +96,135 @@ internal static unsafe partial class Program
             return;
         }
 
+        // A per-user install, run by one of its editors: they may just want out.
+        var user = AccessSetup.CurrentUser();
+        string dataDir = Path.Combine(installDir, "data");
+        if (AccessSetup.ReadMode() == AccessMode.PerUser && AccessSetup.IsEditor(dataDir, user))
+        {
+            int choice = MessageBoxW(0,
+                "Do you want to remove only your own access to " + AppName + "?\n\n" +
+                "Yes: remove your access. " + AppName + " keeps running its devices, and everyone else who " +
+                "can edit it keeps their access. Your shortcuts and your entry in Settings > Apps are removed. " +
+                "You can still view it.\n\n" +
+                "No: uninstall " + AppName + " for everyone on this PC (needs administrator permission). This " +
+                "removes the service, the screens and devices, and every shortcut.\n\n" +
+                "Cancel: change nothing.",
+                AppName, MB_ICONQUESTION | MB_YESNOCANCEL);
+            if (choice == IDCANCEL) return;
+            if (choice == IDYES)
+            {
+                RemoveMyAccess(dataDir, user);
+                return;
+            }
+        }
+
         if (MessageBoxW(0,
-                "This will uninstall " + AppName + " and its service, and remove everything it " +
-                "stored: your screens and devices, its shortcuts, and its folder in your " +
-                "AppData (Local) folder.\n\nExport any screens you want to keep first. Continue?",
+                "This will uninstall " + AppName + " and its service for everyone on this PC, and remove " +
+                "everything it stored: the screens and devices, its shortcuts, and its folder in AppData " +
+                "(Local).\n\nExport any screens you want to keep first. Continue?",
                 AppName, MB_ICONWARNING | MB_YESNO) != IDYES)
             return;
+        StartFullUninstall();
+    }
+
+    // Removing Espmon for everyone needs administrator rights: run the elevated copy, which
+    // relocates to temp and removes everything. Already elevated: do that here.
+    private static void StartFullUninstall()
+    {
+        if (AccessSetup.IsElevated())
+        {
+            RunFull(0);
+            return;
+        }
+        if (AccessSetup.RunElevatedAndWait("--full " + GetCurrentProcessId()) == null)
+            MessageBoxW(0, "Uninstalling " + AppName + " for everyone needs administrator permission, which " +
+                "wasn't given. Nothing was removed.", AppName, MB_ICONWARNING);
+        // Returning exits this process, which unlocks our exe (the worker waits for that).
+    }
+
+    // ---- Remove my access -------------------------------------------------------
+    private static void RemoveMyAccess(string dataDir, SecurityIdentifier user)
+    {
+        bool groupEmpty;
+        try
+        {
+            // The service does it: it runs as SYSTEM, and it takes the account from the
+            // connection, so nobody can remove anyone else this way.
+            groupEmpty = ServicePipe.RemoveOwnAccessAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception)
+        {
+            // The service isn't running (or is too old to know this request): do it as administrator.
+            int? code = AccessSetup.RunElevatedAndWait("--remove-user " + user.Value);
+            if (code == null)
+            {
+                MessageBoxW(0, "The " + AppName + " service isn't running, so removing your access needs " +
+                    "administrator permission, which wasn't given. Nothing was changed.", AppName, MB_ICONWARNING);
+                return;
+            }
+            if (code != 0) return; // the elevated copy said what went wrong
+            groupEmpty = IsGroupEmpty(dataDir);
+        }
+
+        // This person's own pieces: written as them, so removed as them.
+        RemoveShortcuts();
+        AccessSetup.DeleteUserEntry(Microsoft.Win32.Registry.CurrentUser);
+
+        if (groupEmpty)
+        {
+            if (MessageBoxW(0,
+                    "Your access was removed. You were the last person who could edit " + AppName + ".\n\n" +
+                    AppName + " will keep running your devices, but nobody will be able to change them until " +
+                    "someone installs it for themselves or is added to the \"" + AccessSetup.GroupName + "\" group.\n\n" +
+                    "Uninstall " + AppName + " from this PC too? (Needs administrator permission.)",
+                    AppName, MB_ICONQUESTION | MB_YESNO) == IDYES)
+                StartFullUninstall();
+            return;
+        }
+        MessageBoxW(0, "Your access to " + AppName + " was removed. You can still view it.", AppName, MB_ICONINFORMATION);
+    }
+
+    private static bool IsGroupEmpty(string dataDir)
+    {
+        try
+        {
+            var group = AccessSetup.ReadGroupSid(dataDir);
+            return group != null && AccessSetup.GetMembers(group).Count == 0;
+        }
+        catch { return false; }
+    }
+
+    // Elevated: take one account out of the editors' group (when the service can't).
+    private static int RemoveUserElevated(string sid)
+    {
+        try
+        {
+            string installDir = Path.GetDirectoryName(GetOwnExePath()) ?? "";
+            var group = AccessSetup.ReadGroupSid(Path.Combine(installDir, "data"))
+                ?? throw new InvalidOperationException("The group of people who can edit " + AppName + " wasn't found.");
+            AccessSetup.RemoveMember(group, new SecurityIdentifier(sid));
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(0, "Your access couldn't be removed:\n" + ex.Message, AppName, MB_ICONERROR);
+            return 1;
+        }
+    }
+
+    // ---- Full uninstall (elevated): relocate to temp, relaunch, exit ----------
+    // callerPid: the unelevated copy that started this one, also running from the install
+    // folder; the worker waits for it to exit too.
+    private static void RunFull(int callerPid)
+    {
+        string ownExe = GetOwnExePath();
+        string installDir = Path.GetDirectoryName(ownExe) ?? "";
+        if (!LooksLikeEspmonInstall(installDir))
+        {
+            MessageBoxW(0, "This doesn't look like a valid " + AppName + " installation folder. Nothing has been removed.",
+                AppName, MB_ICONERROR);
+            return;
+        }
 
         // Copy self into a fresh temp staging folder and relaunch from there.
         string staging = Path.Combine(
@@ -94,7 +234,7 @@ internal static unsafe partial class Program
         string stagedExe = Path.Combine(staging, Path.GetFileName(ownExe));
         File.Copy(ownExe, stagedExe, overwrite: true);
 
-        LaunchWorker(stagedExe, installDir, (int)GetCurrentProcessId());
+        LaunchWorker(stagedExe, installDir, (int)GetCurrentProcessId(), callerPid);
         // Returning exits this process, which unlocks ownExe so the worker can delete it.
     }
 
@@ -102,7 +242,6 @@ internal static unsafe partial class Program
     private static void RunWorker(string[] args)
     {
         string installDir = args[0];
-        _ = int.TryParse(args[1], out int parentPid);
 
         // Defense-in-depth: the worker is what actually stops the service and deletes files,
         // so re-verify before touching anything -- even though the first instance validated.
@@ -116,8 +255,12 @@ internal static unsafe partial class Program
             return;
         }
 
-        // Wait for the original to exit so its exe (in installDir) is no longer locked.
-        WaitForProcessExit(parentPid, 15_000);
+        // Wait for the copies that ran from installDir to exit so their exe is no longer locked.
+        for (int i = 1; i < args.Length; i++)
+            if (int.TryParse(args[i], out int pid)) WaitForProcessExit(pid, 15_000);
+
+        // Read before the data folder goes: it names the editors' group.
+        SecurityIdentifier? group = AccessSetup.ReadGroupSid(Path.Combine(installDir, "data"));
 
         // Best effort: a missing/already-stopped service must not abort the file removal.
         try { ServiceCleanup(); } catch { /* ignore -- proceed to delete files */ }
@@ -127,6 +270,10 @@ internal static unsafe partial class Program
         DeleteInstallDirectory(installDir);
         RemoveShortcuts();
         RemoveUserData();
+        // Everyone else's: shortcuts and LocalAppData in each profile, and their Programs entries.
+        try { RemoveFromAllProfiles(); } catch { /* best effort */ }
+        if (group != null) AccessSetup.DeleteGroup(group);
+        AccessSetup.DeleteInstallRecord();
 
         // Our own running exe (in temp) can't be deleted now -- schedule it for reboot.
         ScheduleSelfCleanup();
@@ -314,10 +461,10 @@ internal static unsafe partial class Program
         return new string(buf, 0, (int)n);
     }
 
-    private static void LaunchWorker(string exePath, string installDir, int pid)
+    private static void LaunchWorker(string exePath, string installDir, int pid, int callerPid)
     {
-        // argv: "<exe>" "<installDir>" <pid>
-        string cmd = "\"" + exePath + "\" \"" + installDir + "\" " + pid;
+        // argv: "<exe>" "<installDir>" <pid> [<callerPid>]
+        string cmd = "\"" + exePath + "\" \"" + installDir + "\" " + pid + (callerPid > 0 ? " " + callerPid : "");
 
         // CreateProcessW may write to lpCommandLine, so hand it a writable, null-terminated
         // buffer rather than a pinned string literal.
@@ -347,6 +494,71 @@ internal static unsafe partial class Program
         if (h == 0) return; // already gone
         try { WaitForSingleObject(h, timeoutMs); }
         finally { CloseHandle(h); }
+    }
+
+    // ---- Everyone's profiles -------------------------------------------------
+    // Shortcuts and Programs entries were made as each person who installed for themselves,
+    // in their own profile. Signed-in people's registry is loaded already; for the others,
+    // their NTUSER.DAT is loaded just long enough to remove the entry.
+    private static void RemoveFromAllProfiles()
+    {
+        AccessSetup.DeleteUserEntriesInLoadedHives();
+        bool canLoad = EnablePrivilege("SeRestorePrivilege") && EnablePrivilege("SeBackupPrivilege");
+        using var list = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+        if (list == null) return;
+        string[] loaded = Microsoft.Win32.Registry.Users.GetSubKeyNames();
+        int n = 0;
+        foreach (string sid in list.GetSubKeyNames())
+        {
+            if (!AccessSetup.IsPersonSid(sid)) continue;
+            string? profile;
+            using (var key = list.OpenSubKey(sid)) profile = key?.GetValue("ProfileImagePath") as string;
+            if (string.IsNullOrEmpty(profile)) continue;
+            profile = Environment.ExpandEnvironmentVariables(profile);
+
+            TryDelete(Path.Combine(profile, "Desktop", AppName + ".lnk"));
+            TryDeleteDir(Path.Combine(profile, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", AppName));
+            TryDeleteDir(Path.Combine(profile, "AppData", "Local", AppName));
+
+            if (!canLoad || Array.Exists(loaded, l => l.Equals(sid, StringComparison.OrdinalIgnoreCase))) continue;
+            string hive = Path.Combine(profile, "NTUSER.DAT");
+            if (!File.Exists(hive)) continue;
+            string mount = "EspmonUninstall" + (++n);
+            if (RegLoadKeyW(HKEY_USERS, mount, hive) != 0) continue;
+            try
+            {
+                using var root = Microsoft.Win32.Registry.Users.OpenSubKey(mount, writable: true);
+                if (root != null) AccessSetup.DeleteUserEntry(root);
+            }
+            finally { RegUnLoadKeyW(HKEY_USERS, mount); }
+        }
+    }
+
+    private static void TryDelete(string file)
+    {
+        try { if (File.Exists(file)) File.Delete(file); } catch { }
+    }
+
+    private static void TryDeleteDir(string dir)
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
+    }
+
+    private static bool EnablePrivilege(string name)
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out nint tok))
+            return false;
+        try
+        {
+            fixed (char* pName = name)
+            {
+                if (!LookupPrivilegeValueW(null, pName, out LUID luid)) return false;
+                var tp = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = SE_PRIVILEGE_ENABLED };
+                if (!AdjustTokenPrivileges(tok, false, &tp, 0, null, null)) return false;
+                return Marshal.GetLastPInvokeError() == 0; // ERROR_NOT_ALL_ASSIGNED == 1300
+            }
+        }
+        finally { CloseHandle(tok); }
     }
 
     // ---- Reboot prompt (mirrors the installer) -----------------------------
@@ -467,8 +679,9 @@ internal static unsafe partial class Program
 
     // ====================== constants =======================================
     private const uint MB_ICONERROR = 0x10, MB_ICONWARNING = 0x30, MB_ICONINFORMATION = 0x40;
-    private const uint MB_YESNO = 0x00000004;
-    private const int IDYES = 6;
+    private const uint MB_YESNO = 0x00000004, MB_YESNOCANCEL = 0x00000003, MB_ICONQUESTION = 0x20;
+    private const int IDYES = 6, IDCANCEL = 2;
+    private static readonly nint HKEY_USERS = unchecked((nint)(int)0x80000003);
 
     // Service Control Manager
     private const uint SC_MANAGER_CONNECT = 0x0001;
@@ -527,6 +740,12 @@ internal static unsafe partial class Program
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial int MessageBoxW(nint h, string text, string caption, uint type);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int RegLoadKeyW(nint hKey, string subKey, string file);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int RegUnLoadKeyW(nint hKey, string subKey);
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -620,5 +839,16 @@ internal static unsafe partial class Program
     {
         public nint hProcess, hThread;
         public uint dwProcessId, dwThreadId;
+    }
+}
+
+// Outside Program, which is unsafe (no await there).
+internal static class ServicePipe
+{
+    /// <summary>Asks the service to take this account out of the editors' group. True if nobody is left.</summary>
+    public static async System.Threading.Tasks.Task<bool> RemoveOwnAccessAsync()
+    {
+        await using var client = await EspmonServiceClient.ConnectAsync("Uninstall", 3000);
+        return await client.RemoveOwnAccessAsync();
     }
 }

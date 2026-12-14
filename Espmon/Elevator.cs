@@ -5,7 +5,12 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Threading.Tasks;
+
+using Microsoft.Win32.SafeHandles;
 
 namespace Espmon;
 
@@ -13,7 +18,7 @@ namespace Espmon;
 /// Runs Espmon.Elevation with a UAC prompt and asks it to install/start the
 /// service. One helper process per call; it exits when the pipe closes.
 /// </summary>
-static class Elevator
+static partial class Elevator
 {
     /// <summary>
     /// Starts Espmon.Service (installing it first if it isn't installed).
@@ -49,23 +54,36 @@ static class Elevator
 
     static async Task RunAsync<T>(ElevatedCommand command, T request) where T : struct
     {
+        // A fresh pipe name per run, and our identity, so the helper serves only this process
+        // (see Espmon.Elevation's Program for the checks it makes).
+        var pipeName = "Espmon.Elevation." + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        var userSid = WindowsIdentity.GetCurrent().User?.Value
+            ?? throw new InvalidOperationException("Could not determine the current user.");
+        Process? helper;
         try
         {
-            Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Espmon.Elevation.exe"))
+            helper = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Espmon.Elevation.exe"))
             {
                 Verb = "runas",
                 UseShellExecute = true,
-                WorkingDirectory = AppContext.BaseDirectory
+                WorkingDirectory = AppContext.BaseDirectory,
+                // No spaces or quotes in any of these, so plain joining is safe.
+                Arguments = $"--pipe {pipeName} --sid {userSid} --pid {Environment.ProcessId}"
             });
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED: UAC declined
         {
             throw new OperationCanceledException("Administrator permission was not given.", ex);
         }
+        using var helperProcess = helper;
+        if (helper is null) throw new InvalidOperationException("Espmon.Elevation could not be started.");
 
-        await using var pipe = new NamedPipeClientStream(".", "Espmon.Elevation", PipeDirection.InOut, PipeOptions.Asynchronous);
+        await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
         // The elevated process needs a moment to start and create its pipe.
         await pipe.ConnectAsync(15000);
+        // Make sure we reached the helper we just started, not a pipe someone else made under that name.
+        if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var serverPid) || serverPid != (uint)helper.Id)
+            throw new InvalidOperationException("Espmon.Elevation's pipe belongs to a different process.");
 
         byte[] payload = request switch
         {
@@ -112,4 +130,8 @@ static class Elevator
         if (payload is { Length: > 0 }) await pipe.WriteAsync(payload);
         await pipe.FlushAsync();
     }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
 }

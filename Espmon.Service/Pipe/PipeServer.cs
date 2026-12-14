@@ -19,21 +19,27 @@ sealed class PipeServer
     readonly EditLocks _locks = new();
     readonly ServiceSettings _settings;
     readonly BrowserPairing _pairing;
+    readonly AccessPolicy _access;
     RequestHandler? _handler;
 
-    public PipeServer(PortController port, ControllerThread thread, ServiceSettings settings, BrowserPairing pairing)
+    /// <summary>How often every connection's level is checked against the editors' group.</summary>
+    static readonly TimeSpan RecheckInterval = TimeSpan.FromSeconds(30);
+
+    public PipeServer(PortController port, ControllerThread thread, ServiceSettings settings, BrowserPairing pairing, AccessPolicy access)
     {
         _port = port;
         _thread = thread;
         _settings = settings;
         _pairing = pairing;
+        _access = access;
         WireEvents();
     }
 
     public async Task RunAsync(CancellationToken stoppingToken)
     {
-        var handler = _handler = new RequestHandler(_port, _thread, _locks, _settings, _pairing, stoppingToken);
-        var running = new List<Task>();
+        var handler = _handler = new RequestHandler(_port, _thread, _locks, _settings, _pairing, _access, stoppingToken);
+        handler.MembershipChanged += () => _ = RecheckAsync();
+        var running = new List<Task> { RecheckLoopAsync(stoppingToken) };
         while (!stoppingToken.IsCancellationRequested)
         {
             NamedPipeServerStream pipe;
@@ -61,6 +67,46 @@ sealed class PipeServer
             running.Add(ServeAsync(new ClientConnection(pipe, handler), stoppingToken));
         }
         await Task.WhenAll(running);
+    }
+
+    // ---- access ----------------------------------------------------------------
+
+    async Task RecheckLoopAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(RecheckInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken)) await RecheckAsync();
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
+    /// Reads the editors' group once and gives every identified pipe connection the level it
+    /// should now have: someone taken out of the group can only view from here on, someone
+    /// added can edit without reconnecting.
+    /// </summary>
+    async Task RecheckAsync()
+    {
+        var handler = _handler;
+        if (handler == null) return;
+        try
+        {
+            // Off the controller thread: this asks Windows for the group's members.
+            var access = await Task.Run(_access.Snapshot);
+            await _thread.InvokeAsync(() =>
+            {
+                foreach (var client in _clients.Keys)
+                {
+                    if (client.IsBrowser || !client.IsIdentified) continue;
+                    handler.ApplyLevel(client, client.Evaluate(access));
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Espmon.Service] access re-check failed: {ex.Message}");
+        }
     }
 
     /// <summary>True once <see cref="RunAsync"/> is accepting clients.</summary>
@@ -98,8 +144,8 @@ sealed class PipeServer
 
     static NamedPipeServerStream CreatePipe()
     {
-        // Any signed-in local user may connect (the app runs unelevated);
-        // remote (SMB) access to the pipe is refused.
+        // Any signed-in local user may connect (the app runs unelevated); what they may do
+        // once connected depends on their level (AccessPolicy). Remote (SMB) access is refused.
         var security = new PipeSecurity();
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
             PipeAccessRights.FullControl, AccessControlType.Deny));

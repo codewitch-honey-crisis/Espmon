@@ -51,6 +51,75 @@ sealed class ClientConnection : IAsyncDisposable
 
     public bool IsSubscribed(ServiceEvents group) => (_events & (int)group) != 0;
 
+    // ---- access ------------------------------------------------------------------
+
+    volatile int _level = (int)AccessLevel.AccessViewer;
+    bool _identified;
+    bool _elevated;
+
+    /// <summary>
+    /// Viewer or editor. A pipe client is a viewer until its first frame has been read and
+    /// <see cref="Identify"/> has run; a browser is always a viewer. Changed on the controller
+    /// thread only (see <see cref="RequestHandler.ApplyLevel"/>).
+    /// </summary>
+    public AccessLevel Level
+    {
+        get => (AccessLevel)_level;
+        set => _level = (int)value;
+    }
+
+    public bool IsEditor => Level == AccessLevel.AccessEditor;
+
+    /// <summary>The Windows account at the other end of the pipe, once identified. Null for a browser.</summary>
+    public SecurityIdentifier? UserSid { get; private set; }
+
+    /// <summary>
+    /// Reads who the client is from its token and sets its level. Windows only lets a pipe
+    /// server look at a client that has written, so this runs after the first frame arrives
+    /// and before that frame is handled. If anything goes wrong the client stays a viewer.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    void Identify(AccessSnapshot access)
+    {
+        _identified = true;
+        if (IsBrowser || _pipe is not NamedPipeServerStream pipe) return;
+        try
+        {
+            SecurityIdentifier? user = null;
+            var elevated = false;
+            pipe.RunAsClient(() =>
+            {
+                // The thread is impersonating the client: this is its token. An unelevated
+                // administrator's token holds Administrators only for deny, so IsInRole is false.
+                using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
+                user = identity.User;
+                elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            });
+            UserSid = user;
+            _elevated = elevated;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Espmon.Service] could not identify client {Name}; it can only view: {ex.Message}");
+            UserSid = null;
+            _elevated = false;
+        }
+        Level = Evaluate(access);
+    }
+
+    /// <summary>The level this connection should have under <paramref name="access"/>.</summary>
+    [SupportedOSPlatform("windows")]
+    public AccessLevel Evaluate(AccessSnapshot access)
+    {
+        if (IsBrowser || !_identified || UserSid is null) return AccessLevel.AccessViewer;
+        // SYSTEM (the service's own tools) and elevated administrators, who could add themselves anyway.
+        if (_elevated || UserSid.IsWellKnown(WellKnownSidType.LocalSystemSid)) return AccessLevel.AccessEditor;
+        return access.IsEditor(UserSid) ? AccessLevel.AccessEditor : AccessLevel.AccessViewer;
+    }
+
+    /// <summary>True once the first frame has been read and the client's level decided.</summary>
+    public bool IsIdentified => _identified;
+
     /// <summary>
     /// True if the process at the other end of the pipe runs as an elevated administrator
     /// (Espmon.Elevation). Asks Windows for the client's token, so the client can't claim it.
@@ -102,6 +171,8 @@ sealed class ClientConnection : IAsyncDisposable
             while (!ct.IsCancellationRequested && (_pipe is not PipeStream pipe || pipe.IsConnected))
             {
                 var (header, payload) = await ServiceFrame.ReadAsync(_pipe, ct);
+                // Decide viewer or editor before the first request is handled.
+                if (!_identified) Identify(IsBrowser ? AccessSnapshot.Failed : _handler.Access.Snapshot());
                 // Dispatch synchronously so requests reach the controller thread in
                 // the order they were sent; the handler completes asynchronously.
                 _ = _handler.HandleAsync(this, header, payload, ct);

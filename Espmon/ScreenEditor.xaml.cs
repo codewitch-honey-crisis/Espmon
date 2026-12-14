@@ -135,6 +135,7 @@ public sealed partial class ScreenEditor : UserControl, INotifyPropertyChanged
     private void NotifySessionState()
     {
         Notify(nameof(IsLockedElsewhere));
+        Notify(nameof(IsReadOnly));
         Notify(nameof(LockMessage));
         Notify(nameof(IsEditable));
         Notify(nameof(HasValidationMessage));
@@ -143,8 +144,12 @@ public sealed partial class ScreenEditor : UserControl, INotifyPropertyChanged
 
     /// <summary>Someone else is editing this screen.</summary>
     public bool IsLockedElsewhere => _session?.IsLockedElsewhere == true;
-    public bool IsEditable => _session != null && !_session.IsLockedElsewhere;
-    public string LockMessage => $"This screen is being edited in another Espmon window{(string.IsNullOrEmpty(_session?.LockOwner) ? "" : $" ({_session!.LockOwner})")}. It will unlock when they finish.";
+    /// <summary>Someone else is editing this screen, or this account may only view.</summary>
+    public bool IsReadOnly => _session != null && (_session.IsLockedElsewhere || _session.IsViewOnly);
+    public bool IsEditable => _session != null && !_session.IsLockedElsewhere && !_session.IsViewOnly;
+    public string LockMessage => _session?.IsViewOnly == true
+        ? "You can view this screen but not change it. Ask someone who can edit Espmon on this PC to add you."
+        : $"This screen is being edited in another Espmon window{(string.IsNullOrEmpty(_session?.LockOwner) ? "" : $" ({_session!.LockOwner})")}. It will unlock when they finish.";
     public bool HasValidationMessage => _session?.ValidationMessage != null;
     public string ValidationMessage => _session?.ValidationMessage ?? string.Empty;
 

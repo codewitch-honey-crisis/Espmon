@@ -65,7 +65,7 @@ public sealed class EspmonService : BackgroundService
             port.Start();
             return port;
         });
-        var server = new PipeServer(_port, _thread, _settings, _pairing);
+        var server = new PipeServer(_port, _thread, _settings, _pairing, new AccessPolicy(dataPath));
         _browsers.Server = server;
         try
         {

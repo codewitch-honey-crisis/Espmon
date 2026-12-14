@@ -9,36 +9,53 @@ using System.Security.Principal;
 
 // Espmon.Elevation: started elevated (UAC) by the application when the
 // service needs installing or starting, an update needs installing, or a
-// provider plugin is being added. Serves one connection on the
-// Espmon.Elevation pipe, then exits, so it never outlives the app that
-// started it (even if that app crashes).
-static class Program
+// provider plugin is being added. Serves one connection, from the app process
+// that started it, then exits, so it never outlives that app (even if it crashes).
+//
+// The app passes three arguments:
+//   --pipe Espmon.Elevation.<32 hex>   a pipe name it made up for this one run
+//   --sid  <its user SID>              only this user may open the pipe
+//   --pid  <its process id>            only this process is served
+// Anyone can read a process's command line, so the name is not the protection:
+// the ACL and the process check are. Without valid arguments the helper does nothing.
+static partial class Program
 {
-    static async Task Main()
+    static async Task Main(string[] args)
     {
         try
         {
-            // Local, signed-in users only; never over the network.
+            if (!ElevationArgs.TryParse(args, out var launch)) return;
+
+            // Only the user who started us (and SYSTEM, and this elevated process); never
+            // over the network. Not Authenticated Users: another signed-in user could
+            // otherwise connect first and have us run their installer or plugin elevated.
             var security = new PipeSecurity();
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Deny));
-            security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+            security.AddAccessRule(new PipeAccessRule(launch.UserSid,
                 PipeAccessRights.ReadWrite, AccessControlType.Allow));
+            security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                PipeAccessRights.FullControl, AccessControlType.Allow));
             security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User!,
                 PipeAccessRights.FullControl, AccessControlType.Allow));
 
             using var pipe = NamedPipeServerStreamAcl.Create(
-                "Espmon.Elevation",
+                launch.PipeName,
                 PipeDirection.InOut,
                 1,
                 PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous,
+                // FirstPipeInstance: fail rather than join a pipe someone else already created under this name.
+                PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance,
                 0, 0,
                 security);
 
             // If the app never connects (e.g. it was closed during the UAC prompt), don't linger.
             using var wait = new CancellationTokenSource(TimeSpan.FromMinutes(2));
             await pipe.WaitForConnectionAsync(wait.Token);
+
+            // Serve only the process that launched us. Checked before reading a single byte.
+            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var clientPid) || clientPid != launch.ProcessId)
+                return;
 
             while (pipe.IsConnected)
             {
@@ -224,5 +241,47 @@ static class Program
         await pipe.WriteAsync(header);
         if (payload is { Length: > 0 }) await pipe.WriteAsync(payload);
         await pipe.FlushAsync();
+    }
+
+    [System.Runtime.InteropServices.LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static partial bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint clientProcessId);
+}
+
+/// <summary>What the app passed on the command line, validated.</summary>
+readonly record struct ElevationArgs(string PipeName, SecurityIdentifier UserSid, uint ProcessId)
+{
+    public const string PipePrefix = "Espmon.Elevation.";
+
+    public static bool TryParse(string[] args, out ElevationArgs result)
+    {
+        result = default;
+        string? pipe = null, sid = null, pid = null;
+        for (var i = 0; i + 1 < args.Length; i += 2)
+        {
+            switch (args[i])
+            {
+                case "--pipe": pipe = args[i + 1]; break;
+                case "--sid": sid = args[i + 1]; break;
+                case "--pid": pid = args[i + 1]; break;
+                default: return false;
+            }
+        }
+        if (pipe is null || sid is null || pid is null) return false;
+        if (pipe.Length != PipePrefix.Length + 32 || !pipe.StartsWith(PipePrefix, StringComparison.Ordinal)) return false;
+        foreach (var c in pipe.AsSpan(PipePrefix.Length))
+        {
+            if (!char.IsAsciiHexDigitLower(c)) return false;
+        }
+        if (!uint.TryParse(pid, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var processId)
+            || processId == 0) return false;
+        SecurityIdentifier userSid;
+        try { userSid = new SecurityIdentifier(sid); }
+        catch (ArgumentException) { return false; }
+        // A person's account (local, Microsoft or domain: S-1-5-21-..., or Entra ID: S-1-12-1-...),
+        // never a group or a well-known identity like Everyone that would open the pipe to others.
+        if (!userSid.IsAccountSid() && !userSid.Value.StartsWith("S-1-12-1-", StringComparison.Ordinal)) return false;
+        result = new ElevationArgs(pipe, userSid, processId);
+        return true;
     }
 }

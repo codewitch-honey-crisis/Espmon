@@ -73,6 +73,12 @@ public sealed class EditSession : INotifyPropertyChanged
     /// <summary>Someone else is editing: show the item read-only.</summary>
     public bool IsLockedElsewhere { get => _lockedElsewhere; private set => Set(ref _lockedElsewhere, value); }
 
+    /// <summary>
+    /// This Windows account may only view Espmon, not change it (it isn't in the editors'
+    /// group). Follows <see cref="EspmonServiceClient.AccessLevel"/>; see <see cref="OnAccessChanged"/>.
+    /// </summary>
+    public bool IsViewOnly => !_client.IsEditor;
+
     /// <summary>Who holds the lock when <see cref="IsLockedElsewhere"/>.</summary>
     public string? LockOwner { get => _lockOwner; private set => Set(ref _lockOwner, value); }
 
@@ -89,7 +95,7 @@ public sealed class EditSession : INotifyPropertyChanged
     /// <summary>The user changed the draft.</summary>
     public void NotifyEdited()
     {
-        if (IsLockedElsewhere)
+        if (IsLockedElsewhere || IsViewOnly)
         {
             // The UI should be read-only; if an edit slipped through, undo it.
             _ = RevertAsync();
@@ -120,6 +126,24 @@ public sealed class EditSession : INotifyPropertyChanged
             // A late "released" from our own earlier release mustn't undo a fresh acquire.
             if (!_acquiring) HoldsLock = false;
         }
+    }
+
+    /// <summary>
+    /// Feed every <see cref="EspmonServiceClient.AccessChanged"/> here. Losing editing ends
+    /// the edit: the service has already dropped this connection's lock, so whatever wasn't
+    /// saved is thrown away and the saved version shown.
+    /// </summary>
+    public void OnAccessChanged()
+    {
+        Notify(nameof(IsViewOnly));
+        if (!IsViewOnly) return;
+        var hadEdit = HoldsLock || IsDirty || _acquiring;
+        CancelTimers();
+        _acquiring = false;
+        HoldsLock = false;
+        IsDirty = false;
+        ValidationMessage = null;
+        if (hadEdit) _ = RevertAsync();
     }
 
     /// <summary>The item was renamed; the lock follows it.</summary>

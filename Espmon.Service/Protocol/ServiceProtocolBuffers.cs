@@ -50,6 +50,7 @@ public enum ServiceCommand : byte
     CmdWebForgetBrowsers = 34,
     CmdProviderAdd = 35,
     CmdProviderRemove = 36,
+    CmdRemoveOwnAccess = 37,
     EventSessionChanged = 128,
     EventSessionRemoved = 129,
     EventSessionClear = 130,
@@ -65,6 +66,7 @@ public enum ServiceCommand : byte
     EventSettingsChanged = 140,
     EventWebPairingChanged = 141,
     EventProviderRemoved = 142,
+    EventAccessChanged = 143,
 }
 
 public enum ServiceResult : byte
@@ -78,12 +80,19 @@ public enum ServiceResult : byte
     ResultUnavailable = 6,
     ResultUnknownCommand = 7,
     ResultLocked = 8,
+    ResultAccessDenied = 9,
 }
 
 public enum LockKind : byte
 {
     LockScreen = 0,
     LockDevice = 1,
+}
+
+public enum AccessLevel : byte
+{
+    AccessViewer = 0,
+    AccessEditor = 1,
 }
 
 public enum SessionStatus : byte
@@ -944,7 +953,7 @@ public partial struct HelloRequest
 [StructLayout(LayoutKind.Auto)]
 public partial struct HelloResponse
 {
-    public const int StructMaxSize = 277;
+    public const int StructMaxSize = 278;
 
     public Status Status;
     public ushort ProtocolVersion;
@@ -952,6 +961,7 @@ public partial struct HelloResponse
     public ushort FirmwareVersionMinor;
     public ulong FirmwareBuild;
     public uint ClientID;
+    public AccessLevel AccessLevel;
 
     public int SizeOfStruct
     {
@@ -964,6 +974,7 @@ public partial struct HelloResponse
             size += 2;
             size += 8;
             size += 4;
+            size += 1;
             return size;
         }
     }
@@ -989,6 +1000,9 @@ public partial struct HelloResponse
         if (span.Length - offset < 4) { bytesRead = 0; return false; }
         result.ClientID = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(offset));
         offset += 4;
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result.AccessLevel = (AccessLevel)(span[offset]);
+        offset += 1;
         bytesRead = offset;
         return true;
     }
@@ -1008,6 +1022,8 @@ public partial struct HelloResponse
         BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(offset), FirmwareBuild); offset += 8;
         if (span.Length - offset < 4) { bytesWritten = 0; return false; }
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(offset), ClientID); offset += 4;
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = (byte)AccessLevel; offset += 1;
         bytesWritten = offset;
         return true;
     }
@@ -1019,6 +1035,133 @@ public partial struct HelloResponse
         => TryWriteCore(destination, out bytesWritten);
 
     public static bool TryRead(Stream stream, out HelloResponse result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
+public partial struct RemoveOwnAccessResponse
+{
+    public const int StructMaxSize = 260;
+
+    public Status Status;
+    private byte _group_empty;
+    public bool GroupEmpty { get => _group_empty != 0; set => _group_empty = value ? (byte)1 : (byte)0; }
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += Status.SizeOfStruct;
+            size += 1;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out RemoveOwnAccessResponse result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        if (!Status.TryReadCore(span.Slice(offset), out result.Status, out int _n_status)) { bytesRead = 0; return false; }
+        offset += _n_status;
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result._group_empty = (byte)(span[offset]);
+        offset += 1;
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        if (!Status.TryWriteCore(span.Slice(offset), out int _n_status)) { bytesWritten = 0; return false; }
+        offset += _n_status;
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = _group_empty; offset += 1;
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out RemoveOwnAccessResponse result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out RemoveOwnAccessResponse result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
+public partial struct AccessChangedEvent
+{
+    public const int StructMaxSize = 1;
+
+    public AccessLevel AccessLevel;
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += 1;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out AccessChangedEvent result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result.AccessLevel = (AccessLevel)(span[offset]);
+        offset += 1;
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = (byte)AccessLevel; offset += 1;
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out AccessChangedEvent result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out AccessChangedEvent result, out int bytesRead)
     {
         Span<byte> buf = stackalloc byte[StructMaxSize];
         int n = stream.Read(buf);

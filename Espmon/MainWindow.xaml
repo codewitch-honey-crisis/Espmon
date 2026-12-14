@@ -10,8 +10,17 @@
             <NavigationViewItem Icon="CalendarDay"  Content="Providers" Tag="providers"/>
         </NavigationView.MenuItems>
         <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <!-- This Windows account isn't in the Espmon Users group: it can look, not change. -->
+            <InfoBar Grid.Row="0" IsOpen="True" IsClosable="False" Severity="Informational"
+                     Visibility="{x:Bind ViewModel.ViewOnlyVisibility, Mode=OneWay}"
+                     Title="View only"
+                     Message="You can look at screens and devices and switch what a device shows. To change anything, ask someone who can edit Espmon on this PC to add you, or run the installer."/>
             <!-- ======================= Screens ======================= -->
-            <Grid x:Name="screensPanel" Visibility="Visible">
+            <Grid x:Name="screensPanel" Grid.Row="1" Visibility="Visible">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="250" MinWidth="150"/>
                     <ColumnDefinition Width="Auto"/>
@@ -25,10 +34,10 @@
                                 <ColumnDefinition Width="Auto"></ColumnDefinition>
                                 <ColumnDefinition Width="Auto"></ColumnDefinition>
                             </Grid.ColumnDefinitions>
-                            <Button Grid.Column="0" x:Name="screenNewButton" ToolTipService.ToolTip="New" Click="screenNewButton_Click">
+                            <Button Grid.Column="0" x:Name="screenNewButton" ToolTipService.ToolTip="New" Click="screenNewButton_Click" IsEnabled="{x:Bind ViewModel.IsEditor, Mode=OneWay}">
                                 <FontIcon Glyph="&#xE8A5;" FontSize="14"/>
                             </Button>
-                            <Button Grid.Column="1" x:Name="screenOpenButton" ToolTipService.ToolTip="Import" Click="screenOpenButton_Click">
+                            <Button Grid.Column="1" x:Name="screenOpenButton" ToolTipService.ToolTip="Import" Click="screenOpenButton_Click" IsEnabled="{x:Bind ViewModel.IsEditor, Mode=OneWay}">
                                 <FontIcon Glyph="&#xE838;" FontSize="14"/>
                             </Button>
                             <Button Grid.Column="2" x:Name="screenExportButton" ToolTipService.ToolTip="Export All" Click="screenExportButton_Click">
@@ -78,7 +87,7 @@
             </Grid>
 
             <!-- ======================= Devices ======================= -->
-            <Grid x:Name="devicesPanel" Visibility="Collapsed">
+            <Grid x:Name="devicesPanel" Grid.Row="1" Visibility="Collapsed">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="250" MinWidth="150"/>
                     <ColumnDefinition Width="Auto"/>
@@ -232,7 +241,7 @@
             </Grid>
 
             <!-- ======================= Providers ======================= -->
-            <Grid x:Name="providersPanel" Visibility="Collapsed">
+            <Grid x:Name="providersPanel" Grid.Row="1" Visibility="Collapsed">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="250" MinWidth="150"/>
                     <ColumnDefinition Width="Auto"/>
@@ -285,7 +294,7 @@
                     </Grid.RowDefinitions>
                     <TextBlock Grid.Row="0" Text="{x:Bind ViewModel.SelectedProviderEntry.Name, Mode=OneWay}" HorizontalAlignment="Center" FontWeight="Bold"/>
                     <TextBlock Grid.Row="1" Text="{x:Bind ViewModel.SelectedProviderEntry.Description, Mode=OneWay}" HorizontalAlignment="Center" TextWrapping="Wrap"/>
-                    <CheckBox Grid.Row="2" x:Name="providerEnabledCheckBox" Content="Enabled" IsChecked="{x:Bind ViewModel.SelectedProviderEntry.IsStarted, Mode=TwoWay}" />
+                    <CheckBox Grid.Row="2" x:Name="providerEnabledCheckBox" Content="Enabled" IsChecked="{x:Bind ViewModel.SelectedProviderEntry.IsStarted, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsEditor, Mode=OneWay}" />
                     <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                         <ItemsControl ItemsSource="{x:Bind ViewModel.SelectedProviderEntry.Paths, Mode=OneWay}">
                             <ItemsControl.ItemTemplate>
@@ -299,20 +308,20 @@
             </Grid>
 
             <!-- ======================= Settings ======================= -->
-            <ScrollViewer x:Name="settingsPanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+            <ScrollViewer x:Name="settingsPanel" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
                 <StackPanel Padding="24" Spacing="12" MaxWidth="560" HorizontalAlignment="Left">
                     <TextBlock Text="Settings" Style="{ThemeResource TitleTextBlockStyle}"/>
                     <TextBlock Text="{x:Bind ViewModel.SettingsMessage, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
 
-                    <CheckBox Content="Enable devices" IsChecked="{x:Bind ViewModel.DevicesEnabled, Mode=TwoWay}"/>
+                    <CheckBox Content="Enable devices" IsChecked="{x:Bind ViewModel.DevicesEnabled, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsEditor, Mode=OneWay}"/>
                     <TextBlock Text="When this is off, Espmon releases every serial port so other tools can use them." TextWrapping="Wrap"
                                Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="28,-8,0,0"/>
 
-                    <CheckBox Content="Automatically upgrade device firmware" IsChecked="{x:Bind ViewModel.AutoUpgradeFirmware, Mode=TwoWay}"/>
+                    <CheckBox Content="Automatically upgrade device firmware" IsChecked="{x:Bind ViewModel.AutoUpgradeFirmware, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsEditor, Mode=OneWay}"/>
                     <TextBlock Text="When a known device has older firmware than this version of Espmon, flash the new firmware automatically. Idle sleep is held off while a device is being flashed." TextWrapping="Wrap"
                                Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="28,-8,0,0"/>
 
-                    <CheckBox Content="Allow web access" IsChecked="{x:Bind ViewModel.WebEnabled, Mode=TwoWay}"/>
+                    <CheckBox Content="Allow web access" IsChecked="{x:Bind ViewModel.WebEnabled, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsEditor, Mode=OneWay}"/>
                     <TextBlock Text="View screens and switch them from a phone or another PC on your network." TextWrapping="Wrap"
                                Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="28,-8,0,0"/>
 

@@ -19,6 +19,7 @@ public abstract class EditController : INotifyPropertyChanged
         Store = store;
         Kind = kind;
         store.LockUpdated += info => Session?.OnLockChanged(info);
+        store.Client.AccessChanged += _ => Session?.OnAccessChanged();
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;

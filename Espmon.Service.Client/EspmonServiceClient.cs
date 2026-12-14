@@ -69,6 +69,18 @@ public sealed class EspmonServiceClient : IAsyncDisposable
     /// <summary>This connection's id, as it appears in <see cref="LockInfo.OwnerID"/>.</summary>
     public uint ClientId => ServerInfo.ClientID;
 
+    volatile int _accessLevel;
+
+    /// <summary>
+    /// What this connection may do: <see cref="AccessLevel.AccessEditor"/>, or only view
+    /// (<see cref="AccessLevel.AccessViewer"/>). Set on connect and updated by
+    /// <see cref="AccessChanged"/>, which the service sends when someone is added to or
+    /// taken out of the editors' group.
+    /// </summary>
+    public AccessLevel AccessLevel => (AccessLevel)_accessLevel;
+
+    public bool IsEditor => AccessLevel == AccessLevel.AccessEditor;
+
     // ---- events -------------------------------------------------------------
 
     public event Action<SessionInfo>? SessionChanged;
@@ -92,6 +104,8 @@ public sealed class EspmonServiceClient : IAsyncDisposable
     public event Action<Settings>? SettingsChanged;
     /// <summary>The pairing code, the browser UI's address or the number of paired browsers changed.</summary>
     public event Action<WebPairing>? WebPairingChanged;
+    /// <summary>This connection became an editor or a viewer. <see cref="AccessLevel"/> already has the new value.</summary>
+    public event Action<AccessLevel>? AccessChanged;
     /// <summary>The pipe closed (service stopped or crashed). Not raised by DisposeAsync.</summary>
     public event Action<Exception?>? Disconnected;
 
@@ -118,6 +132,7 @@ public sealed class EspmonServiceClient : IAsyncDisposable
         {
             client.ServerInfo = await client.CallAsync<HelloRequest, HelloResponse>(ServiceCommand.CmdHello,
                 new HelloRequest { ProtocolVersion = ServiceFrame.ProtocolVersion, ClientName = clientName }, cancellationToken);
+            client._accessLevel = (int)client.ServerInfo.AccessLevel;
         }
         catch
         {
@@ -323,6 +338,16 @@ public sealed class EspmonServiceClient : IAsyncDisposable
     public async Task<WebPairing> ForgetBrowsersAsync(CancellationToken cancellationToken = default)
         => (await CallAsync<EmptyRequest, WebPairingResponse>(ServiceCommand.CmdWebForgetBrowsers, default, cancellationToken)).Pairing;
 
+    // ---- access -----------------------------------------------------------------
+
+    /// <summary>
+    /// Takes this Windows account out of the group of people who can edit Espmon. The
+    /// connection becomes a viewer (<see cref="AccessChanged"/> follows). Returns true if
+    /// nobody is left who can edit. Fails if everyone on the PC can edit.
+    /// </summary>
+    public async Task<bool> RemoveOwnAccessAsync(CancellationToken cancellationToken = default)
+        => (await CallAsync<EmptyRequest, RemoveOwnAccessResponse>(ServiceCommand.CmdRemoveOwnAccess, default, cancellationToken)).GroupEmpty;
+
     // ---- plumbing ---------------------------------------------------------------
 
     static void CheckFits(string? value, int capacity, string what)
@@ -439,6 +464,14 @@ public sealed class EspmonServiceClient : IAsyncDisposable
                 case ServiceCommand.EventLockChanged: { var e = ServiceFrame.Decode<LockInfo>(payload); Raise(() => LockChanged?.Invoke(e)); break; }
                 case ServiceCommand.EventSettingsChanged: { var e = ServiceFrame.Decode<Settings>(payload); Raise(() => SettingsChanged?.Invoke(e)); break; }
                 case ServiceCommand.EventWebPairingChanged: { var e = ServiceFrame.Decode<WebPairing>(payload); Raise(() => WebPairingChanged?.Invoke(e)); break; }
+                case ServiceCommand.EventAccessChanged:
+                    {
+                        // Updated here, before the event is raised, so a request made from a handler already sees it.
+                        var e = ServiceFrame.Decode<AccessChangedEvent>(payload).AccessLevel;
+                        _accessLevel = (int)e;
+                        Raise(() => AccessChanged?.Invoke(e));
+                        break;
+                    }
             }
         }
         catch (InvalidDataException) { /* ignore an event we can't parse */ }

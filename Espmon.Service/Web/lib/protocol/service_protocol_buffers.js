@@ -12,7 +12,9 @@ export const SESSION_KEY_SIZE = 65;
 export const RENAME_REQUEST_SIZE = 266;
 export const DELETE_REQUEST_SIZE = 137;
 export const HELLO_REQUEST_SIZE = 67;
-export const HELLO_RESPONSE_SIZE = 277;
+export const HELLO_RESPONSE_SIZE = 278;
+export const REMOVE_OWN_ACCESS_RESPONSE_SIZE = 260;
+export const ACCESS_CHANGED_EVENT_SIZE = 1;
 export const SUBSCRIBE_REQUEST_SIZE = 4;
 export const HARDWARE_EVALUATE_REQUEST_SIZE = 4098;
 export const HARDWARE_ENTRY_SIZE = 295;
@@ -67,9 +69,10 @@ export const WEB_PAIRING_RESPONSE_SIZE = 924;
 export const FIRMWARE_BOARD_SIZE = 194;
 export const FIRMWARE_LIST_RESPONSE_SIZE = 6471;
 
-export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, CmdProviderAdd: 35, CmdProviderRemove: 36, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141, EventProviderRemoved: 142 });
-export const ServiceResult = Object.freeze({ ResultOk: 0, ResultError: 1, ResultNotFound: 2, ResultConflict: 3, ResultAlreadyExists: 4, ResultInvalid: 5, ResultUnavailable: 6, ResultUnknownCommand: 7, ResultLocked: 8 });
+export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, CmdProviderAdd: 35, CmdProviderRemove: 36, CmdRemoveOwnAccess: 37, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141, EventProviderRemoved: 142, EventAccessChanged: 143 });
+export const ServiceResult = Object.freeze({ ResultOk: 0, ResultError: 1, ResultNotFound: 2, ResultConflict: 3, ResultAlreadyExists: 4, ResultInvalid: 5, ResultUnavailable: 6, ResultUnknownCommand: 7, ResultLocked: 8, ResultAccessDenied: 9 });
 export const LockKind = Object.freeze({ LockScreen: 0, LockDevice: 1 });
+export const AccessLevel = Object.freeze({ AccessViewer: 0, AccessEditor: 1 });
 export const SessionStatus = Object.freeze({ Closed: 0, Connecting: 1, Resetting: 2, Negotiating: 3, Busy: 4, ReadyForData: 5, NeedScreen: 6, RequiresFlash: 7, Flashing: 8 });
 export const FirmwareUpgrade = Object.freeze({ Required: 0, Suggested: 1, NotRequired: 2 });
 export const DeviceInput = Object.freeze({ InputNone: 0, InputTouch: 1, InputButton: 2 });
@@ -474,6 +477,9 @@ export function helloResponseRead(u8, offset = 0, outBytesRead = null) {
   if (off + 4 > u8.byteLength) return null;
   result.clientId = dv.getUint32(off, true);
   off += 4;
+  if (off + 1 > u8.byteLength) return null;
+  result.accessLevel = u8[off];
+  off += 1;
   if (outBytesRead) outBytesRead[0] = off - offset;
   return result;
 }
@@ -503,6 +509,9 @@ export function helloResponseWrite(obj, u8, offset = 0) {
   if (off + 4 > u8.byteLength) return -1;
   dv.setUint32(off, obj.clientId, true);
   off += 4;
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = obj.accessLevel & 0xFF;
+  off += 1;
   return off - offset;
 }
 
@@ -514,6 +523,77 @@ export function helloResponseSize(obj) {
   size += 2;
   size += 8;
   size += 4;
+  size += 1;
+  return size;
+}
+
+export function removeOwnAccessResponseRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  { // nested status
+    const nb = [0];
+    const item = statusRead(u8, off, nb);
+    if (item === null) return null;
+    result.status = item;
+    off += nb[0];
+  }
+  if (off + 1 > u8.byteLength) return null;
+  result.groupEmpty = (u8[off]) !== 0;
+  off += 1;
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function removeOwnAccessResponseWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  { // nested status
+    if (obj.status == null) return -1;
+    const w = statusWrite(obj.status, u8, off);
+    if (w < 0) return -1;
+    off += w;
+  }
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = (obj.groupEmpty ? 1 : 0) & 0xFF;
+  off += 1;
+  return off - offset;
+}
+
+export function removeOwnAccessResponseSize(obj) {
+  let size = 0;
+  size += statusSize(obj.status);
+  size += 1;
+  return size;
+}
+
+export function accessChangedEventRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  if (off + 1 > u8.byteLength) return null;
+  result.accessLevel = u8[off];
+  off += 1;
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function accessChangedEventWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  if (off + 1 > u8.byteLength) return -1;
+  u8[off] = obj.accessLevel & 0xFF;
+  off += 1;
+  return off - offset;
+}
+
+export function accessChangedEventSize(obj) {
+  let size = 0;
+  size += 1;
   return size;
 }
 

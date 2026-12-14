@@ -7,6 +7,9 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
+using System.Security.Principal;
+
+using Espmon.Setup;
 
 internal static unsafe partial class Program
 {
@@ -45,14 +48,24 @@ internal static unsafe partial class Program
     //private static bool _serviceRecreated;
 
     private const int ID_EDIT = 101, ID_BROWSE = 102, ID_DESKTOP = 103,
-                      ID_STARTMENU = 104, ID_INSTALL = 105, ID_LAUNCH = 106;
+                      ID_STARTMENU = 104, ID_INSTALL = 105, ID_LAUNCH = 106,
+                      ID_JUSTME = 107, ID_EVERYONE = 108;
 
-    private static nint _hEdit, _hDesktop, _hStartMenu, _hLaunch, _hFont;
+    private static nint _hEdit, _hDesktop, _hStartMenu, _hLaunch, _hJustMe, _hEveryone, _hFont;
+
+    // This installer's version (EspmonVersion in Directory.Build.props), recorded in the registry.
+    private static readonly string InstallerVersion =
+        typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0";
     private static readonly StrategyBasedComWrappers Com = new();
 
     [STAThread]
     private static int Main()
     {
+        // The installer starts unelevated and runs itself again as administrator for the
+        // part that needs it (see OnInstall). That second copy has no window.
+        string[] args = Environment.GetCommandLineArgs();
+        if (args.Length > 1 && args[1] == ElevatedFlag) return RunElevatedStage(args);
+
         CoInitializeEx(0, COINIT_APARTMENTTHREADED);
         nint hInstance = GetModuleHandleW(null);
 
@@ -76,7 +89,7 @@ internal static unsafe partial class Program
         nint hWnd = CreateWindowExW(
             0, clsName, AppName + " Installer",
             WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
-            CW_USEDEFAULT, CW_USEDEFAULT, 452, 272,
+            CW_USEDEFAULT, CW_USEDEFAULT, 452, 344,
             0, 0, hInstance, null);
 
         ShowWindow(hWnd, SW_SHOW);
@@ -137,8 +150,20 @@ internal static unsafe partial class Program
                          BS_AUTOCHECKBOX | WS_TABSTOP, 16, 132, 410, 22, ID_LAUNCH, hi);
         if (launch) SendMessageW(_hLaunch, BM_SETCHECK, BST_CHECKED, 0);
 
+        // Who can change Espmon's screens, devices and settings. Everyone else on the PC can
+        // still look at them and switch what a device shows.
+        Child(hWnd, "STATIC", "Who can edit screens, devices and settings:", SS_LEFT, 16, 166, 410, 18, 0, hi);
+        _hJustMe = Child(hWnd, "BUTTON", "Just me (others on this PC can only view)",
+                         BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 16, 188, 410, 22, ID_JUSTME, hi);
+        _hEveryone = Child(hWnd, "BUTTON", "Everyone on this PC",
+                           BS_AUTORADIOBUTTON, 16, 212, 410, 22, ID_EVERYONE, hi);
+        // Start on what's installed now; "just me" for a new install.
+        bool everyone = AccessSetup.ReadMode() == AccessMode.Everyone
+            || (AccessSetup.ReadMode() == AccessMode.None && TryGetRegisteredServiceExe() != null);
+        SendMessageW(everyone ? _hEveryone : _hJustMe, BM_SETCHECK, BST_CHECKED, 0);
+
         Child(hWnd, "BUTTON", "Install", BS_DEFPUSHBUTTON | WS_TABSTOP,
-              328, 178, 100, 30, ID_INSTALL, hi);
+              328, 252, 100, 30, ID_INSTALL, hi);
     }
 
     // Command line:  Installer.exe [--launch] ["<install folder>"]
@@ -231,11 +256,24 @@ internal static unsafe partial class Program
         }
     }
 
+    // ---- Install ------------------------------------------------------------
+    //
+    // Two copies of the installer share the work, so that "just me" means the person who
+    // started it even when someone else types an administrator's password at the UAC prompt
+    // (Windows would otherwise run the whole installer as that administrator):
+    //   * This one, unelevated, as the person: the window, the shortcuts, their own entry in
+    //     Settings > Apps, and starting Espmon.
+    //   * A second, elevated copy (RunElevatedStage), given this person's SID: files, the
+    //     service, the firewall rule, who can edit, and the machine-wide registry.
+    // If the installer was started elevated already (an update from Espmon, or "Run as
+    // administrator") it does both itself, for whoever it runs as.
+
+    private const string ElevatedFlag = "--elevated";
+
+    private enum Who { JustMe, Everyone }
+
     private static void OnInstall(nint hWnd)
     {
-        bool weStoppedService = false;
-        _rebootNeeded = false;
-        //_serviceRecreated = false;
         try
         {
             string target = GetText(_hEdit);
@@ -244,25 +282,84 @@ internal static unsafe partial class Program
                 MessageBoxW(hWnd, "Please choose an install location.", AppName, MB_ICONWARNING);
                 return;
             }
+            target = SafeFullPath(target.Trim());
+            Who who = IsChecked(_hJustMe) ? Who.JustMe : Who.Everyone;
+            SecurityIdentifier user = AccessSetup.CurrentUser();
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 
-            // Look for data from an older install now: the old service config that points at
-            // it lives in the folder that's about to be cleared.
-            string? migrateFrom = FindDataToMigrate(target, TryGetRegisteredServiceExe());
+            AccessMode mode = AccessSetup.ReadMode();
+            string? installedAt = AccessSetup.ReadInstallLocation();
+            bool sameCopy = installedAt != null && PathEquals(installedAt, target)
+                && AccessSetup.ReadInstalledVersion() == InstallerVersion
+                && File.Exists(Path.Combine(target, ExeUnderRoot));
+            bool editor = installedAt != null && AccessSetup.IsEditor(Path.Combine(installedAt, DataFolderName), user);
 
-            // Stop the service first: its binary is part of the payload and will be
-            // overwritten at 'target', so it must not be running (files would be locked).
-            // If it won't stop in time this throws -> we abort before touching any files.
-            weStoppedService = StopServiceIfRunning();
-            if (!ClearInstallDir(hWnd, target))
+            // The installer never narrows who can edit, but widening it is a real change: ask.
+            if (who == Who.Everyone && mode == AccessMode.PerUser && MessageBoxW(hWnd,
+                    AppName + " is set up so only certain people on this PC can change it.\n\n" +
+                    "Installing it for everyone lets every account on this PC change its screens, " +
+                    "devices and settings. Continue?",
+                    AppName, MB_ICONWARNING | MB_YESNO) != IDYES)
+                return;
+
+            if (AccessSetup.IsElevated())
             {
-                MaybePromptReboot(hWnd);
+                // One process does everything, for the account it runs as.
+                if (InstallCore(hWnd, target, who, user, localAppData) != 0) return;
+                FinishForUser(hWnd, target, startedElevated: true);
                 DestroyWindow(hWnd);
                 return;
             }
-            ExtractEmbeddedZip(target);
-            if (migrateFrom != null) OfferMigration(hWnd, migrateFrom, Path.Combine(target, DataFolderName));
 
-            string exe = Path.Combine(target, ExeUnderRoot);
+            if (sameCopy && (editor || mode == AccessMode.Everyone) && (who == Who.JustMe || mode == AccessMode.Everyone))
+            {
+                // This version is already here and this person can already edit it (A installed it
+                // for everyone, or for themselves and others): nothing to install, no UAC prompt.
+                FinishForUser(hWnd, target, startedElevated: false);
+                MessageBoxW(hWnd, AppName + " " + InstallerVersion + " is already installed" +
+                    (mode == AccessMode.Everyone ? " for everyone on this PC" : "") + ", and you can edit it." +
+                    (IsChecked(_hDesktop) || IsChecked(_hStartMenu) ? "\n\nYour shortcuts were added." : ""),
+                    AppName, MB_ICONINFORMATION);
+                DestroyWindow(hWnd);
+                return;
+            }
+
+            string action =
+                sameCopy && who == Who.Everyone ? "everyone"   // only who can edit changes
+                : sameCopy ? "join"                             // per-user install: add this person
+                : "install";                                    // new, upgrade, or another folder
+            string arguments = ElevatedFlag + " --action " + action +
+                " --dir " + AccessSetup.Quote(target) +
+                " --who " + (who == Who.JustMe ? "me" : "everyone") +
+                " --sid " + user.Value +
+                " --localappdata " + AccessSetup.Quote(localAppData);
+            int? code = AccessSetup.RunElevatedAndWait(arguments);
+            if (code == null)
+            {
+                MessageBoxW(hWnd, "Installing " + AppName + " needs administrator permission, which wasn't given. Nothing was changed.",
+                    AppName, MB_ICONWARNING);
+                return;
+            }
+            if (code != 0) return; // the elevated copy already said what went wrong
+            FinishForUser(hWnd, target, startedElevated: false);
+            if (action == "join")
+                MessageBoxW(hWnd, "You can now edit " + AppName + ". If it's open, it switches over within half a minute.",
+                    AppName, MB_ICONINFORMATION);
+            DestroyWindow(hWnd);
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(hWnd, "Install failed:\n" + ex.Message, AppName, MB_ICONERROR);
+        }
+    }
+
+    // The person's own pieces, written as them: shortcuts, their Settings > Apps entry, and
+    // starting Espmon if asked.
+    private static void FinishForUser(nint hWnd, string target, bool startedElevated)
+    {
+        string exe = Path.Combine(target, ExeUnderRoot);
+        try
+        {
             if (IsChecked(_hDesktop))
             {
                 string d = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -274,6 +371,154 @@ internal static unsafe partial class Program
                 string dir = Path.Combine(p, AppName);
                 Directory.CreateDirectory(dir);
                 CreateShortcut(Path.Combine(dir, AppName + ".lnk"), exe);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(hWnd, "The shortcuts couldn't be created:\n" + ex.Message, AppName, MB_ICONWARNING);
+        }
+
+        // Per-user installs list Espmon in each editor's own Settings > Apps; everyone mode has
+        // one entry for the PC. (Espmon also keeps this in step each time it starts.)
+        try
+        {
+            if (AccessSetup.ReadMode() == AccessMode.PerUser
+                && AccessSetup.IsEditor(Path.Combine(target, DataFolderName), AccessSetup.CurrentUser()))
+                AccessSetup.WriteUserEntry(Microsoft.Win32.Registry.CurrentUser);
+            else
+                AccessSetup.DeleteUserEntry(Microsoft.Win32.Registry.CurrentUser);
+        }
+        catch { /* cosmetic */ }
+
+        if (!IsChecked(_hLaunch)) return;
+        try
+        {
+            if (startedElevated) LaunchUnelevated(exe);
+            else
+            {
+                using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = target,
+                });
+            }
+        }
+        catch (Exception launchEx)
+        {
+            MessageBoxW(hWnd, AppName + " is installed, but it couldn't be started:\n" + launchEx.Message +
+                "\n\nStart it from " + exe, AppName, MB_ICONWARNING);
+        }
+    }
+
+    // ---- The elevated copy ----------------------------------------------------
+    // Installer.exe --elevated --action install|join|everyone --dir "<folder>" --who me|everyone
+    //               --sid <the person's SID> --localappdata "<their LocalAppData>"
+    // Exit code 0 on success; otherwise it has already shown what went wrong.
+    private static int RunElevatedStage(string[] args)
+    {
+        string? action = null, dir = null, who = null, sid = null, localAppData = null;
+        for (int i = 2; i + 1 < args.Length; i += 2)
+        {
+            switch (args[i])
+            {
+                case "--action": action = args[i + 1]; break;
+                case "--dir": dir = args[i + 1]; break;
+                case "--who": who = args[i + 1]; break;
+                case "--sid": sid = args[i + 1]; break;
+                case "--localappdata": localAppData = args[i + 1]; break;
+            }
+        }
+        try
+        {
+            if (action is null || dir is null || who is null || sid is null || !Path.IsPathFullyQualified(dir))
+                throw new ArgumentException("The installer was started with incomplete arguments.");
+            var user = new SecurityIdentifier(sid);
+            if (!user.IsAccountSid() && !user.Value.StartsWith("S-1-12-1-", StringComparison.Ordinal))
+                throw new ArgumentException("That isn't a person's account.");
+            string target = SafeFullPath(dir);
+            string dataDir = Path.Combine(target, DataFolderName);
+            switch (action)
+            {
+                case "install":
+                    return InstallCore(0, target, who == "me" ? Who.JustMe : Who.Everyone, user,
+                        localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+                case "join":
+                    AccessSetup.AddMember(AccessSetup.EnsureGroup(dataDir), user);
+                    return 0;
+                case "everyone":
+                    AccessSetup.AddMember(AccessSetup.EnsureGroup(dataDir), AccessSetup.AuthenticatedUsers);
+                    AccessSetup.WriteInstallRecord(target, InstallerVersion, AccessMode.Everyone);
+                    return 0;
+                default:
+                    throw new ArgumentException("Unknown action " + action + ".");
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(0, "Install failed:\n" + ex.Message, AppName, MB_ICONERROR);
+            return 1;
+        }
+    }
+
+    // Everything that needs administrator rights. Returns 0 when installed (the success
+    // message has been shown), 1 on failure, 2 if the user cancelled. hWnd may be 0.
+    private static int InstallCore(nint hWnd, string target, Who who, SecurityIdentifier user, string userLocalAppData)
+    {
+        bool weStoppedService = false;
+        _rebootNeeded = false;
+        //_serviceRecreated = false;
+        try
+        {
+            // Look for data from an older install now: the old service config that points at
+            // it lives in the folder that's about to be cleared.
+            string? registeredExe = TryGetRegisteredServiceExe();
+            string? migrateFrom = FindDataToMigrate(target, registeredExe, userLocalAppData);
+
+            // An install from before access levels: everyone could edit, and still can.
+            AccessMode previous = AccessSetup.ReadMode();
+            bool legacy = previous == AccessMode.None && registeredExe != null;
+
+            // Stop the service first: its binary is part of the payload and will be
+            // overwritten at 'target', so it must not be running (files would be locked).
+            // If it won't stop in time this throws -> we abort before touching any files.
+            weStoppedService = StopServiceIfRunning();
+            if (!ClearInstallDir(hWnd, target))
+            {
+                MaybePromptReboot(hWnd);
+                return 2;
+            }
+            ExtractEmbeddedZip(target);
+            try
+            {
+                AccessSetup.ProtectInstallFolder(target);
+            }
+            catch (Exception aclEx)
+            {
+                MessageBoxW(hWnd,
+                    "The install folder's permissions couldn't be set:\n" + aclEx.Message +
+                    "\n\nThe " + AppName + " service runs as SYSTEM from this folder, so make sure only " +
+                    "administrators can change files in it.", AppName, MB_ICONWARNING);
+            }
+            if (migrateFrom != null) OfferMigration(hWnd, migrateFrom, Path.Combine(target, DataFolderName));
+
+            // Who can edit. Never narrowed here: an install for everyone (or from before access
+            // levels) stays that way; "just me" on a per-user install adds this person.
+            AccessMode mode = previous == AccessMode.PerUser || (previous == AccessMode.None && !legacy)
+                ? (who == Who.Everyone ? AccessMode.Everyone : AccessMode.PerUser)
+                : AccessMode.Everyone;
+            bool accessSet = false;
+            try
+            {
+                var group = AccessSetup.EnsureGroup(Path.Combine(target, DataFolderName));
+                AccessSetup.AddMember(group, mode == AccessMode.Everyone ? AccessSetup.AuthenticatedUsers : user);
+                accessSet = true;
+            }
+            catch (Exception accessEx)
+            {
+                MessageBoxW(hWnd,
+                    "Setting up who can edit " + AppName + " failed:\n" + accessEx.Message +
+                    "\n\nUntil the installer is run again successfully, everyone on this PC can edit it.",
+                    AppName, MB_ICONWARNING);
             }
 
             // The app can't run without the service, so it is always installed, set to start
@@ -300,8 +545,7 @@ internal static unsafe partial class Program
                     Path.Combine(target, ServiceExeName),
                     AppName, MB_ICONWARNING);
                 MaybePromptReboot(hWnd); // a delete may have gone through even if recreate/start didn't
-                DestroyWindow(hWnd);
-                return;
+                return 1;
             }
 
             // Lets other devices on a private network reach the browser UI. Not fatal: the app
@@ -318,28 +562,30 @@ internal static unsafe partial class Program
                     AppName, MB_ICONWARNING);
             }
 
+            // Settings > Apps, and the record Espmon and the uninstaller read. Cosmetic if it fails.
+            try { AccessSetup.WriteInstallRecord(target, InstallerVersion, accessSet ? mode : AccessMode.Everyone); }
+            catch { }
+
+            string accessText = !accessSet ? ""
+                : mode == AccessMode.Everyone
+                    ? "\n\nEveryone on this PC can edit it." +
+                      (legacy || who == Who.JustMe
+                          ? "\n\n" + AppName + " was already installed for everyone, so it stays that way. " +
+                            "To limit editing to certain people, remove \"Authenticated Users\" from the \"" +
+                            AccessSetup.GroupName + "\" group (Computer Management, or net localgroup) and " +
+                            "add the people who should edit. Everyone else can still view."
+                          : "")
+                    : "\n\nYou can edit it. Others on this PC can view it, and can edit it once they install it for themselves " +
+                      "(or are added to the \"" + AccessSetup.GroupName + "\" group).";
             MessageBoxW(hWnd, AppName + " was installed to:\n" + target +
-                "\n\nThe " + AppName + " service is running and will start with Windows.", AppName, MB_ICONINFORMATION);
-            // Only on a complete install: if the service couldn't be set up (handled above),
-            // the app would just complain that it isn't running.
-            if (IsChecked(_hLaunch))
-            {
-                try
-                {
-                    LaunchUnelevated(exe);
-                }
-                catch (Exception launchEx)
-                {
-                    MessageBoxW(hWnd, AppName + " is installed, but it couldn't be started:\n" + launchEx.Message +
-                        "\n\nStart it from " + exe, AppName, MB_ICONWARNING);
-                }
-            }
+                "\n\nThe " + AppName + " service is running and will start with Windows." + accessText, AppName, MB_ICONINFORMATION);
             MaybePromptReboot(hWnd);
-            DestroyWindow(hWnd); // success: tear down -> WM_DESTROY -> PostQuitMessage -> exit
+            return 0;
         }
         catch (Exception ex)
         {
             MessageBoxW(hWnd, "Install failed:\n" + ex.Message, AppName, MB_ICONERROR);
+            return 1;
         }
     }
 
@@ -757,7 +1003,7 @@ internal static unsafe partial class Program
     // espmon.service.config.json next to the service pointing there. Returns a folder
     // with data to offer, or null if the new data folder already has data (a reinstall
     // over an existing install keeps it) or there's nothing to migrate.
-    private static string? FindDataToMigrate(string installRoot, string? registeredServiceExe)
+    private static string? FindDataToMigrate(string installRoot, string? registeredServiceExe, string userLocalAppData)
     {
         string target = Path.Combine(installRoot, DataFolderName);
         if (HasData(target)) return null;
@@ -770,8 +1016,9 @@ internal static unsafe partial class Program
             candidates.Add(ReadOldDataPath(Path.Combine(oldDir, ServiceConfigFileName)));
             candidates.Add(Path.Combine(oldDir, DataFolderName));
         }
-        candidates.Add(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName));
+        // The person installing's profile, which isn't the elevated account's if someone
+        // else typed the administrator password.
+        candidates.Add(Path.Combine(userLocalAppData, AppName));
 
         foreach (string? candidate in candidates)
         {
@@ -1038,7 +1285,8 @@ internal static unsafe partial class Program
                        WS_MAXIMIZEBOX = 0x00010000, WS_CHILD = 0x40000000,
                        WS_VISIBLE = 0x10000000, WS_BORDER = 0x00800000, WS_TABSTOP = 0x00010000;
     private const uint ES_AUTOHSCROLL = 0x0080;
-    private const uint BS_PUSHBUTTON = 0x0000, BS_DEFPUSHBUTTON = 0x0001, BS_AUTOCHECKBOX = 0x0003;
+    private const uint BS_PUSHBUTTON = 0x0000, BS_DEFPUSHBUTTON = 0x0001, BS_AUTOCHECKBOX = 0x0003, BS_AUTORADIOBUTTON = 0x0009;
+    private const uint WS_GROUP = 0x00020000;
     private const uint SS_LEFT = 0x0000;
     private const uint BIF_RETURNONLYFSDIRS = 0x0001, BIF_NEWDIALOGSTYLE = 0x0040;
     private const uint MB_ICONERROR = 0x10, MB_ICONWARNING = 0x30, MB_ICONINFORMATION = 0x40;

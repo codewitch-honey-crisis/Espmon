@@ -19,6 +19,8 @@ public partial struct RenameRequest : IServiceMessage<RenameRequest> { }
 public partial struct DeleteRequest : IServiceMessage<DeleteRequest> { }
 public partial struct HelloRequest : IServiceMessage<HelloRequest> { }
 public partial struct HelloResponse : IServiceMessage<HelloResponse> { }
+public partial struct RemoveOwnAccessResponse : IServiceMessage<RemoveOwnAccessResponse> { }
+public partial struct AccessChangedEvent : IServiceMessage<AccessChangedEvent> { }
 public partial struct SubscribeRequest : IServiceMessage<SubscribeRequest> { }
 public partial struct HardwareEvaluateRequest : IServiceMessage<HardwareEvaluateRequest> { }
 public partial struct HardwareEntry : IServiceMessage<HardwareEntry> { }

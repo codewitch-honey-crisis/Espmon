@@ -325,11 +325,13 @@ public sealed partial class MainWindow : Window
 
     private async void screenDeleteButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ViewModel.IsEditor) return; // view only: these buttons sit in list rows, which can't bind to the view model
         if (((Button)sender).DataContext is ScreenListEntry entry) await ViewModel.DeleteScreenAsync(entry);
     }
 
     private void screenNameDisplay_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
+        if (!ViewModel.IsEditor) return; // view only: these buttons sit in list rows, which can't bind to the view model
         var display = (TextBlock)sender;
         var grid = (Grid)display.Parent;
         var textBox = (TextBox)grid.FindName("screenNameEdit");
@@ -423,6 +425,7 @@ public sealed partial class MainWindow : Window
 
     private void deviceFlashButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ViewModel.IsEditor) return; // view only: these buttons sit in list rows, which can't bind to the view model
         if (((Button)sender).DataContext is SessionEntry entry)
         {
             ViewModel.SelectedSessionEntry = entry;
@@ -441,6 +444,7 @@ public sealed partial class MainWindow : Window
 
     private void deviceNameDisplay_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
+        if (!ViewModel.IsEditor) return; // view only: these buttons sit in list rows, which can't bind to the view model
         var display = (TextBlock)sender;
         if (display.DataContext is not SessionEntry { HasDevice: true } entry) return;
         var grid = (Grid)display.Parent;
@@ -490,6 +494,7 @@ public sealed partial class MainWindow : Window
 
     private async void deviceDeleteButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ViewModel.IsEditor) return; // view only: these buttons sit in list rows, which can't bind to the view model
         if (((Button)sender).DataContext is SessionEntry entry) await ViewModel.DeleteDeviceAsync(entry);
     }
 
@@ -518,6 +523,7 @@ public sealed partial class MainWindow : Window
 
     private async void providerDeleteButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ViewModel.IsEditor) return; // view only: these buttons sit in list rows, which can't bind to the view model
         if (((Button)sender).DataContext is not ProviderEntry entry) return;
         var dialog = new ContentDialog
         {
