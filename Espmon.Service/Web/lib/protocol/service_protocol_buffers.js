@@ -59,6 +59,7 @@ export const SESSION_LIST_RESPONSE_SIZE = 50759;
 export const SESSION_RESPONSE_SIZE = 1048;
 export const SESSION_SET_SCREEN_REQUEST_SIZE = 69;
 export const SESSION_FLASH_REQUEST_SIZE = 130;
+export const SESSION_TARGET_RESPONSE_SIZE = 341;
 export const SESSION_SCREEN_EVENT_SIZE = 228;
 export const SESSION_DATA_EVENT_SIZE = 101;
 export const FLASH_PROGRESS_EVENT_SIZE = 198;
@@ -66,10 +67,10 @@ export const SETTINGS_SIZE = 3;
 export const SETTINGS_RESPONSE_SIZE = 262;
 export const WEB_PAIRING_SIZE = 665;
 export const WEB_PAIRING_RESPONSE_SIZE = 924;
-export const FIRMWARE_BOARD_SIZE = 194;
-export const FIRMWARE_LIST_RESPONSE_SIZE = 6471;
+export const FIRMWARE_BOARD_SIZE = 211;
+export const FIRMWARE_LIST_RESPONSE_SIZE = 7015;
 
-export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, CmdProviderAdd: 35, CmdProviderRemove: 36, CmdRemoveOwnAccess: 37, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141, EventProviderRemoved: 142, EventAccessChanged: 143 });
+export const ServiceCommand = Object.freeze({ CmdHello: 1, CmdSubscribe: 2, CmdHardwareEvaluate: 3, CmdProviderList: 4, CmdProviderSetStarted: 5, CmdScreenList: 6, CmdScreenGet: 7, CmdScreenCreate: 8, CmdScreenUpdate: 9, CmdScreenRename: 10, CmdScreenDelete: 11, CmdScreenEvaluate: 12, CmdDeviceList: 13, CmdDeviceGet: 14, CmdDeviceUpdate: 15, CmdDeviceRename: 16, CmdDeviceDelete: 17, CmdSessionList: 18, CmdSessionRefresh: 19, CmdSessionConnect: 20, CmdSessionDisconnect: 21, CmdSessionSetScreen: 22, CmdSessionFlash: 23, CmdSessionReset: 24, CmdFirmwareList: 25, CmdHardwareQuery: 26, CmdHardwareSuggest: 27, CmdLockAcquire: 28, CmdLockRelease: 29, CmdLockList: 30, CmdSettingsGet: 31, CmdSettingsSet: 32, CmdWebPairingGet: 33, CmdWebForgetBrowsers: 34, CmdProviderAdd: 35, CmdProviderRemove: 36, CmdRemoveOwnAccess: 37, CmdSessionDetectTarget: 38, EventSessionChanged: 128, EventSessionRemoved: 129, EventSessionClear: 130, EventSessionScreen: 131, EventSessionData: 132, EventFlashProgress: 133, EventScreenChanged: 134, EventScreenRemoved: 135, EventDeviceChanged: 136, EventDeviceRemoved: 137, EventProviderChanged: 138, EventLockChanged: 139, EventSettingsChanged: 140, EventWebPairingChanged: 141, EventProviderRemoved: 142, EventAccessChanged: 143 });
 export const ServiceResult = Object.freeze({ ResultOk: 0, ResultError: 1, ResultNotFound: 2, ResultConflict: 3, ResultAlreadyExists: 4, ResultInvalid: 5, ResultUnavailable: 6, ResultUnknownCommand: 7, ResultLocked: 8, ResultAccessDenied: 9 });
 export const LockKind = Object.freeze({ LockScreen: 0, LockDevice: 1 });
 export const AccessLevel = Object.freeze({ AccessViewer: 0, AccessEditor: 1 });
@@ -3461,6 +3462,75 @@ export function sessionFlashRequestSize(obj) {
   return size;
 }
 
+export function sessionTargetResponseRead(u8, offset = 0, outBytesRead = null) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const result = {};
+  let off = offset;
+  { // nested status
+    const nb = [0];
+    const item = statusRead(u8, off, nb);
+    if (item === null) return null;
+    result.status = item;
+    off += nb[0];
+  }
+  { // string serialNumber
+    if (off + 1 > u8.byteLength) return null;
+    const len = u8[off];
+    off += 1;
+    if (len > 64 || off + len > u8.byteLength) return null;
+    result.serialNumber = decodeUtf8(u8, off, len);
+    off += len;
+  }
+  { // string target
+    if (off + 1 > u8.byteLength) return null;
+    const len = u8[off];
+    off += 1;
+    if (len > 16 || off + len > u8.byteLength) return null;
+    result.target = decodeUtf8(u8, off, len);
+    off += len;
+  }
+  if (outBytesRead) outBytesRead[0] = off - offset;
+  return result;
+}
+
+export function sessionTargetResponseWrite(obj, u8, offset = 0) {
+  u8 = asBytes(u8);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let off = offset;
+  { // nested status
+    if (obj.status == null) return -1;
+    const w = statusWrite(obj.status, u8, off);
+    if (w < 0) return -1;
+    off += w;
+  }
+  { // string serialNumber
+    const enc = encodeUtf8Bounded(obj.serialNumber, 64);
+    if (off + 1 + enc.length > u8.byteLength) return -1;
+    u8[off] = enc.length & 0xFF;
+    off += 1;
+    u8.set(enc, off);
+    off += enc.length;
+  }
+  { // string target
+    const enc = encodeUtf8Bounded(obj.target, 16);
+    if (off + 1 + enc.length > u8.byteLength) return -1;
+    u8[off] = enc.length & 0xFF;
+    off += 1;
+    u8.set(enc, off);
+    off += enc.length;
+  }
+  return off - offset;
+}
+
+export function sessionTargetResponseSize(obj) {
+  let size = 0;
+  size += statusSize(obj.status);
+  size += 1 + utf8Bounded(obj.serialNumber, 64);
+  size += 1 + utf8Bounded(obj.target, 16);
+  return size;
+}
+
 export function sessionScreenEventRead(u8, offset = 0, outBytesRead = null) {
   u8 = asBytes(u8);
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -3874,6 +3944,14 @@ export function firmwareBoardRead(u8, offset = 0, outBytesRead = null) {
     result.slug = decodeUtf8(u8, off, len);
     off += len;
   }
+  { // string target
+    if (off + 1 > u8.byteLength) return null;
+    const len = u8[off];
+    off += 1;
+    if (len > 16 || off + len > u8.byteLength) return null;
+    result.target = decodeUtf8(u8, off, len);
+    off += len;
+  }
   if (outBytesRead) outBytesRead[0] = off - offset;
   return result;
 }
@@ -3898,6 +3976,14 @@ export function firmwareBoardWrite(obj, u8, offset = 0) {
     u8.set(enc, off);
     off += enc.length;
   }
+  { // string target
+    const enc = encodeUtf8Bounded(obj.target, 16);
+    if (off + 1 + enc.length > u8.byteLength) return -1;
+    u8[off] = enc.length & 0xFF;
+    off += 1;
+    u8.set(enc, off);
+    off += enc.length;
+  }
   return off - offset;
 }
 
@@ -3905,6 +3991,7 @@ export function firmwareBoardSize(obj) {
   let size = 0;
   size += 1 + utf8Bounded(obj.displayName, 128);
   size += 1 + utf8Bounded(obj.slug, 64);
+  size += 1 + utf8Bounded(obj.target, 16);
   return size;
 }
 

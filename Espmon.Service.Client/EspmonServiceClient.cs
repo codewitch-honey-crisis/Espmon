@@ -314,6 +314,17 @@ public sealed class EspmonServiceClient : IAsyncDisposable
         => (await CallAsync<SessionFlashRequest, SessionResponse>(ServiceCommand.CmdSessionFlash,
             new SessionFlashRequest { SerialNumber = serialNumber, Slug = slug }, cancellationToken, Timeout.InfiniteTimeSpan)).Session;
 
+    /// <summary>
+    /// The chip on a port as ESP-IDF names it ("esp32s3"), to offer only the firmware whose
+    /// <see cref="FirmwareBoard.Target"/> matches. Empty if it couldn't be told. When no
+    /// Espmon firmware answers on the port, the service runs esptool, which resets the board.
+    /// Fails with <see cref="ServiceResult.ResultUnavailable"/> while the port is busy
+    /// (connecting, flashing): ask again once its status settles.
+    /// </summary>
+    public async Task<string> DetectTargetAsync(string serialNumber, CancellationToken cancellationToken = default)
+        => (await CallAsync<SessionKey, SessionTargetResponse>(ServiceCommand.CmdSessionDetectTarget,
+            new SessionKey { SerialNumber = serialNumber }, cancellationToken, Timeout.InfiniteTimeSpan)).Target;
+
     /// <summary>Resets a board with esptool, e.g. when it stopped answering.</summary>
     public async Task<SessionInfo> ResetAsync(string serialNumber, CancellationToken cancellationToken = default)
         => (await CallAsync<SessionKey, SessionResponse>(ServiceCommand.CmdSessionReset,

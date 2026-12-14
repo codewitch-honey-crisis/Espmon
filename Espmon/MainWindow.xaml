@@ -214,13 +214,16 @@
                         <!-- flash -->
                         <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel3Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
                             <TextBlock Text="{x:Bind ViewModel.FlashPanelTitle, Mode=OneWay}" HorizontalAlignment="Center"/>
-                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" PlaceholderText="Choose..." Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}">
+                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" PlaceholderText="Choose..." Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
+                                      IsEnabled="{x:Bind ViewModel.IsFirmwareChoiceEnabled, Mode=OneWay}">
                                 <ComboBox.ItemTemplate>
                                     <DataTemplate x:DataType="local:FirmwareItem">
                                         <TextBlock Text="{x:Bind DisplayName,Mode=OneTime}"/>
                                     </DataTemplate>
                                 </ComboBox.ItemTemplate>
                             </ComboBox>
+                            <TextBlock Text="{x:Bind ViewModel.FirmwareTargetMessage, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360"
+                                       Style="{ThemeResource CaptionTextBlockStyle}" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"/>
                             <ScrollViewer x:Name="openFlashLogScroller" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
                                 <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
                                     <ItemsControl.ItemTemplate>
@@ -233,8 +236,10 @@
                             <TextBlock Text="{x:Bind ViewModel.FlashMessage,Mode=OneWay}" TextWrapping="Wrap" />
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeError, Mode=OneWay}" TextWrapping="Wrap" MaxWidth="360"
                                        Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeErrorVisibility, Mode=OneWay}"/>
-                            <Button x:Name="flashButton" Content="Flash" HorizontalAlignment="Center" Click="flashButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}" />
-                            <Button x:Name="retryConnectButton" Content="Retry Connection" HorizontalAlignment="Center" Click="retryConnectButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"/>
+                            <Button x:Name="flashButton" Content="Flash" HorizontalAlignment="Center" Click="flashButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind ViewModel.IsFirmwareChoiceEnabled, Mode=OneWay}"/>
+                            <Button x:Name="retryConnectButton" Content="Retry Connection" HorizontalAlignment="Center" Click="retryConnectButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind ViewModel.IsNotDetectingTarget, Mode=OneWay}"/>
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>

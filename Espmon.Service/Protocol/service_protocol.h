@@ -75,7 +75,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define SERVICE_PROTOCOL_VERSION 7 // bump on any protocol change; clients must match exactly
+#define SERVICE_PROTOCOL_VERSION 8 // bump on any protocol change; clients must match exactly
 
 enum frame_flags {
     FrameFlagNone = 0,
@@ -121,6 +121,7 @@ typedef enum {
     CmdProviderAdd,            // provider_add_request_t     -> provider_response_t (elevated administrators only; see PROVIDER PLUGINS)
     CmdProviderRemove,         // provider_remove_request_t  -> provider_response_t (plugins only)
     CmdRemoveOwnAccess,        // empty_request_t            -> remove_own_access_response_t (editors; see ACCESS)
+    CmdSessionDetectTarget,    // session_key_t              -> session_target_response_t (sent when finished; may run esptool)
 
     // events (service -> client, request_id 0)
     EventSessionChanged = 128, // session_info_t       (group: EventsSessions)
@@ -575,6 +576,18 @@ typedef struct {
     char slug[64]; // a firmware_board_t slug
 } session_flash_request_t;
 
+// The chip on the other end of a port, so a client can offer only the firmware
+// built for it (firmware_board_t.target). Taken from the firmware's ident when it
+// answered with a board this service has firmware for; otherwise esptool asks the
+// chip's ROM bootloader, which resets the board. Remembered until the port goes
+// away. target is empty when it couldn't be told; ResultUnavailable means the
+// port is busy (connecting, flashing) and the question can be asked again later.
+typedef struct {
+    status_t status;
+    char serial_number[64];
+    char target[16];
+} session_target_response_t;
+
 typedef struct {
     char serial_number[64];
     screen_format_t format;
@@ -630,6 +643,7 @@ typedef struct {
 typedef struct {
     char display_name[128];
     char slug[64];
+    char target[16]; // the chip the firmware is built for, as ESP-IDF names it: "esp32", "esp32s3", "esp32p4", ...
 } firmware_board_t;
 
 typedef struct {

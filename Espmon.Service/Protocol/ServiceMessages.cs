@@ -65,6 +65,7 @@ public partial struct SessionListResponse : IServiceMessage<SessionListResponse>
 public partial struct SessionResponse : IServiceMessage<SessionResponse> { }
 public partial struct SessionSetScreenRequest : IServiceMessage<SessionSetScreenRequest> { }
 public partial struct SessionFlashRequest : IServiceMessage<SessionFlashRequest> { }
+public partial struct SessionTargetResponse : IServiceMessage<SessionTargetResponse> { }
 public partial struct SessionScreenEvent : IServiceMessage<SessionScreenEvent> { }
 public partial struct SessionDataEvent : IServiceMessage<SessionDataEvent> { }
 public partial struct FlashProgressEvent : IServiceMessage<FlashProgressEvent> { }

@@ -43,6 +43,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     ProviderEntry? _selectedProvider;
     int _devicePanelIndex;
     bool _flashInProgress;
+    // The chip of the device on the flash panel, so only firmware built for it is offered.
+    // _targetSerial is the port it was (or is being) asked for; null to ask again.
+    string? _targetSerial;
+    // null until known; empty when it couldn't be told (every board is offered then).
+    string? _chipTarget;
+    bool _detectingTarget;
+    // The service was busy with the port; asked again when its status next changes.
+    bool _waitingForTarget;
     // The flash panel is showing an update the service started on its own.
     bool _showingAutoUpgrade;
     FlashLog? _flashLog;
@@ -99,6 +107,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Notify(nameof(DeviceScreenListReadOnlyMessage));
         Notify(nameof(ConnectVisibility));
         Notify(nameof(ManualFlashVisibility));
+        EnsureChipTarget();
     }
 
     /// <summary>Connects to the service and loads everything. False if it isn't running.</summary>
@@ -309,7 +318,109 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public ObservableCollection<SessionEntry> SessionEntries => _store?.Sessions ?? NoSessions;
     public DeviceEditController? DeviceEditor => _deviceEditor;
-    public FirmwareItem[] FirmwareEntries => (_store?.Firmware ?? []).Select(b => new FirmwareItem(b.DisplayName, b.Slug)).ToArray();
+    /// <summary>
+    /// The boards offered on the flash panel: those built for the selected device's chip,
+    /// none while that is being found out, and every board if it couldn't be.
+    /// </summary>
+    public FirmwareItem[] FirmwareEntries
+    {
+        get
+        {
+            if (_detectingTarget || _waitingForTarget) return [];
+            var boards = _store?.Firmware ?? [];
+            if (!string.IsNullOrEmpty(_chipTarget))
+            {
+                boards = boards.Where(b => b.Target.Equals(_chipTarget, StringComparison.OrdinalIgnoreCase)).ToArray();
+            }
+            return boards.Select(b => new FirmwareItem(b.DisplayName, b.Slug)).ToArray();
+        }
+    }
+
+    /// <summary>The board list and Flash button can be used: the chip is known (or can't be) and there's firmware for it.</summary>
+    public bool IsFirmwareChoiceEnabled => !_detectingTarget && !_waitingForTarget && FirmwareEntries.Length > 0;
+
+    /// <summary>False while esptool may be talking to the board for <see cref="EnsureChipTarget"/>.</summary>
+    public bool IsNotDetectingTarget => !_detectingTarget;
+
+    /// <summary>What the flash panel's board list is showing, and why.</summary>
+    public string FirmwareTargetMessage
+    {
+        get
+        {
+            if (_detectingTarget) return "Detecting the device's chip...";
+            if (_waitingForTarget) return "Waiting for the device...";
+            if (_chipTarget == null) return string.Empty;
+            if (_chipTarget.Length == 0) return "Couldn't tell which chip this device has, so every board is listed. Make sure you pick the right one.";
+            var chip = ChipDisplayName(_chipTarget);
+            return FirmwareEntries.Length == 0
+                ? $"This device has an {chip}, and this version of Espmon has no firmware for that chip."
+                : $"Showing firmware for {chip} boards.";
+        }
+    }
+
+    /// <summary>"esp32s3" -> "ESP32-S3", "esp32" -> "ESP32".</summary>
+    static string ChipDisplayName(string target)
+    {
+        var upper = target.ToUpperInvariant();
+        return upper.StartsWith("ESP32") && upper.Length > 5 ? $"ESP32-{upper[5..]}" : upper;
+    }
+
+    void NotifyFirmwareChoice()
+    {
+        Notify(nameof(FirmwareEntries));
+        Notify(nameof(IsFirmwareChoiceEnabled));
+        Notify(nameof(IsNotDetectingTarget));
+        Notify(nameof(FirmwareTargetMessage));
+    }
+
+    /// <summary>
+    /// Once the flash panel is showing for a device, asks the service which chip it has.
+    /// When no Espmon firmware answers on the port, that runs esptool, which resets the
+    /// board; that's fine here, as it's about to be flashed. Asked once per selection.
+    /// </summary>
+    void EnsureChipTarget()
+    {
+        var s = _selectedSession;
+        if (s == null || s.IsOffline || s.AutoUpgrading || _store == null || !IsEditor || _flashInProgress || _devicePanelIndex != 2) return;
+        if (s.SerialNumber.Equals(_targetSerial, StringComparison.OrdinalIgnoreCase)) return;
+        _ = DetectChipTargetAsync(_store, s);
+    }
+
+    async Task DetectChipTargetAsync(ServiceStore store, SessionEntry session)
+    {
+        var serial = session.SerialNumber;
+        _targetSerial = serial;
+        _chipTarget = null;
+        _detectingTarget = true;
+        _waitingForTarget = false;
+        NotifyFirmwareChoice();
+        string? target;
+        try
+        {
+            target = await store.Client.DetectTargetAsync(serial);
+        }
+        catch (EspmonServiceException ex) when (ex.Result == ServiceResult.ResultUnavailable)
+        {
+            target = null; // connecting or flashing: ask again when its status changes
+        }
+        catch (Exception)
+        {
+            target = string.Empty; // offer every board rather than none
+        }
+        // The selection moved on (or was reset) while we waited.
+        if (_selectedSession != session || !serial.Equals(_targetSerial, StringComparison.OrdinalIgnoreCase)) return;
+        _detectingTarget = false;
+        if (target == null)
+        {
+            _waitingForTarget = true;
+            _targetSerial = null;
+        }
+        else
+        {
+            _chipTarget = target;
+        }
+        NotifyFirmwareChoice();
+    }
 
     public SessionEntry? SelectedSessionEntry
     {
@@ -358,6 +469,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         ConnectMessage = string.Empty;
         FlashMessage = string.Empty;
         DevicesMessage = string.Empty;
+        _targetSerial = null;
+        _chipTarget = null;
+        _detectingTarget = false;
+        _waitingForTarget = false;
+        NotifyFirmwareChoice();
         Log.Clear();
         if (_showingAutoUpgrade) _flashLog = null;
         _showingAutoUpgrade = false;
@@ -447,6 +563,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>Picks the panel for the selected port: connect (0), live view (1) or flash (2).</summary>
     void UpdateDevicePanel(bool selectionChanged)
     {
+        SetDevicePanel(selectionChanged);
+        EnsureChipTarget();
+    }
+
+    void SetDevicePanel(bool selectionChanged)
+    {
         if (_flashInProgress) return;
         var s = _selectedSession;
         if (s == null) { DevicePanelIndex = 0; return; }
@@ -480,6 +602,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             Notify(nameof(DevicePanel1Visibility));
             Notify(nameof(DevicePanel2Visibility));
             Notify(nameof(DevicePanel3Visibility));
+            EnsureChipTarget();
         }
     }
 

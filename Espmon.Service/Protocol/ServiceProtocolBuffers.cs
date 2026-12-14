@@ -51,6 +51,7 @@ public enum ServiceCommand : byte
     CmdProviderAdd = 35,
     CmdProviderRemove = 36,
     CmdRemoveOwnAccess = 37,
+    CmdSessionDetectTarget = 38,
     EventSessionChanged = 128,
     EventSessionRemoved = 129,
     EventSessionClear = 130,
@@ -5464,6 +5465,109 @@ public partial struct SessionFlashRequest
 }
 
 [StructLayout(LayoutKind.Auto)]
+public partial struct SessionTargetResponse
+{
+    public const int StructMaxSize = 341;
+
+    public Status Status;
+    private ServiceProtocolInlineByteLength64 _serial_number;
+    public string SerialNumber
+    {
+        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_serial_number);
+        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_serial_number));
+    }
+    [UnscopedRef] public ReadOnlySpan<byte> GetSerialNumberSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_serial_number);
+    public void SetSerialNumber(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_serial_number));
+    private ServiceProtocolInlineByteLength16 _target;
+    public string Target
+    {
+        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_target);
+        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_target));
+    }
+    [UnscopedRef] public ReadOnlySpan<byte> GetTargetSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target);
+    public void SetTarget(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_target));
+
+    public int SizeOfStruct
+    {
+        get
+        {
+            int size = 0;
+            size += Status.SizeOfStruct;
+            size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_serial_number).Length;
+            size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target).Length;
+            return size;
+        }
+    }
+
+    internal static bool TryReadCore(ReadOnlySpan<byte> span, out SessionTargetResponse result, out int bytesRead)
+    {
+        result = default;
+        int offset = 0;
+        if (!Status.TryReadCore(span.Slice(offset), out result.Status, out int _n_status)) { bytesRead = 0; return false; }
+        offset += _n_status;
+        {
+            if (span.Length - offset < 1) { bytesRead = 0; return false; }
+            int _l = (int)(span[offset]); offset += 1;
+            if (_l > 64 || span.Length - offset < _l) { bytesRead = 0; return false; }
+            span.Slice(offset, _l).CopyTo((Span<byte>)result._serial_number);
+            ((Span<byte>)result._serial_number).Slice(_l).Clear(); offset += _l;
+        }
+        {
+            if (span.Length - offset < 1) { bytesRead = 0; return false; }
+            int _l = (int)(span[offset]); offset += 1;
+            if (_l > 16 || span.Length - offset < _l) { bytesRead = 0; return false; }
+            span.Slice(offset, _l).CopyTo((Span<byte>)result._target);
+            ((Span<byte>)result._target).Slice(_l).Clear(); offset += _l;
+        }
+        bytesRead = offset;
+        return true;
+    }
+
+    internal bool TryWriteCore(Span<byte> span, out int bytesWritten)
+    {
+        int offset = 0;
+        if (!Status.TryWriteCore(span.Slice(offset), out int _n_status)) { bytesWritten = 0; return false; }
+        offset += _n_status;
+        {
+            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_serial_number).Length;
+            if (span.Length - offset < 1 + _l) { bytesWritten = 0; return false; }
+            span[offset] = (byte)_l; offset += 1;
+            ((ReadOnlySpan<byte>)_serial_number).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
+        }
+        {
+            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target).Length;
+            if (span.Length - offset < 1 + _l) { bytesWritten = 0; return false; }
+            span[offset] = (byte)_l; offset += 1;
+            ((ReadOnlySpan<byte>)_target).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
+        }
+        bytesWritten = offset;
+        return true;
+    }
+
+    public static bool TryRead(ReadOnlySpan<byte> span, out SessionTargetResponse result, out int bytesRead)
+        => TryReadCore(span, out result, out bytesRead);
+
+    public bool TryWrite(Span<byte> destination, out int bytesWritten)
+        => TryWriteCore(destination, out bytesWritten);
+
+    public static bool TryRead(Stream stream, out SessionTargetResponse result, out int bytesRead)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        int n = stream.Read(buf);
+        if (n < StructMaxSize) { result = default; bytesRead = n; return false; }
+        return TryReadCore(buf, out result, out bytesRead);
+    }
+
+    public bool TryWrite(Stream stream, out int bytesWritten)
+    {
+        Span<byte> buf = stackalloc byte[StructMaxSize];
+        if (!TryWriteCore(buf, out bytesWritten)) return false;
+        stream.Write(buf.Slice(0, bytesWritten));
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Auto)]
 public partial struct SessionScreenEvent
 {
     public const int StructMaxSize = 228;
@@ -6072,7 +6176,7 @@ public partial struct WebPairingResponse
 [StructLayout(LayoutKind.Auto)]
 public partial struct FirmwareBoard
 {
-    public const int StructMaxSize = 194;
+    public const int StructMaxSize = 211;
 
     private ServiceProtocolInlineByteLength128 _display_name;
     public string DisplayName
@@ -6090,6 +6194,14 @@ public partial struct FirmwareBoard
     }
     [UnscopedRef] public ReadOnlySpan<byte> GetSlugSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_slug);
     public void SetSlug(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_slug));
+    private ServiceProtocolInlineByteLength16 _target;
+    public string Target
+    {
+        get => Buffers.DecodeUtf8((ReadOnlySpan<byte>)_target);
+        set => Buffers.EncodeUtf8(value.AsSpan(), ((Span<byte>)_target));
+    }
+    [UnscopedRef] public ReadOnlySpan<byte> GetTargetSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target);
+    public void SetTarget(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_target));
 
     public int SizeOfStruct
     {
@@ -6098,6 +6210,7 @@ public partial struct FirmwareBoard
             int size = 0;
             size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_display_name).Length;
             size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_slug).Length;
+            size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target).Length;
             return size;
         }
     }
@@ -6120,6 +6233,13 @@ public partial struct FirmwareBoard
             span.Slice(offset, _l).CopyTo((Span<byte>)result._slug);
             ((Span<byte>)result._slug).Slice(_l).Clear(); offset += _l;
         }
+        {
+            if (span.Length - offset < 1) { bytesRead = 0; return false; }
+            int _l = (int)(span[offset]); offset += 1;
+            if (_l > 16 || span.Length - offset < _l) { bytesRead = 0; return false; }
+            span.Slice(offset, _l).CopyTo((Span<byte>)result._target);
+            ((Span<byte>)result._target).Slice(_l).Clear(); offset += _l;
+        }
         bytesRead = offset;
         return true;
     }
@@ -6138,6 +6258,12 @@ public partial struct FirmwareBoard
             if (span.Length - offset < 1 + _l) { bytesWritten = 0; return false; }
             span[offset] = (byte)_l; offset += 1;
             ((ReadOnlySpan<byte>)_slug).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
+        }
+        {
+            int _l = Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target).Length;
+            if (span.Length - offset < 1 + _l) { bytesWritten = 0; return false; }
+            span[offset] = (byte)_l; offset += 1;
+            ((ReadOnlySpan<byte>)_target).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
         }
         bytesWritten = offset;
         return true;
@@ -6169,7 +6295,7 @@ public partial struct FirmwareBoard
 [StructLayout(LayoutKind.Auto)]
 public partial struct FirmwareListResponse
 {
-    public const int StructMaxSize = 6471;
+    public const int StructMaxSize = 7015;
 
     public Status Status;
     private ServiceProtocolInlineFirmwareBoardLength32 _boards;

@@ -113,7 +113,7 @@ sealed class RequestHandler
         }
         // Checked again on the controller thread, where levels change, so a request already
         // queued when its connection lost editing is refused rather than run.
-        var work = cmd is CmdSessionFlash or CmdSessionReset
+        var work = cmd is CmdSessionFlash or CmdSessionReset or CmdSessionDetectTarget
             ? _thread.InvokeAsync(() => IsAllowed(client, cmd)
                 ? HandleLongRunningAsync(cmd, id, payload)
                 : Task.FromResult<List<byte[]>>([Denied(client, cmd, id)]))
@@ -378,7 +378,7 @@ sealed class RequestHandler
                     {
                         Status = ServiceFrame.Ok,
                         Boards = FirmwareEntry.GetFirmwareEntries().Take(32)
-                            .Select(e => new FirmwareBoard { DisplayName = e.DisplayName, Slug = e.Slug }).ToArray()
+                            .Select(e => new FirmwareBoard { DisplayName = e.DisplayName, Slug = e.Slug, Target = e.Target }).ToArray()
                     });
 
                 default:
@@ -412,6 +412,12 @@ sealed class RequestHandler
         try
         {
             SessionController session;
+            if (cmd == CmdSessionDetectTarget)
+            {
+                session = _port.GetSession(ServiceFrame.Decode<SessionKey>(payload).SerialNumber);
+                var target = await session.DetectTargetAsync(_stopping);
+                return One(cmd, id, new SessionTargetResponse { Status = ServiceFrame.Ok, SerialNumber = session.SerialNumber, Target = target });
+            }
             if (cmd == CmdSessionFlash)
             {
                 var req = ServiceFrame.Decode<SessionFlashRequest>(payload);

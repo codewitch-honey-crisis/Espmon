@@ -594,6 +594,59 @@ public sealed class SessionController : IDisposable
         if (wasOpen) Connect();
     }
 
+    string? _chipTarget;
+
+    /// <summary>
+    /// The chip on this port as ESP-IDF names it ("esp32s3"), so only firmware built for
+    /// it is offered. From the firmware's ident when it answered with a board we have
+    /// firmware for (no reset needed); otherwise esptool asks the ROM bootloader, which
+    /// resets the board. Remembered for the life of the session (the port going away
+    /// ends it). Empty if it couldn't be told.
+    /// </summary>
+    /// <exception cref="ServiceException">ResultUnavailable while the port is busy (connecting, flashing).</exception>
+    internal async Task<string> DetectTargetAsync(CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        if (_chipTarget != null) return _chipTarget;
+        if (HasCurrentIdent)
+        {
+            // Running Espmon firmware: its slug says what it was built for. Don't
+            // interrupt it with esptool even if the slug is one we don't know.
+            var target = FirmwareEntry.Find(Slug)?.Target ?? string.Empty;
+            if (target.Length > 0) _chipTarget = target;
+            return target;
+        }
+        // esptool needs the port to itself. Closed and RequiresFlash (nothing answered)
+        // leave it free; anything else is mid-connect or mid-flash, so ask again later.
+        if (Status is not (SessionStatus.Closed or SessionStatus.RequiresFlash))
+        {
+            throw new ServiceException(ServiceResult.ResultUnavailable, "The device is busy.");
+        }
+        if (_transport.IsOpen) _transport.Close();
+        var previous = Status;
+        SetStatus(SessionStatus.Resetting);
+        try
+        {
+            // Any command reports the chip it connected to; read_mac is the one ReadMacAsync
+            // already relies on, and unlike chip_id it works on every chip.
+            var output = await RunEsptoolAsync($"--port {PortName} read_mac", null, cancellationToken);
+            var target = ChipTarget.FromEsptoolOutput(output);
+            if (target.Length > 0) _chipTarget = target;
+            return target;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Espmon.Service] could not detect the chip on {PortName}: {ex.Message}");
+            return string.Empty;
+        }
+        finally
+        {
+            // Back to how it was: a board that didn't answer still needs flashing.
+            SetStatus(previous);
+        }
+    }
+
     /// <summary>
     /// Asks the chip's ROM bootloader for its factory MAC (the same one the firmware
     /// reports in its ident), so a board that no longer answers can still be identified.
