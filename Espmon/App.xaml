@@ -9,6 +9,21 @@
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
+
+            <!-- The USB "trident" symbol: base circle, arrowhead, a circle on one branch and a
+                 square on the other. Drawn as paths because no font that ships with Windows
+                 has it. Use with <ContentControl Content="usb" ContentTemplate="{StaticResource UsbSymbolTemplate}"/>
+                 (some content is needed for the template to be applied). -->
+            <DataTemplate x:Key="UsbSymbolTemplate">
+                <Viewbox Width="24" Height="12">
+                    <Canvas Width="32" Height="16">
+                        <Path Stroke="{ThemeResource TextFillColorSecondaryBrush}" StrokeThickness="1.6" StrokeLineJoin="Round"
+                              Data="M 5,8 L 25,8 M 9.5,8 L 13,3.5 L 18.5,3.5 M 14,8 L 17.5,12.5 L 21,12.5"/>
+                        <Path Fill="{ThemeResource TextFillColorSecondaryBrush}"
+                              Data="M 0.8,8 A 2.6,2.6 0 1 1 6,8 A 2.6,2.6 0 1 1 0.8,8 Z M 24,4.6 L 31,8 L 24,11.4 Z M 18,3.5 A 1.7,1.7 0 1 1 21.4,3.5 A 1.7,1.7 0 1 1 18,3.5 Z M 20.2,10.9 L 23.4,10.9 L 23.4,14.1 L 20.2,14.1 Z"/>
+                    </Canvas>
+                </Viewbox>
+            </DataTemplate>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

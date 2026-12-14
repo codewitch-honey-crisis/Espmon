@@ -98,10 +98,36 @@
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Grid.Column="0" x:Name="deviceNameDisplay" Text="{x:Bind Name, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0" DoubleTapped="deviceNameDisplay_DoubleTapped"
-                                                   Opacity="{x:Bind NameOpacity, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind NameToolTip, Mode=OneWay}">
+                                                   Opacity="{x:Bind NameOpacity, Mode=OneWay}">
                                             <TextBlock.Foreground>
                                                 <SolidColorBrush Color="{x:Bind TextColor, Mode=OneWay}"/>
                                             </TextBlock.Foreground>
+                                            <ToolTipService.ToolTip>
+                                                <ToolTip>
+                                                    <StackPanel Spacing="4">
+                                                        <TextBlock Text="{x:Bind ModelToolTipText, Mode=OneWay}" Visibility="{x:Bind ModelToolTipVisibility, Mode=OneWay}"/>
+                                                        <TextBlock Text="Not plugged in" Visibility="{x:Bind OfflineVisibility, Mode=OneWay}"/>
+                                                        <StackPanel Orientation="Horizontal" Spacing="8" Visibility="{x:Bind PortToolTipVisibility, Mode=OneWay}">
+                                                            <TextBlock Text="{x:Bind PortToolTipText, Mode=OneWay}" VerticalAlignment="Center"/>
+                                                            <!-- the same badge as in the list, for every connected port -->
+                                                            <Border Visibility="{x:Bind ToolTipBridgeVisibility, Mode=OneWay}"
+                                                                    MinWidth="44" Height="18" Padding="4,0" VerticalAlignment="Center"
+                                                                    CornerRadius="9" BorderThickness="1"
+                                                                    BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
+                                                                    Background="{ThemeResource ControlFillColorSecondaryBrush}">
+                                                                <Grid>
+                                                                    <TextBlock Text="{x:Bind BridgeLabel, Mode=OneWay}" Visibility="{x:Bind BridgeTextVisibility, Mode=OneWay}"
+                                                                               FontSize="10" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                                    <ContentControl Content="usb" ContentTemplate="{StaticResource UsbSymbolTemplate}" IsTabStop="False"
+                                                                                    Visibility="{x:Bind BridgeGlyphVisibility, Mode=OneWay}"
+                                                                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                </Grid>
+                                                            </Border>
+                                                        </StackPanel>
+                                                    </StackPanel>
+                                                </ToolTip>
+                                            </ToolTipService.ToolTip>
                                         </TextBlock>
                                         <Grid x:Name="FileNameEntry">
                                             <local:FileNameTextBox x:Name="deviceNameEdit"
@@ -125,9 +151,9 @@
                                                 <TextBlock Text="{x:Bind BridgeLabel, Mode=OneWay}" Visibility="{x:Bind BridgeTextVisibility, Mode=OneWay}"
                                                            FontSize="10" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
                                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                                <FontIcon Glyph="&#xE88E;" FontSize="12" Visibility="{x:Bind BridgeGlyphVisibility, Mode=OneWay}"
-                                                          HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                <ContentControl Content="usb" ContentTemplate="{StaticResource UsbSymbolTemplate}" IsTabStop="False"
+                                                                Visibility="{x:Bind BridgeGlyphVisibility, Mode=OneWay}"
+                                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             </Grid>
                                         </Border>
                                         <Button Grid.Column="2" x:Name="deviceDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Forget this device" Click="deviceDeleteButton_Click" Visibility="{x:Bind DeleteVisibility, Mode=OneWay}">

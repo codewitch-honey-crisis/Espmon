@@ -6,7 +6,7 @@
         },
         {
             "id": "codewitch-honey-crisis/htcw_esp_panel",
-            "version": "^0.14.1"
+            "version": "^0.14.2"
         },
         {
             "id": "codewitch-honey-crisis/htcw_frame_arq",
@@ -28,6 +28,13 @@
         "psram_quad": {
             "CONFIG_SPIRAM": true,
             "CONFIG_SPIRAM_MODE_QUAD": true,
+            "CONFIG_SPIRAM_USE_MALLOC": true
+        },
+        "psram_hex": {
+            "CONFIG_SPIRAM": true,
+            "CONFIG_SPIRAM_MODE_HEX": true,
+            "CONFIG_IDF_EXPERIMENTAL_FEATURES": true,
+            "CONFIG_SPIRAM_SPEED_200M": true,
             "CONFIG_SPIRAM_USE_MALLOC": true
         }
     },
@@ -147,7 +154,7 @@
                 "partitions": 32768,
                 "firmware": 65536
             }
-        },      
+        },
         {
             "name": "Cheap Yellow Display 2432S028",
             "id": 5,
@@ -188,15 +195,15 @@
             ],
             "dependencies": {
                 "id": "codewitch-honey-crisis/htcw_ttgo_power",
-                "version":"^0.1.3" 
+                "version": "^0.1.3"
             },
             "sdkconfig": {
                 "CONFIG_ESPTOOLPY_FLASHSIZE_4MB": true
             },
             "offsets": {
-              "bootloader": 4096,
-              "partitions": 32768,
-              "firmware": 65536
+                "bootloader": 4096,
+                "partitions": 32768,
+                "firmware": 65536
             }
         },
         {
@@ -208,26 +215,90 @@
             "defines": [
                 "M5STACK_CORE2"
             ],
-          "dependencies": [
-            {
-              "id": "codewitch-honey-crisis/htcw_m5_stack_core2_power",
-              "version": "^0.1.4"
-            },
-            {
-              "id": "codewitch-honey-crisis/htcw_esp_lcd_touch_ft6x36",
-              "version": "^0.1.2"
-            },
-            {
-              "id": "codewitch-honey-crisis/htcw_esp_lcd_panel_ili9342",
-              "version": "^0.2.5"
-            }
-          ],
+            "dependencies": [
+                {
+                    "id": "codewitch-honey-crisis/htcw_m5_stack_core2_power",
+                    "version": "^0.1.4"
+                },
+                {
+                    "id": "codewitch-honey-crisis/htcw_esp_lcd_touch_ft6x36",
+                    "version": "^0.1.2"
+                },
+                {
+                    "id": "codewitch-honey-crisis/htcw_esp_lcd_panel_ili9342",
+                    "version": "^0.2.5"
+                }
+            ],
             "sdkconfig_presets": [ "psram_quad" ],
             "sdkconfig": {
                 "CONFIG_ESPTOOLPY_FLASHSIZE_16MB": true
             },
             "offsets": {
                 "bootloader": 4096,
+                "partitions": 32768,
+                "firmware": 65536
+            }
+        },
+        {
+            "name": "Waveshare ESP32-S3 4.3\" w/ CAN (HD)",
+            "id": 8,
+            "slug": "waveshare-esp32s3-devkit-43",
+            "diagonal_inches": 4.3,
+            "target": "esp32s3",
+            "defines": [
+                "WAVESHARE_S3_43_DEVKIT",
+                "LCD_TRANSFER_SIZE=0"
+            ],
+            "dependencies": [
+                {
+                    "id": "espressif/esp_lcd_touch_gt911",
+                    "version": "^1.2.0~1"
+                }
+            ],
+            "sdkconfig_presets": [ "psram_oct" ],
+            "sdkconfig": {
+                "CONFIG_ESPTOOLPY_FLASHSIZE_8MB": true
+            },
+            "offsets": {
+                "bootloader": 0,
+                "partitions": 32768,
+                "firmware": 65536
+            }
+        },
+        {
+            "name": "Waveshare ESP32-P4 Smart 86 Box",
+            "id": 9,
+            "slug": "waveshare-smart-86-box",
+            "diagonal_inches": 4,
+            "target": "esp32p4",
+            "defines": [
+                "WAVESHARE_P4_SMART86BOX",
+                "HTCW_GFX_NO_SWAP",
+                "LCD_FRAMEBUFFER_COUNT=1",
+                "LCD_TRANSFER_SIZE=0"
+            ],
+            "dependencies": [
+                {
+                    "id": "espressif/esp_lcd_touch_gt911",
+                    "version": "^1.2.0~1"
+                },
+                {
+                    "id": "codewitch-honey-crisis/htcw_esp_lcd_st7703",
+                    "version": "^0.1.5"
+                }
+            ],
+            "sdkconfig_presets": [ "psram_hex" ],
+            "sdkconfig": {
+                "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360": true,
+                "CONFIG_ESP32P4_SELECTS_REV_LESS_V3": true,
+                "CONFIG_ESP32P4_REV_MIN_1": true,
+                "CONFIG_ESPTOOLPY_FLASHMODE_QIO": true,
+                "CONFIG_ESPTOOLPY_FLASHFREQ_80M": true,
+                "CONFIG_ESPTOOLPY_FLASHSIZE_32MB": true,
+                "CONFIG_BOOTLOADER_LOG_LEVEL_WARN": true
+            },
+            "offsets": {
+                "bootloader": 8192,
                 "partitions": 32768,
                 "firmware": 65536
             }

@@ -1,0 +1,179 @@
+From d6d0e8e764f72c6a02970d884304b116afad9f03 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 09:55:21 -0800
+Subject: [PATCH 1/2] Device list: tooltip shows the port and the board model
+
+---
+ Espmon/Models/Entries.Ui.cs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/Espmon/Models/Entries.Ui.cs b/Espmon/Models/Entries.Ui.cs
+index e9c6ef7..1c1c573 100644
+--- a/Espmon/Models/Entries.Ui.cs
++++ b/Espmon/Models/Entries.Ui.cs
+@@ -24,7 +24,19 @@ public sealed partial class SessionEntry
+     public Color TextColor => IsOpen ? Colors.White : Colors.LightGray;
+     /// <summary>Remembered devices that aren't plugged in are grayed out.</summary>
+     public double NameOpacity => IsOffline ? 0.45 : 1.0;
+-    public string? NameToolTip => IsOffline ? "Not plugged in" : null;
++    /// <summary>
++    /// The port and, once its firmware has answered, the board model it reported,
++    /// e.g. "Port: COM5" / "Model: Cheap Yellow Display 2432S028".
++    /// </summary>
++    public string? NameToolTip
++    {
++        get
++        {
++            if (IsOffline) return "Not plugged in";
++            var model = DisplayName.Trim();
++            return model.Length == 0 ? $"Port: {PortName}" : $"Port: {PortName}\nModel: {model}";
++        }
++    }
+     public Visibility ReadyVisibility => IsReady ? Visibility.Visible : Visibility.Collapsed;
+     public Visibility WaitingVisibility => !IsReady ? Visibility.Visible : Visibility.Collapsed;
+     public string WaitingText => IsOffline
+-- 
+2.43.0
+
+
+From e05817e36148afce24c7fa491882e5a6e2c37d9e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 09:59:52 -0800
+Subject: [PATCH 2/2] Device tooltip shows the port's bridge badge; USB symbol
+ drawn as a vector
+
+---
+ Espmon/App.xaml             | 15 +++++++++++++++
+ Espmon/MainWindow.xaml      | 34 ++++++++++++++++++++++++++++++----
+ Espmon/Models/Entries.Ui.cs | 27 ++++++++++++---------------
+ 3 files changed, 57 insertions(+), 19 deletions(-)
+
+diff --git a/Espmon/App.xaml b/Espmon/App.xaml
+index ae9f9f8..06be02b 100644
+--- a/Espmon/App.xaml
++++ b/Espmon/App.xaml
+@@ -9,6 +9,21 @@
+             <ResourceDictionary.MergedDictionaries>
+                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+             </ResourceDictionary.MergedDictionaries>
++
++            <!-- The USB "trident" symbol: base circle, arrowhead, a circle on one branch and a
++                 square on the other. Drawn as paths because no font that ships with Windows
++                 has it. Use with <ContentControl Content="usb" ContentTemplate="{StaticResource UsbSymbolTemplate}"/>
++                 (some content is needed for the template to be applied). -->
++            <DataTemplate x:Key="UsbSymbolTemplate">
++                <Viewbox Width="24" Height="12">
++                    <Canvas Width="32" Height="16">
++                        <Path Stroke="{ThemeResource TextFillColorSecondaryBrush}" StrokeThickness="1.6" StrokeLineJoin="Round"
++                              Data="M 5,8 L 25,8 M 9.5,8 L 13,3.5 L 18.5,3.5 M 14,8 L 17.5,12.5 L 21,12.5"/>
++                        <Path Fill="{ThemeResource TextFillColorSecondaryBrush}"
++                              Data="M 0.8,8 A 2.6,2.6 0 1 1 6,8 A 2.6,2.6 0 1 1 0.8,8 Z M 24,4.6 L 31,8 L 24,11.4 Z M 18,3.5 A 1.7,1.7 0 1 1 21.4,3.5 A 1.7,1.7 0 1 1 18,3.5 Z M 20.2,10.9 L 23.4,10.9 L 23.4,14.1 L 20.2,14.1 Z"/>
++                    </Canvas>
++                </Viewbox>
++            </DataTemplate>
+         </ResourceDictionary>
+     </Application.Resources>
+ </Application>
+\ No newline at end of file
+diff --git a/Espmon/MainWindow.xaml b/Espmon/MainWindow.xaml
+index 5575a23..5b365aa 100644
+--- a/Espmon/MainWindow.xaml
++++ b/Espmon/MainWindow.xaml
+@@ -98,10 +98,36 @@
+                                             <ColumnDefinition Width="Auto"/>
+                                         </Grid.ColumnDefinitions>
+                                         <TextBlock Grid.Column="0" x:Name="deviceNameDisplay" Text="{x:Bind Name, Mode=OneWay}" VerticalAlignment="Center" Margin="4,0,8,0" DoubleTapped="deviceNameDisplay_DoubleTapped"
+-                                                   Opacity="{x:Bind NameOpacity, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind NameToolTip, Mode=OneWay}">
++                                                   Opacity="{x:Bind NameOpacity, Mode=OneWay}">
+                                             <TextBlock.Foreground>
+                                                 <SolidColorBrush Color="{x:Bind TextColor, Mode=OneWay}"/>
+                                             </TextBlock.Foreground>
++                                            <ToolTipService.ToolTip>
++                                                <ToolTip>
++                                                    <StackPanel Spacing="4">
++                                                        <TextBlock Text="Not plugged in" Visibility="{x:Bind OfflineVisibility, Mode=OneWay}"/>
++                                                        <StackPanel Orientation="Horizontal" Spacing="8" Visibility="{x:Bind PortToolTipVisibility, Mode=OneWay}">
++                                                            <TextBlock Text="{x:Bind PortToolTipText, Mode=OneWay}" VerticalAlignment="Center"/>
++                                                            <!-- the same badge as in the list, for every connected port -->
++                                                            <Border Visibility="{x:Bind ToolTipBridgeVisibility, Mode=OneWay}"
++                                                                    MinWidth="44" Height="18" Padding="4,0" VerticalAlignment="Center"
++                                                                    CornerRadius="9" BorderThickness="1"
++                                                                    BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
++                                                                    Background="{ThemeResource ControlFillColorSecondaryBrush}">
++                                                                <Grid>
++                                                                    <TextBlock Text="{x:Bind BridgeLabel, Mode=OneWay}" Visibility="{x:Bind BridgeTextVisibility, Mode=OneWay}"
++                                                                               FontSize="10" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
++                                                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
++                                                                    <ContentControl Content="usb" ContentTemplate="{StaticResource UsbSymbolTemplate}" IsTabStop="False"
++                                                                                    Visibility="{x:Bind BridgeGlyphVisibility, Mode=OneWay}"
++                                                                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
++                                                                </Grid>
++                                                            </Border>
++                                                        </StackPanel>
++                                                        <TextBlock Text="{x:Bind ModelToolTipText, Mode=OneWay}" Visibility="{x:Bind ModelToolTipVisibility, Mode=OneWay}"/>
++                                                    </StackPanel>
++                                                </ToolTip>
++                                            </ToolTipService.ToolTip>
+                                         </TextBlock>
+                                         <Grid x:Name="FileNameEntry">
+                                             <local:FileNameTextBox x:Name="deviceNameEdit"
+@@ -125,9 +151,9 @@
+                                                 <TextBlock Text="{x:Bind BridgeLabel, Mode=OneWay}" Visibility="{x:Bind BridgeTextVisibility, Mode=OneWay}"
+                                                            FontSize="10" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+-                                                <FontIcon Glyph="&#xE88E;" FontSize="12" Visibility="{x:Bind BridgeGlyphVisibility, Mode=OneWay}"
+-                                                          HorizontalAlignment="Center" VerticalAlignment="Center"
+-                                                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
++                                                <ContentControl Content="usb" ContentTemplate="{StaticResource UsbSymbolTemplate}" IsTabStop="False"
++                                                                Visibility="{x:Bind BridgeGlyphVisibility, Mode=OneWay}"
++                                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                             </Grid>
+                                         </Border>
+                                         <Button Grid.Column="2" x:Name="deviceDeleteButton" Background="Transparent" BorderThickness="0" Padding="4,0" VerticalAlignment="Center" ToolTipService.ToolTip="Forget this device" Click="deviceDeleteButton_Click" Visibility="{x:Bind DeleteVisibility, Mode=OneWay}">
+diff --git a/Espmon/Models/Entries.Ui.cs b/Espmon/Models/Entries.Ui.cs
+index 1c1c573..59073df 100644
+--- a/Espmon/Models/Entries.Ui.cs
++++ b/Espmon/Models/Entries.Ui.cs
+@@ -24,19 +24,14 @@ public sealed partial class SessionEntry
+     public Color TextColor => IsOpen ? Colors.White : Colors.LightGray;
+     /// <summary>Remembered devices that aren't plugged in are grayed out.</summary>
+     public double NameOpacity => IsOffline ? 0.45 : 1.0;
+-    /// <summary>
+-    /// The port and, once its firmware has answered, the board model it reported,
+-    /// e.g. "Port: COM5" / "Model: Cheap Yellow Display 2432S028".
+-    /// </summary>
+-    public string? NameToolTip
+-    {
+-        get
+-        {
+-            if (IsOffline) return "Not plugged in";
+-            var model = DisplayName.Trim();
+-            return model.Length == 0 ? $"Port: {PortName}" : $"Port: {PortName}\nModel: {model}";
+-        }
+-    }
++    // The name's tooltip: "Not plugged in" for a remembered device; otherwise the port
++    // with its bridge badge and, once the firmware has answered, the board model it reported.
++    public Visibility OfflineVisibility => IsOffline ? Visibility.Visible : Visibility.Collapsed;
++    public Visibility PortToolTipVisibility => !IsOffline ? Visibility.Visible : Visibility.Collapsed;
++    public string PortToolTipText => $"Port: {PortName}";
++    public Visibility ToolTipBridgeVisibility => !IsOffline && Bridge.IsKnown ? Visibility.Visible : Visibility.Collapsed;
++    public string ModelToolTipText => $"Model: {DisplayName.Trim()}";
++    public Visibility ModelToolTipVisibility => !IsOffline && DisplayName.Trim().Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+     public Visibility ReadyVisibility => IsReady ? Visibility.Visible : Visibility.Collapsed;
+     public Visibility WaitingVisibility => !IsReady ? Visibility.Visible : Visibility.Collapsed;
+     public string WaitingText => IsOffline
+@@ -48,7 +43,9 @@ public sealed partial class SessionEntry
+ 
+     // The bridge badge: a USB glyph for native USB, the chip's name for a bridge.
+     public Visibility BridgeVisibility => ShowBridge ? Visibility.Visible : Visibility.Collapsed;
+-    public Visibility BridgeTextVisibility => ShowBridge && !Bridge.IsNative ? Visibility.Visible : Visibility.Collapsed;
+-    public Visibility BridgeGlyphVisibility => ShowBridge && Bridge.IsNative ? Visibility.Visible : Visibility.Collapsed;
++    // Inside a badge: the chip's name, or the USB symbol for native USB. Whether the
++    // badge itself shows is up to the badge (BridgeVisibility, ToolTipBridgeVisibility).
++    public Visibility BridgeTextVisibility => Bridge.IsKnown && !Bridge.IsNative ? Visibility.Visible : Visibility.Collapsed;
++    public Visibility BridgeGlyphVisibility => Bridge.IsKnown && Bridge.IsNative ? Visibility.Visible : Visibility.Collapsed;
+     public string BridgeLabel => Bridge.Label;
+ }
+-- 
+2.43.0
+

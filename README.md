@@ -8,6 +8,8 @@ It currently supports windows 10/11 on the PC side. In terms of ESP32 kits, the 
 - Lilygo "TTGO" T1 Display v1.1 
 - Cheap Yellow Display 2432S028
 - M5 Stack Core2
+- Waveshare ESP32-S3 Devkit 4.3 inch 800x480 w/ CAN support
+- Waveshare ESP32-P4 Smart 86 Box
 
 It allows you to use a programmable query system to collect and transform data, even allowing you to create histories of arbitrary values over a particular time period, so you can for example keep tabs on the hottest your CPU has been over the past hour.
 
