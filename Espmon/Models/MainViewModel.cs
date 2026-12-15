@@ -42,6 +42,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     string? _followDevice;
     ProviderEntry? _selectedProvider;
     int _devicePanelIndex;
+    // The user opened the flash panel on purpose (the Flash button in the device list),
+    // so it stays up whatever the port's status. Without this the panel shown only
+    // follows the status. Cleared when the selection changes, after a flash, and on connect.
+    bool _flashPanelRequested;
     bool _flashInProgress;
     // The chip of the device on the flash panel, so only firmware built for it is offered.
     // _targetSerial is the port it was (or is being) asked for; null to ask again.
@@ -449,6 +453,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         var previous = _selectedSession;
         _selectedSession = entry;
+        // Cleared now, before anything is awaited, so a ShowFlashPanel() made right after
+        // selecting (the Flash button in a row that wasn't selected) still holds.
+        _flashPanelRequested = false;
         // Choosing anything other than the followed device stops following it.
         if (entry != null && !(entry.HasDevice && entry.DeviceName.Equals(_followDevice, StringComparison.OrdinalIgnoreCase))) _followDevice = null;
         Notify(nameof(SelectedSessionEntry));
@@ -462,6 +469,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             else
             {
                 _selectedSession = previous;
+                _flashPanelRequested = false;
                 Notify(nameof(SelectedSessionEntry));
                 return;
             }
@@ -556,6 +564,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _flashLog = null;
             Log.Clear();
             // As after a flash from here: leave the flash panel for whatever the device does next.
+            _flashPanelRequested = false;
             DevicePanelIndex = 0;
         }
     }
@@ -584,10 +593,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 break;
             case SessionStatus.Closed:
                 // Stay on the flash panel if the user opened it on purpose.
-                if (selectionChanged || DevicePanelIndex != 2) DevicePanelIndex = 0;
+                DevicePanelIndex = _flashPanelRequested ? 2 : 0;
                 break;
             default:
-                if (selectionChanged || DevicePanelIndex != 2) DevicePanelIndex = 1;
+                // Connecting, negotiating or running. This used to stay on the flash panel
+                // whenever it was already showing, which also caught the panel shown for
+                // RequiresFlash/Flashing/Resetting: once a board passed through one of those
+                // (a slow first ident, a flash, Retry Connection) the panel never left until
+                // the device was selected again. Only a deliberate request keeps it now.
+                DevicePanelIndex = _flashPanelRequested ? 2 : 1;
                 break;
         }
     }
@@ -671,10 +685,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var s = _selectedSession;
         if (s == null || s.IsOffline || _store == null) return;
         ConnectMessage = string.Empty;
+        _flashPanelRequested = false;
         try
         {
             await _store.Client.ConnectSessionAsync(s.SerialNumber);
-            DevicePanelIndex = 1;
+            if (s != _selectedSession) return;
+            // Follow the port from here: the live view while it connects, the flash
+            // panel if nothing answers, and back to the live view once it does.
+            UpdateDevicePanel(selectionChanged: false);
         }
         catch (Exception ex)
         {
@@ -684,7 +702,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public void ShowFlashPanel()
     {
-        if (_selectedSession is { IsOffline: false }) DevicePanelIndex = 2;
+        if (_selectedSession is not { IsOffline: false }) return;
+        _flashPanelRequested = true;
+        DevicePanelIndex = 2;
     }
 
     /// <summary>Flashes the selected port, retrying twice as the old app did (esptool can be flaky).</summary>
@@ -713,13 +733,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
             Log.Clear();
             _flashInProgress = false;
-            DevicePanelIndex = 0;
+            // Done: show whatever the device does next (it reconnects if its port was open).
+            _flashPanelRequested = false;
             UpdateDevicePanel(selectionChanged: false);
         }
         catch (Exception ex)
         {
             Log.Clear();
             FlashMessage = $"Could not flash device. {ex.Message}";
+            // Keep the flash panel (and the message on it) up to try again.
+            _flashPanelRequested = true;
         }
         finally
         {
@@ -735,6 +758,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (s == null || s.IsOffline || _store == null || _flashInProgress) return;
         _flashInProgress = true;
         FlashMessage = string.Empty;
+        // Reconnecting: leave the flash panel once the device answers.
+        _flashPanelRequested = false;
         Log.Clear();
         _flashLog = new FlashLog(Log);
         try
@@ -746,6 +771,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         catch (Exception ex)
         {
             FlashMessage = ex.Message;
+            // Keep the flash panel (and the message on it) up.
+            _flashPanelRequested = true;
         }
         finally
         {
