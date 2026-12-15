@@ -48,7 +48,7 @@
                     "value": "alt(round(avg('^/coretemp/cpu/[0-9]+/core/[0-9]+/load$')), round(avg('^/win32/cpu/[0-9]+/thread/[0-9]+/load$')))",
                     "max": 100,
                     "min": 0,
-                    "color": "#078012"
+                    "color": "#058005"
                 },
                 "value2": {
                     "value": "alt(round(max('^/coretemp/cpu/[0-9]+/core/[0-9]+/temperature$')), (round1(avg('^/win32/cpu/[0-9]+/thread/[0-9]+/clock$') / 1000))GHz)",
@@ -154,6 +154,43 @@
         }
     },
     {
+        "name": "Network",
+        "definition": {
+            "top": {
+                "label": "peak/down",
+                "color": "#4F51E6",
+                "value1": {
+                    "value": "/win32/net/default/down",
+                    "max": "/win32/net/default/down/max",
+                    "min": 0,
+                    "color": "#34BFBC"
+                },
+                "value2": {
+                    "value": "/win32/net/default/down/peak",
+                    "max": "/win32/net/default/down/max",
+                    "min": 0,
+                    "color": "#2FA2FF"
+                }
+            },
+            "bottom": {
+                "label": "peak/up",
+                "color": "light-salmon",
+                "value1": {
+                    "value": "/win32/net/default/up",
+                    "max": "/win32/net/default/up/max",
+                    "min": 0,
+                    "color": "#5E0616"
+                },
+                "value2": {
+                    "value": "/win32/net/default/up/peak",
+                    "max": 90,
+                    "min": 0,
+                    "color": "#BF2666"
+                }
+            }
+        }
+    },
+    {
         "name": "RAM and Disk",
         "definition": {
             "top": {
@@ -229,38 +266,38 @@
         }
     },
     {
-        "name": "Network",
+        "name": "GPU",
         "definition": {
             "top": {
-                "label": "peak/down",
-                "color": "#4F51E6",
+                "label": "<1%/Avg",
+                "color": "light-blue",
                 "value1": {
-                    "value": "/win32/net/default/down",
-                    "max": "/win32/net/default/down/max",
+                    "value": "round(/dxgi/framerate)",
+                    "max": "/dxgi/refreshrate",
                     "min": 0,
-                    "color": "#34BFBC"
+                    "color": "#4165D4"
                 },
                 "value2": {
-                    "value": "/win32/net/default/down/peak",
-                    "max": "/win32/net/default/down/max",
+                    "value": "round(/dxgi/1pctlows)",
+                    "max": "round(/dxgi/framerate)",
                     "min": 0,
-                    "color": "#2FA2FF"
+                    "color": "#04ECFF"
                 }
             },
             "bottom": {
-                "label": "peak/up",
+                "label": "temp/load",
                 "color": "light-salmon",
                 "value1": {
-                    "value": "/win32/net/default/up",
-                    "max": "/win32/net/default/up/max",
-                    "min": 0,
-                    "color": "#5E0616"
+                    "value": "round(avg('^/.+/gpu/[0-9]+/load$'))",
+                    "max": 100,
+                    "min": 0
                 },
                 "value2": {
-                    "value": "/win32/net/default/up/peak",
+                    "value": "round(max('^/.+/gpu/[0-9]+/temperature$'))",
                     "max": 90,
                     "min": 0,
-                    "color": "#BF2666"
+                    "color": "#B50032",
+                    "has_gradient": true
                 }
             }
         }
