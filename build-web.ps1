@@ -13,12 +13,18 @@
 # Needs: git, cmake and ninja. cmake/ninja come from PATH, or from the copies
 # Visual Studio ships (found with vswhere).
 #
-# Pass -Force to rebuild regardless of the fingerprint.
+# Pass -Force to rebuild regardless of the fingerprint (incremental: reuses
+# libespmon\build-wasm). Pass -Clean for a full rebuild: deletes
+# libespmon\build-wasm first so CMake reconfigures and every file recompiles.
+# -Clean implies -Force.
 
 param(
     [string]$EmsdkVersion = "latest",
-    [switch]$Force
+    [switch]$Force,
+    [switch]$Clean
 )
+
+if ($Clean) { $Force = $true }
 
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $inputDirs = @(
@@ -129,7 +135,8 @@ if (-not $fingerprint) {
 
 $shouldBuild = $true
 if ($Force) {
-    Write-Host "`n-Force given. Build is required." -ForegroundColor Yellow
+    if ($Clean) { Write-Host "`n-Clean given. Full rebuild is required." -ForegroundColor Yellow }
+    else { Write-Host "`n-Force given. Build is required." -ForegroundColor Yellow }
 }
 elseif (-not (Test-Path $outputJs) -or -not (Test-Path $outputWasm)) {
     Write-Host "`nlibespmon.js/.wasm do not exist. Build is required." -ForegroundColor Yellow
@@ -166,6 +173,11 @@ try {
     Write-Host "  cmake: $cmake" -ForegroundColor Gray
     Write-Host "  ninja: $ninja" -ForegroundColor Gray
     Write-Host "========================================`n" -ForegroundColor Cyan
+
+    if ($Clean -and (Test-Path $buildDir)) {
+        Write-Host "Deleting $buildDir for a clean build..." -ForegroundColor Yellow
+        Remove-Item $buildDir -Recurse -Force
+    }
 
     & emcmake $cmake -S $libDir -B $buildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_BUILD_TYPE=Release
     if ($LASTEXITCODE -ne 0) { throw "CMake configure (emcmake) failed" }
