@@ -74,7 +74,7 @@ Open `Espmon.slnx` in Visual Studio, right click on the Installer project, and c
 
 # Web access (phones and other PCs)
 
-![Espmon Phone Interface](espmon_phone.jpg)
+![Espmon Phone Interface](espmon_phone.gif)
 
 The Espmon service also serves a web page, so you can look at your screens and switch what your devices show from a phone, a tablet or another PC on your home network. The application doesn't need to be running.
 
