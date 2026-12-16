@@ -794,6 +794,13 @@ class graph : public uix::control<ControlSurfaceType> {
             }
         }
     }
+    // With its backing, a paint copies the backing over the whole control and
+    // draws the border, so every pixel is written and the screen needn't
+    // fill the background first. (The fallback without a backing draws only
+    // the grid and lines, so it needs the fill.)
+    bool opaque() const override {
+        return m_lines_bmp.begin() != nullptr;
+    }
     void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
         gfx::srect16 b = (gfx::srect16)destination.bounds();
         auto px = gfx::color<typename control_surface_type::pixel_type>::gray;
