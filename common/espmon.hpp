@@ -289,18 +289,25 @@ class graph : public uix::control<ControlSurfaceType> {
         return true;
     }
     bool add_data(size_t line_index, float value) {
-        if (line_index == 0 && m_new_samples < (size_t)buffer_type::capacity) {
-            ++m_new_samples;
-        }
         uint8_t v = gfx::math::clamp(0.f, value, 1.f) * 255;
         size_t i = 0;
         for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
             if (i == line_index) {
-                if (entry->buffer->size() == entry->buffer->capacity) {
+                const bool evicted = entry->buffer->size() == entry->buffer->capacity;
+                if (evicted) {
                     uint8_t tmp;
                     entry->buffer->get(&tmp);
                 }
                 entry->buffer->put(v);
+                if (line_index == 0) {
+                    if (evicted) {
+                        // history actually scrolled by one sample
+                        if (m_new_samples < (size_t)buffer_type::capacity) ++m_new_samples;
+                    } else {
+                        // still filling: nothing scrolls, so the next paint does a full rebuild
+                        m_backing_dirty = true;
+                    }
+                }
                 this->invalidate();
                 return true;
             }
