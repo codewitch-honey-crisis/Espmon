@@ -20,9 +20,9 @@ include(FetchContent)
 
 FetchContent_Declare(htcw_uix
     GIT_REPOSITORY https://github.com/codewitch-honey-crisis/uix.git
-    GIT_TAG 1.21.7
+    GIT_TAG 1.21.9
     GIT_SHALLOW ON
-    FIND_PACKAGE_ARGS 1.21.7
+    FIND_PACKAGE_ARGS 1.21.9
 )
 FetchContent_MakeAvailable(htcw_uix)
 

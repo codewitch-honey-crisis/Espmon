@@ -167,6 +167,172 @@ class vvert_label : public uix::canvas_control<ControlSurfaceType> {
     }
 };
 
+// A right-justified value readout drawn from cached glyph bitmaps. The text is
+// rendered with a TrueType font whose rasterized glyphs are kept in a glyph
+// cache, so repainting changing numbers mostly copies glyphs that are already
+// rendered instead of filling vector outlines every time.
+// Sizing: the font starts as big as the box is tall and shrinks only when a
+// longer value needs it (the text spans at most 80% of the box's width), so
+// the digits don't change size as the value changes. reset_fit() (a new
+// screen, or new bounds) starts over at the biggest size.
+template <typename ControlSurfaceType>
+class value_label : public uix::control<ControlSurfaceType> {
+    using base_type = uix::control<ControlSurfaceType>;
+
+   public:
+    using type = value_label;
+    using control_surface_type = ControlSurfaceType;
+
+   private:
+    gfx::stream* m_stream;
+    gfx::tt_font m_font;
+    gfx::font_draw_cache m_draw_cache;
+    gfx::font_measure_cache m_measure_cache;
+    gfx::text_info m_text_info;
+    gfx::rgba_pixel<32> m_color;
+    float m_size;           // current font size (em); 0 = not fitted yet
+    bool m_layout_dirty;    // text or size changed: work out the text origin again
+    gfx::spoint16 m_origin; // where the text is drawn from, in control coordinates
+    value_label(const value_label& rhs) = delete;
+    value_label& operator=(const value_label& rhs) = delete;
+    bool ensure_font() {
+        if (m_stream == nullptr) return false;
+        if (!m_font.initialized()) {
+            const float sz = m_size > 0.f ? m_size : max_size();
+            m_font = gfx::tt_font(*m_stream, sz, gfx::font_size_units::em);
+            if (gfx::gfx_result::success != m_font.initialize()) return false;
+            m_size = sz;
+        }
+        return true;
+    }
+    float max_size() const {
+        const float h = (float)this->dimensions().height;
+        return h > 1.f ? h : 1.f;
+    }
+    // shrinks the font until the current text fits; never grows it
+    void fit() {
+        if (!ensure_font() || m_text_info.text == nullptr || m_text_info.text_byte_count == 0) return;
+        const float tw = this->dimensions().width * .8f;
+        for (int tries = 0; tries < 4; ++tries) {
+            gfx::size16 area;
+            if (gfx::gfx_result::success != m_font.measure(uint16_t(-1), m_text_info, &area)) return;
+            if (area.width <= tw || area.width == 0) return;
+            float ns = m_size * (tw / area.width);
+            if (ns >= m_size) ns = m_size - .5f;  // rounding: make progress
+            if (ns < 1.f) ns = 1.f;
+            if (ns == m_size) return;
+            m_size = ns;
+            m_font.size(m_size, gfx::font_size_units::em);  // the caches notice the change themselves
+            m_layout_dirty = true;
+        }
+    }
+    struct ink_state {
+        int x1, y1, x2, y2;
+        bool any;
+    };
+    static gfx::gfx_result ink_cb(gfx::spoint16 location, const gfx::const_bitmap<gfx::alpha_pixel<8>>& glyph, void* state) {
+        ink_state& st = *(ink_state*)state;
+        const int x2 = location.x + (int)glyph.dimensions().width - 1;
+        const int y2 = location.y + (int)glyph.dimensions().height - 1;
+        if (!st.any) {
+            st.x1 = location.x; st.y1 = location.y; st.x2 = x2; st.y2 = y2; st.any = true;
+        } else {
+            if (location.x < st.x1) st.x1 = location.x;
+            if (location.y < st.y1) st.y1 = location.y;
+            if (x2 > st.x2) st.x2 = x2;
+            if (y2 > st.y2) st.y2 = y2;
+        }
+        return gfx::gfx_result::success;
+    }
+    // Places the text like the vector label did: the ink box vertically
+    // centered, the origin at width - 1.2 x the ink width.
+    void layout() {
+        m_layout_dirty = false;
+        ink_state st = {0, 0, 0, 0, false};
+        // a layout pass: the glyphs it renders land in the cache for the real draw
+        m_font.draw(gfx::srect16(0, 0, 8191, 8191), m_text_info, ink_cb, &st);
+        if (!st.any) {
+            m_origin = gfx::spoint16(0, 0);
+            return;
+        }
+        const int ink_w = st.x2 - st.x1 + 1, ink_h = st.y2 - st.y1 + 1;
+        const int W = this->dimensions().width, H = this->dimensions().height;
+        m_origin = gfx::spoint16((int16_t)lroundf(W - ink_w * 1.2f),
+                                 (int16_t)((H - ink_h) / 2 - st.y1));
+    }
+
+   public:
+    value_label() : base_type(), m_stream(nullptr), m_size(0.f), m_layout_dirty(true), m_origin(0, 0) {
+        m_color = gfx::rgba_pixel<32>(255, 255, 255, 255);
+        m_draw_cache.initialize();
+        m_measure_cache.initialize();
+        m_text_info.text_font = &m_font;
+        m_text_info.encoding = &gfx::text_encoding::utf8;
+        m_text_info.draw_cache = &m_draw_cache;
+        m_text_info.measure_cache = &m_measure_cache;
+        m_text_info.text_sz("");
+    }
+    virtual ~value_label() {
+        m_draw_cache.deinitialize();
+        m_measure_cache.deinitialize();
+        m_font.deinitialize();
+    }
+    gfx::stream& font() const { return *m_stream; }
+    void font(gfx::stream& value) {
+        if (m_stream != &value) {
+            m_stream = &value;
+            m_font.deinitialize();
+            m_draw_cache.clear();
+            m_measure_cache.clear();
+            reset_fit();
+        }
+    }
+    // let the next text start over at the biggest size that fits
+    void reset_fit() {
+        if (m_size != 0.f) {
+            m_size = 0.f;
+            m_font.deinitialize();  // re-made at the new size on demand
+        }
+        m_layout_dirty = true;
+        this->invalidate();
+    }
+    gfx::rgba_pixel<32> color() const { return m_color; }
+    void color(gfx::rgba_pixel<32> value) {
+        if (m_color != value) {
+            m_color = value;
+            this->invalidate();
+        }
+    }
+    // kept for compatibility with the vector label; the text is right justified
+    void text_justify(uix::uix_justify /*value*/) {}
+    const char* text() const { return (const char*)m_text_info.text; }
+    // value must stay valid while it's shown (it isn't copied)
+    void text(const char* value) {
+        m_text_info.text_sz(value);
+        m_layout_dirty = true;
+        fit();
+        this->invalidate();
+    }
+
+   protected:
+    virtual void on_after_resize() override {
+        base_type::on_after_resize();
+        reset_fit();
+    }
+    virtual void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
+        if (m_text_info.text == nullptr || m_text_info.text_byte_count == 0) return;
+        if (!m_font.initialized()) {
+            if (!ensure_font()) return;
+            fit();
+            m_layout_dirty = true;
+        }
+        if (m_layout_dirty) layout();
+        // wide enough that the text never wraps; the surface clips it
+        const gfx::srect16 r(m_origin.x, m_origin.y, (int16_t)(m_origin.x + 4096), (int16_t)(m_origin.y + 4096));
+        gfx::draw::text(destination, r, m_text_info, m_color, &clip);
+    }
+};
+
 template <typename ControlSurfaceType>
 class graph : public uix::control<ControlSurfaceType> {
     using base_type = uix::control<ControlSurfaceType>;
@@ -175,7 +341,12 @@ class graph : public uix::control<ControlSurfaceType> {
     using type = graph;
     using control_surface_type = ControlSurfaceType;
     using buffer_type = data::circular_buffer<uint8_t, 101>;
-    using lines_bitmap_type = gfx::bitmap<gfx::rgba_pixel<32>>;
+    // The lines are kept in a backing bitmap in the screen's own pixel format,
+    // already drawn over the graph's (black) background, so a paint is a
+    // plain row copy. It's a ring: new samples are drawn at the logical right
+    // edge and m_ring_x says which physical column is logical column 0, so
+    // scrolling moves an index instead of the whole bitmap.
+    using lines_bitmap_type = gfx::bitmap<typename ControlSurfaceType::pixel_type>;
     typedef void* (*allocator_type)(size_t);
     typedef void  (*deallocator_type)(void*);
    private:
@@ -188,6 +359,7 @@ class graph : public uix::control<ControlSurfaceType> {
     gfx::spoint16* m_point_buffer;
     data_line* m_first;
     lines_bitmap_type m_lines_bmp;
+    int m_ring_x;
     bool m_backing_dirty;
     size_t m_new_samples;
     allocator_type m_allocator;
@@ -201,12 +373,12 @@ class graph : public uix::control<ControlSurfaceType> {
         }
         m_first = nullptr;
         if (m_lines_bmp.begin()) {
-            m_lines_bmp.clear(m_lines_bmp.bounds());
+            backing_clear(m_lines_bmp.bounds());
         }
         m_backing_dirty = true;
     }
    public:
-    graph(allocator_type allocator=::malloc,deallocator_type deallocator=::free) : base_type(), m_draw_cache(nullptr), m_point_buffer(nullptr), m_first(nullptr), m_backing_dirty(true), m_new_samples(0),m_allocator(allocator),m_deallocator(deallocator) {
+    graph(allocator_type allocator=::malloc,deallocator_type deallocator=::free) : base_type(), m_draw_cache(nullptr), m_point_buffer(nullptr), m_first(nullptr), m_ring_x(0), m_backing_dirty(true), m_new_samples(0),m_allocator(allocator),m_deallocator(deallocator) {
     }
     virtual ~graph() {
         clear_lines();
@@ -379,7 +551,7 @@ class graph : public uix::control<ControlSurfaceType> {
     void render_line_smooth(Destination& destination, data_line* entry,
                             int ax1, int ay1, int ax2, int /*ay2*/,
                             int aw, int ah, int cap,
-                            size_t j_start, const gfx::srect16& clip) {
+                            size_t j_start, const gfx::srect16& clip, int dx = 0) {
         const size_t n = entry->buffer->size();
         if (n < 2 || j_start >= n) return;
 
@@ -412,28 +584,65 @@ class graph : public uix::control<ControlSurfaceType> {
             }
         }
         if (k < 2) return;
+        if (dx != 0) {
+            // into the ring's physical columns (the clip is already physical)
+            for (size_t i = 0; i < k; ++i) m_point_buffer[i].x = (int16_t)(m_point_buffer[i].x + dx);
+        }
         gfx::spath16 path(k, m_point_buffer);
         gfx::draw::aa_polyline(destination, path, entry->color.opacity8(192),
                                (int16_t)line_width(),
                                gfx::line_cap::butt, gfx::line_join::bevel,
                                4, m_draw_cache, &clip);
     }
-    void scroll_backing_left(int cols) {
-        if (cols <= 0) return;
+    // The backing's background: opaque black, the screen's background. (Not
+    // bitmap::clear(): for a pixel format with alpha that's transparent, and
+    // the backing is meant to be copied as is.)
+    void backing_clear(const gfx::rect16& r) {
+        m_lines_bmp.fill(r, gfx::color<typename lines_bitmap_type::pixel_type>::black);
+    }
+    // Clears logical columns [lx1, lx2] (full height) of the ring.
+    void clear_ring_cols(int lx1, int lx2) {
         const int W = (int)m_lines_bmp.dimensions().width;
-        const int H = (int)m_lines_bmp.dimensions().height;
-        if (cols >= W) {
-            m_lines_bmp.clear(m_lines_bmp.bounds());
-            return;
+        const uint16_t y2 = m_lines_bmp.bounds().y2;
+        const int p1 = (lx1 + m_ring_x) % W;
+        const int p2 = (lx2 + m_ring_x) % W;
+        if (p1 <= p2) {
+            backing_clear(gfx::rect16((uint16_t)p1, (uint16_t)0, (uint16_t)p2, y2));
+        } else {  // wraps past the physical right edge
+            backing_clear(gfx::rect16((uint16_t)p1, (uint16_t)0, (uint16_t)(W - 1), y2));
+            backing_clear(gfx::rect16((uint16_t)0, (uint16_t)0, (uint16_t)p2, y2));
         }
-        const size_t bpp = (lines_bitmap_type::pixel_type::bit_depth + 7) / 8;  // 4 for rgba<32>
-        uint8_t* base = (uint8_t*)m_lines_bmp.begin();
-        const size_t stride = (size_t)W * bpp;
-        const size_t move = (size_t)(W - cols) * bpp;
-        const size_t off = (size_t)cols * bpp;
-        for (int r = 0; r < H; ++r) {
-            uint8_t* row = base + (size_t)r * stride;
-            memmove(row, row + off, move);  // dst < src, overlapping: memmove is correct
+    }
+    // Draws each line's samples from js onward, clipped to logical columns
+    // [lx1, lx2], into the ring. A range that wraps is drawn as two pieces,
+    // each with its own offset from logical to physical columns.
+    void render_ring_cols(int lx1, int lx2, int ax1, int ay1, int ax2, int ay2, int aw, int ah, int cap, int S, int pad) {
+        const int W = (int)m_lines_bmp.dimensions().width;
+        const int16_t by2 = m_lines_bmp.bounds().y2;
+        const int split = W - m_ring_x;  // first logical column that wraps to physical 0
+        struct piece { int l1, l2, dx; } pieces[2];
+        int np = 0;
+        if (lx2 < split) {
+            pieces[np++] = {lx1, lx2, m_ring_x};
+        } else if (lx1 >= split) {
+            pieces[np++] = {lx1, lx2, m_ring_x - W};
+        } else {
+            pieces[np++] = {lx1, split - 1, m_ring_x};
+            pieces[np++] = {split, lx2, m_ring_x - W};
+        }
+        for (int i = 0; i < np; ++i) {
+            const piece& pc = pieces[i];
+            const gfx::srect16 sclip((int16_t)(pc.l1 + pc.dx), (int16_t)0, (int16_t)(pc.l2 + pc.dx), by2);
+            for (data_line* e = m_first; e != nullptr; e = e->next) {
+                const size_t n = e->buffer->size();
+                if (n < 2) continue;
+                // include pad + a little context so the entering join is real
+                int js = (pc.l1 - pad - 2 * S - ax1) / S;
+                if (js < 1) js = 1;
+                if ((size_t)js > n - 1) continue;
+                render_line_smooth(m_lines_bmp, e, ax1, ay1, ax2, ay2,
+                                   aw, ah, cap, (size_t)js, sclip, pc.dx);
+            }
         }
     }
     void update_backing(int ax1, int ay1, int ax2, int ay2, int aw, int ah) {
@@ -453,31 +662,16 @@ class graph : public uix::control<ControlSurfaceType> {
             const int N = m_new_samples;
             const int strip_w = N * S + pad;
             if (strip_w < aw) {
-                // --- incremental: shift, clear the tail strip, redraw the tail ---
-                scroll_backing_left(N * S);
+                // --- incremental: rotate the ring, clear and redraw the tail strip ---
+                const int W = (int)m_lines_bmp.dimensions().width;
+                m_ring_x = (m_ring_x + N * S) % W;
 
                 int strip_left = ax2 - strip_w;  // = ax2 - (N*S + pad)
                 if (strip_left < ax1) strip_left = ax1;
+                const int strip_right = (int)m_lines_bmp.bounds().x2;
 
-                const int16_t bx2 = m_lines_bmp.bounds().x2;
-                const int16_t by2 = m_lines_bmp.bounds().y2;
-
-                // clear the strip to transparent (full bitmap height)
-                m_lines_bmp.clear(gfx::rect16((uint16_t)strip_left, (uint16_t)0,
-                                              (uint16_t)bx2, (uint16_t)by2));
-
-                const gfx::srect16 sclip((int16_t)strip_left, (int16_t)0, bx2, by2);
-
-                for (data_line* e = m_first; e != nullptr; e = e->next) {
-                    const size_t n = e->buffer->size();
-                    if (n < 2) continue;
-                    // include pad + a little context so the entering join is real
-                    int js = (strip_left - pad - 2 * S - ax1) / S;
-                    if (js < 1) js = 1;
-                    if ((size_t)js > n - 1) continue;
-                    render_line_smooth(m_lines_bmp, e, ax1, ay1, ax2, ay2,
-                                       aw, ah, cap, (size_t)js, sclip);
-                }
+                clear_ring_cols(strip_left, strip_right);
+                render_ring_cols(strip_left, strip_right, ax1, ay1, ax2, ay2, aw, ah, cap, S, pad);
                 m_new_samples = 0;
                 return;
             }
@@ -486,7 +680,8 @@ class graph : public uix::control<ControlSurfaceType> {
 
         // --- full rebuild: fill phase, blocky mode, non-integer width,
         //     dirty geometry, or catch-up too large ---
-        m_lines_bmp.clear(m_lines_bmp.bounds());
+        m_ring_x = 0;
+        backing_clear(m_lines_bmp.bounds());
         draw(m_lines_bmp, gfx::srect16((int16_t)0, (int16_t)0,
                                        m_lines_bmp.bounds().x2, m_lines_bmp.bounds().y2));
         m_new_samples = 0;
@@ -553,23 +748,98 @@ class graph : public uix::control<ControlSurfaceType> {
         const int aw = (int)this->dimensions().width - 2;  // inset both sides
         const int cap = (int)buffer_type::capacity;
         if (fast_path_ok(aw, cap)) {
-            m_lines_bmp = gfx::create_bitmap<gfx::rgba_pixel<32>>((gfx::size16)this->dimensions(),m_allocator);
-            if (m_lines_bmp.begin()) m_lines_bmp.clear(m_lines_bmp.bounds());
+            m_lines_bmp = gfx::create_bitmap<typename lines_bitmap_type::pixel_type>((gfx::size16)this->dimensions(),m_allocator);
+            if (m_lines_bmp.begin()) backing_clear(m_lines_bmp.bounds());
         }
         // else: leave m_lines_bmp null -> on_paint takes the direct-draw path
+        m_ring_x = 0;
         m_backing_dirty = true;
+    }
+    // Grid pixels are drawn only where the background shows, so the grid
+    // stays under the lines. Runs along one row or column, within the clip.
+    static void grid_run(control_surface_type& d, int x1, int y1, int x2, int y2,
+                         typename control_surface_type::pixel_type grid,
+                         typename control_surface_type::pixel_type bg) {
+        using px_t = typename control_surface_type::pixel_type;
+        constexpr const size_t bpp = px_t::bit_depth / 8;
+        if (px_t::bit_depth % 8 == 0 &&
+            d.span(gfx::point16((uint16_t)x1, (uint16_t)y1)).data != nullptr) {
+            // straight through the surface's memory, comparing stored bytes
+            uint8_t gb[bpp ? bpp : 1], bb[bpp ? bpp : 1];
+            gfx::bitmap<px_t> tg(gfx::size16(1, 1), gb), tb(gfx::size16(1, 1), bb);
+            tg.point(gfx::point16(0, 0), grid);
+            tb.point(gfx::point16(0, 0), bg);
+            for (int y = y1; y <= y2; ++y) {
+                int x = x1;
+                while (x <= x2) {
+                    gfx::gfx_span sp = d.span(gfx::point16((uint16_t)x, (uint16_t)y));
+                    size_t n = sp.data != nullptr ? sp.length / bpp : 0;
+                    if (n == 0) break;
+                    if (n > (size_t)(x2 - x + 1)) n = (size_t)(x2 - x + 1);
+                    uint8_t* p = sp.data;
+                    for (size_t i = 0; i < n; ++i, p += bpp) {
+                        if (0 == memcmp(p, bb, bpp)) memcpy(p, gb, bpp);
+                    }
+                    x += (int)n;
+                }
+            }
+            return;
+        }
+        px_t cur;
+        for (int y = y1; y <= y2; ++y) {
+            for (int x = x1; x <= x2; ++x) {
+                const gfx::point16 pt((uint16_t)x, (uint16_t)y);
+                d.point(pt, &cur);
+                if (cur == bg) d.point(pt, grid);
+            }
+        }
     }
     void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
         gfx::srect16 b = (gfx::srect16)destination.bounds();
         auto px = gfx::color<typename control_surface_type::pixel_type>::gray;
-        gfx::draw::rectangle(destination, b, px);
 
         const gfx::srect16 area(b.x1 + 1, b.y1 + 1, b.x2 - 1, b.y2 - 1);
         const int ax1 = area.x1, ay1 = area.y1, ax2 = area.x2, ay2 = area.y2;
         const int aw = ax2 - ax1 + 1;
         const int ah = ay2 - ay1 + 1;
-        if (aw <= 0 || ah <= 0) return;
+        if (aw <= 0 || ah <= 0) {
+            gfx::draw::rectangle(destination, b, px);
+            return;
+        }
 
+        if (m_lines_bmp.begin() != nullptr) {
+            update_backing(ax1, ay1, ax2, ay2, aw, ah);  // once per frame
+            // the ring, unrolled: physical [m_ring_x, W) then [0, m_ring_x)
+            const int W = (int)m_lines_bmp.dimensions().width;
+            const int16_t H2 = (int16_t)m_lines_bmp.bounds().y2;
+            const int first = W - m_ring_x;
+            gfx::draw::bitmap(destination, gfx::srect16(0, 0, (int16_t)(first - 1), H2),
+                              m_lines_bmp, gfx::rect16((uint16_t)m_ring_x, 0, (uint16_t)(W - 1), (uint16_t)H2),
+                              gfx::bitmap_resize::crop, nullptr, &clip);
+            if (m_ring_x > 0) {
+                gfx::draw::bitmap(destination, gfx::srect16((int16_t)first, 0, (int16_t)(W - 1), H2),
+                                  m_lines_bmp, gfx::rect16(0, 0, (uint16_t)(m_ring_x - 1), (uint16_t)H2),
+                                  gfx::bitmap_resize::crop, nullptr, &clip);
+            }
+            gfx::draw::rectangle(destination, b, px, &clip);
+            // the backing is drawn over opaque black (backing_clear), the screen's background
+            const auto bg = gfx::color<typename control_surface_type::pixel_type>::black;
+            const int cx1 = clip.x1 > ax1 ? clip.x1 : ax1, cx2 = clip.x2 < ax2 ? clip.x2 : ax2;
+            const int cy1 = clip.y1 > ay1 ? clip.y1 : ay1, cy2 = clip.y2 < ay2 ? clip.y2 : ay2;
+            if (cx1 <= cx2 && cy1 <= cy2) {
+                for (int k = 0; k <= 10; ++k) {
+                    const int x = ax1 + grid_offset(aw - 1, k);
+                    if (x >= cx1 && x <= cx2) grid_run(destination, x, cy1, x, cy2, px, bg);
+                }
+                for (int k = 0; k <= 10; ++k) {
+                    const int y = ay1 + grid_offset(ah - 1, k);
+                    if (y >= cy1 && y <= cy2) grid_run(destination, cx1, y, cx2, y, px, bg);
+                }
+            }
+            return;
+        }
+        // memory fallback: grid, then the lines straight onto the screen
+        gfx::draw::rectangle(destination, b, px);
         for (int k = 0; k <= 10; ++k) {
             int x = ax1 + grid_offset(aw - 1, k);
             gfx::draw::line(destination, gfx::srect16(x, ay1, x, ay2), px);
@@ -578,14 +848,7 @@ class graph : public uix::control<ControlSurfaceType> {
             int y = ay1 + grid_offset(ah - 1, k);
             gfx::draw::line(destination, gfx::srect16(ax1, y, ax2, y), px);
         }
-
-        if (m_lines_bmp.begin() != nullptr) {
-            update_backing(ax1, ay1, ax2, ay2, aw, ah);  // once per frame
-            gfx::draw::bitmap(destination, destination.bounds(),
-                              m_lines_bmp, m_lines_bmp.bounds());
-        } else {
-            draw(destination, clip);  // memory fallback
-        }
+        draw(destination, clip);
     }
 };
 
@@ -765,6 +1028,16 @@ class bar : public uix::control<ControlSurfaceType> {
                                4, m_draw_cache);
     }
 
+    // px (with its alpha) composited over bg, in the surface's format
+    static typename control_surface_type::pixel_type segment_color(gfx::hsva_pixel<32> px, typename control_surface_type::pixel_type bg) {
+        const uint8_t a = (uint8_t)px.template channel<gfx::channel_name::A>();
+        px.template channel<gfx::channel_name::A>(255);
+        typename control_surface_type::pixel_type fg;
+        convert(px, &fg);
+        if (a == 255) return fg;
+        return fg.blend(bg, a / 255.f);
+    }
+
    protected:
     virtual void on_paint(control_surface_type& destination, const gfx::srect16& /*clip*/) {
         typename control_surface_type::pixel_type scr_bg;
@@ -818,25 +1091,13 @@ class bar : public uix::control<ControlSurfaceType> {
                 }
                 // create the rect for our segment
                 gfx::srect16 r(x, y_end + 1, x + sw, destination.dimensions().height - 1);
-
-                // black out the area underneath so alpha blending
-                // works correctly
-                gfx::draw::filled_rectangle(destination,
-                                            r,
-                                            scr_bg);
-                // draw the segment
-                gfx::draw::filled_rectangle(destination,
-                                            r,
-                                            px);
+                // the segment's color over the background, worked out once:
+                // one opaque fill instead of a fill plus a per-pixel blend
+                const typename control_surface_type::pixel_type seg = segment_color(px, scr_bg);
+                gfx::draw::filled_rectangle(destination, r, seg);
                 if (diff > 0) {
                     r = gfx::srect16(x + sw, y_end + 1, x + w, destination.dimensions().height - 1);
-                    gfx::draw::filled_rectangle(destination,
-                                                r,
-                                                scr_bg);
-                    // draw the segment
-                    gfx::draw::filled_rectangle(destination,
-                                                r,
-                                                px);
+                    gfx::draw::filled_rectangle(destination, r, seg);
                 }
                 // increment
                 x += w;
@@ -911,7 +1172,8 @@ class espmon {
     using vcolor_t = gfx::color<gfx::vector_pixel>;
     using bar_t = bar<typename screen_t::control_surface_type>;
     using vert_label_t = vvert_label<typename screen_t::control_surface_type>;
-    using label_t = uix::vlabel<typename screen_t::control_surface_type>;
+    using label_t = value_label<typename screen_t::control_surface_type>;
+    using vlabel_t = uix::vlabel<typename screen_t::control_surface_type>;
     using graph_t = graph<typename screen_t::control_surface_type>;
     using graph_buffer_t = typename graph_t::buffer_type;
     typedef void* (*allocator_type)(size_t);
@@ -949,7 +1211,7 @@ class espmon {
     } screen_entry_t;
     screen_entry_t m_top;
     screen_entry_t m_bottom;
-    label_t m_disconnected_label;
+    vlabel_t m_disconnected_label;
     int8_t m_screen_index = -1;
     graph_buffer_t m_buffers[4];
     gfx::spoint16 m_points[graph_buffer_t::capacity];
@@ -968,7 +1230,7 @@ class espmon {
     void init_disconnected_screen() {
         m_disconnected_label.bounds(gfx::srect16(0, 0, m_disconnected_screen.dimensions().width / 2, m_disconnected_screen.dimensions().width / 8).center(m_disconnected_screen.bounds()));
         uix::uix_pixel bg = uix_color_t::black;
-        m_disconnected_label.font(m_top.value1.label.font());
+        m_disconnected_label.font(monoxbold);
         m_disconnected_label.color(uix_color_t::white);
         m_disconnected_label.background_color(bg);
         m_disconnected_label.text("[ disconnected ]");
@@ -1260,14 +1522,20 @@ class espmon {
     }
     // Writes the value label's text: the number, plus the unit when the unit
     // is shown inline (horizontal) rather than in the vertical suffix label.
+    // Only touches the label (so only repaints it) when the text it shows
+    // actually changes.
     void format_value_label(value_entry_t& entry, float value) {
-        format_float(value, entry.value_buffer, sizeof(entry.value_buffer));
+        char buf[sizeof(entry.value_buffer)];
+        format_float(value, buf, sizeof(buf));
         if (!entry.vsuffix.visible()) {
-            size_t len = strlen(entry.value_buffer);
-            strncpy(entry.value_buffer + len, entry.suffix_buffer, sizeof(entry.value_buffer) - len - 1);
-            entry.value_buffer[sizeof(entry.value_buffer) - 1] = '\0';
+            size_t len = strlen(buf);
+            strncpy(buf + len, entry.suffix_buffer, sizeof(buf) - len - 1);
+            buf[sizeof(buf) - 1] = '\0';
         }
-        entry.label.text(entry.value_buffer);
+        if (0 != strcmp(buf, entry.value_buffer) || entry.label.text() != entry.value_buffer) {
+            memcpy(entry.value_buffer, buf, sizeof(buf));
+            entry.label.text(entry.value_buffer);
+        }
     }
     // Applies one value's unit, color and unit placement.
     // full: a brand new screen; resets the value and lays everything out.
@@ -1284,6 +1552,7 @@ class espmon {
         }
         if (full) {
             entry.bar.value(0);
+            entry.label.reset_fit();  // a new screen: start over at the biggest size
             entry.label.text("---");
             entry.has_value = false;  // so the next data packet rewrites the label
         }
@@ -1331,8 +1600,10 @@ class espmon {
         }
         entry.old_value = data.value;
         entry.has_value = true;
-        entry.bar.value(v);
-        entry.bar.invalidate();
+        entry.bar.value(v);  // repaints only if the value changed
+        if (!m_has_graph) {
+            entry.bar.invalidate();  // its sparkline scrolled
+        }
     }
     void set_gradients(uint8_t flags) {
         m_top.value1.bar.is_gradient((flags & (1 << 0)));
