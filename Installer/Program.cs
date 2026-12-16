@@ -473,6 +473,7 @@ internal static unsafe partial class Program
             // it lives in the folder that's about to be cleared.
             string? registeredExe = TryGetRegisteredServiceExe();
             string? migrateFrom = FindDataToMigrate(target, registeredExe, userLocalAppData);
+            string dataDir = Path.Combine(target, DataFolderName);
 
             // An install from before access levels: everyone could edit, and still can.
             AccessMode previous = AccessSetup.ReadMode();
@@ -499,7 +500,11 @@ internal static unsafe partial class Program
                     "\n\nThe " + AppName + " service runs as SYSTEM from this folder, so make sure only " +
                     "administrators can change files in it.", AppName, MB_ICONWARNING);
             }
-            if (migrateFrom != null) OfferMigration(hWnd, migrateFrom, Path.Combine(target, DataFolderName));
+            if (migrateFrom != null) OfferMigration(hWnd, migrateFrom, dataDir);
+            // Offered whenever there are no screens (devices or not), after any screens from an
+            // older install were copied in. Before the service starts, so it loads them with
+            // everything else.
+            if (SafeCount(dataDir, "*.screen.json") == 0) OfferDefaultScreens(hWnd, dataDir);
 
             // Who can edit. Never narrowed here: an install for everyone (or from before access
             // levels) stays that way; "just me" on a per-user install adds this person.
@@ -1078,6 +1083,34 @@ internal static unsafe partial class Program
         }
     }
 
+    // ---- Default screens ------------------------------------------------------
+    // When there are no screens, offer the premade ones published with this release
+    // (espmon.screens.json). Nothing here fails the install: if they can't be downloaded,
+    // say where to get them.
+    private static void OfferDefaultScreens(nint hWnd, string dataDir)
+    {
+        int r = MessageBoxW(hWnd,
+            AppName + " doesn't have any screens yet.\n\n" +
+            "Download the default screens from the " + AppName + " " + InstallerVersion + " release on GitHub " +
+            "and add them? You can change or remove them in " + AppName + " later.",
+            AppName, MB_ICONQUESTION | MB_YESNO);
+        if (r != IDYES) return;
+        try
+        {
+            byte[] json = DefaultScreens.Download(InstallerVersion, InstallerVersion);
+            if (DefaultScreens.WriteTo(json, dataDir).Count == 0)
+                throw new InvalidDataException(DefaultScreens.AssetName + " has no screens in it.");
+        }
+        catch (Exception ex)
+        {
+            MessageBoxW(hWnd,
+                "The default screens couldn't be added:\n" + ex.Message +
+                "\n\nYou can download " + DefaultScreens.AssetName + " from\n" + DefaultScreens.ReleasePage(InstallerVersion) +
+                "\nand add its screens with Open in the Screens section of " + AppName + ".",
+                AppName, MB_ICONWARNING);
+        }
+    }
+
     private static int SafeCount(string dir, string pattern)
     {
         try { return Directory.EnumerateFiles(dir, pattern).Count(); }
@@ -1289,7 +1322,7 @@ internal static unsafe partial class Program
     private const uint WS_GROUP = 0x00020000;
     private const uint SS_LEFT = 0x0000;
     private const uint BIF_RETURNONLYFSDIRS = 0x0001, BIF_NEWDIALOGSTYLE = 0x0040;
-    private const uint MB_ICONERROR = 0x10, MB_ICONWARNING = 0x30, MB_ICONINFORMATION = 0x40;
+    private const uint MB_ICONERROR = 0x10, MB_ICONWARNING = 0x30, MB_ICONINFORMATION = 0x40, MB_ICONQUESTION = 0x20;
     private const uint MB_YESNO = 0x00000004;
     private const uint MB_RETRYCANCEL = 0x00000005;
     private const int IDRETRY = 4;
