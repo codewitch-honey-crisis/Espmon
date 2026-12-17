@@ -1,0 +1,19 @@
+set(PROBE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../..")
+idf_component_register(
+    SRCS
+        "${PROBE_DIR}/main/probe_main.c"
+        "${PROBE_DIR}/main/probe_serial.c"
+        "${PROBE_DIR}/main/probe_hw.c"
+        "${PROBE_DIR}/main/rules_esp32s3.c"
+    INCLUDE_DIRS
+        "${PROBE_DIR}/main"
+        "${PROBE_DIR}"
+    REQUIRES
+        freertos
+        log
+        esp_rom
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_uart
+        esp_driver_usb_serial_jtag
+)

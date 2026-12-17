@@ -6,8 +6,9 @@ namespace Espmon.Service;
 public readonly record struct FirmwareOffsets(uint Bootloader, uint Partitions, uint Firmware);
 
 /// <summary>A flashable board from the embedded boards.json / boards.zip.</summary>
+/// <param name="Id">The board's id in boards.json: what the firmware reports in its ident, and what a probe reports.</param>
 /// <param name="Target">The chip the firmware is built for, as ESP-IDF names it ("esp32", "esp32s3", ...); empty if boards.json doesn't say.</param>
-public sealed record FirmwareEntry(string DisplayName, string Slug, string Target, FirmwareOffsets Offsets)
+public sealed record FirmwareEntry(int Id, string DisplayName, string Slug, string Target, FirmwareOffsets Offsets)
 {
     static FirmwareEntry[]? _entries;
 
@@ -27,6 +28,7 @@ public sealed record FirmwareEntry(string DisplayName, string Slug, string Targe
         foreach (var board in boardsArray)
         {
             if (board is not JsonObject obj
+                || !obj.TryGetValue("id", out var ido) || ido is not double id
                 || !obj.TryGetValue("name", out var name) || name is not string displayName
                 || !obj.TryGetValue("slug", out var sluggo) || sluggo is not string slug
                 || !obj.TryGetValue("offsets", out var offsetso) || offsetso is not JsonObject offsets
@@ -37,13 +39,16 @@ public sealed record FirmwareEntry(string DisplayName, string Slug, string Targe
                 throw new InvalidProgramException("The boards resource is invalid");
             }
             var target = obj.TryGetValue("target", out var targeto) && targeto is string t ? ChipTarget.Normalize(t) : string.Empty;
-            result.Add(new FirmwareEntry(displayName, slug, target, new FirmwareOffsets((uint)bl, (uint)pt, (uint)fw)));
+            result.Add(new FirmwareEntry((int)id, displayName, slug, target, new FirmwareOffsets((uint)bl, (uint)pt, (uint)fw)));
         }
         return result.ToArray();
     }
 
     public static FirmwareEntry? Find(string slug)
         => Array.Find(GetFirmwareEntries(), e => e.Slug.Equals(slug, StringComparison.OrdinalIgnoreCase));
+
+    public static FirmwareEntry? FindById(int id)
+        => id <= 0 ? null : Array.Find(GetFirmwareEntries(), e => e.Id == id);
 }
 
 /// <summary>ESP-IDF chip target names ("esp32s3"), and reading them from what esptool prints.</summary>

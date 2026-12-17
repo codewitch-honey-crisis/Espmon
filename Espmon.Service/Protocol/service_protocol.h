@@ -75,7 +75,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define SERVICE_PROTOCOL_VERSION 8 // bump on any protocol change; clients must match exactly
+#define SERVICE_PROTOCOL_VERSION 9 // bump on any protocol change; clients must match exactly
 
 enum frame_flags {
     FrameFlagNone = 0,
@@ -573,7 +573,12 @@ typedef struct {
 
 typedef struct {
     char serial_number[64];
-    char slug[64]; // a firmware_board_t slug
+    char slug[64]; // a firmware_board_t slug; ignored when autodetect is set
+    // true: flash the probe built for the device's chip, ask it which board it is on,
+    // then flash that board's firmware, all in one request. Only for a chip whose
+    // firmware_board_t entries have autodetect set. Fails with ResultNotFound (leaving
+    // the probe on the device) when the probe can't tell, so the user picks the board.
+    bool autodetect;
 } session_flash_request_t;
 
 // The chip on the other end of a port, so a client can offer only the firmware
@@ -644,6 +649,7 @@ typedef struct {
     char display_name[128];
     char slug[64];
     char target[16]; // the chip the firmware is built for, as ESP-IDF names it: "esp32", "esp32s3", "esp32p4", ...
+    bool autodetect; // a probe exists for this target, so session_flash_request_t.autodetect can find this board
 } firmware_board_t;
 
 typedef struct {

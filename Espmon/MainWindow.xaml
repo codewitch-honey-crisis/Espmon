@@ -214,7 +214,7 @@
                         <!-- flash -->
                         <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel3Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
                             <TextBlock Text="{x:Bind ViewModel.FlashPanelTitle, Mode=OneWay}" HorizontalAlignment="Center"/>
-                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" PlaceholderText="Choose..." Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
+                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" SelectedIndex="{x:Bind ViewModel.SelectedFirmwareIndex, Mode=TwoWay}" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
                                       IsEnabled="{x:Bind ViewModel.IsFirmwareChoiceEnabled, Mode=OneWay}">
                                 <ComboBox.ItemTemplate>
                                     <DataTemplate x:DataType="local:FirmwareItem">

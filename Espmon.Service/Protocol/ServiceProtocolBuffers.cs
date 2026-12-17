@@ -5370,7 +5370,7 @@ public partial struct SessionSetScreenRequest
 [StructLayout(LayoutKind.Auto)]
 public partial struct SessionFlashRequest
 {
-    public const int StructMaxSize = 130;
+    public const int StructMaxSize = 131;
 
     private ServiceProtocolInlineByteLength64 _serial_number;
     public string SerialNumber
@@ -5388,6 +5388,8 @@ public partial struct SessionFlashRequest
     }
     [UnscopedRef] public ReadOnlySpan<byte> GetSlugSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_slug);
     public void SetSlug(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_slug));
+    private byte _autodetect;
+    public bool Autodetect { get => _autodetect != 0; set => _autodetect = value ? (byte)1 : (byte)0; }
 
     public int SizeOfStruct
     {
@@ -5396,6 +5398,7 @@ public partial struct SessionFlashRequest
             int size = 0;
             size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_serial_number).Length;
             size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_slug).Length;
+            size += 1;
             return size;
         }
     }
@@ -5418,6 +5421,9 @@ public partial struct SessionFlashRequest
             span.Slice(offset, _l).CopyTo((Span<byte>)result._slug);
             ((Span<byte>)result._slug).Slice(_l).Clear(); offset += _l;
         }
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result._autodetect = (byte)(span[offset]);
+        offset += 1;
         bytesRead = offset;
         return true;
     }
@@ -5437,6 +5443,8 @@ public partial struct SessionFlashRequest
             span[offset] = (byte)_l; offset += 1;
             ((ReadOnlySpan<byte>)_slug).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
         }
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = _autodetect; offset += 1;
         bytesWritten = offset;
         return true;
     }
@@ -6176,7 +6184,7 @@ public partial struct WebPairingResponse
 [StructLayout(LayoutKind.Auto)]
 public partial struct FirmwareBoard
 {
-    public const int StructMaxSize = 211;
+    public const int StructMaxSize = 212;
 
     private ServiceProtocolInlineByteLength128 _display_name;
     public string DisplayName
@@ -6202,6 +6210,8 @@ public partial struct FirmwareBoard
     }
     [UnscopedRef] public ReadOnlySpan<byte> GetTargetSpan() => Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target);
     public void SetTarget(ReadOnlySpan<char> value) => Buffers.EncodeUtf8(value, ((Span<byte>)_target));
+    private byte _autodetect;
+    public bool Autodetect { get => _autodetect != 0; set => _autodetect = value ? (byte)1 : (byte)0; }
 
     public int SizeOfStruct
     {
@@ -6211,6 +6221,7 @@ public partial struct FirmwareBoard
             size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_display_name).Length;
             size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_slug).Length;
             size += 1 + Buffers.TrimNullUtf8((ReadOnlySpan<byte>)_target).Length;
+            size += 1;
             return size;
         }
     }
@@ -6240,6 +6251,9 @@ public partial struct FirmwareBoard
             span.Slice(offset, _l).CopyTo((Span<byte>)result._target);
             ((Span<byte>)result._target).Slice(_l).Clear(); offset += _l;
         }
+        if (span.Length - offset < 1) { bytesRead = 0; return false; }
+        result._autodetect = (byte)(span[offset]);
+        offset += 1;
         bytesRead = offset;
         return true;
     }
@@ -6265,6 +6279,8 @@ public partial struct FirmwareBoard
             span[offset] = (byte)_l; offset += 1;
             ((ReadOnlySpan<byte>)_target).Slice(0, _l).CopyTo(span.Slice(offset, _l)); offset += _l;
         }
+        if (span.Length - offset < 1) { bytesWritten = 0; return false; }
+        span[offset] = _autodetect; offset += 1;
         bytesWritten = offset;
         return true;
     }
@@ -6295,7 +6311,7 @@ public partial struct FirmwareBoard
 [StructLayout(LayoutKind.Auto)]
 public partial struct FirmwareListResponse
 {
-    public const int StructMaxSize = 7015;
+    public const int StructMaxSize = 7047;
 
     public Status Status;
     private ServiceProtocolInlineFirmwareBoardLength32 _boards;

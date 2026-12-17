@@ -1,0 +1,5 @@
+## IDF Component Manager Manifest File
+dependencies:
+  idf:
+    version: '>=5.5.0'
+  codewitch-honey-crisis/htcw_frame_arq: "^0.1.1"

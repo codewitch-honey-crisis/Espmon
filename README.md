@@ -385,9 +385,11 @@ Installer/, Uninstall/            native AOT installer and uninstaller
 libespmon/                        C++ DLL that renders device screens (htcw_uix 1.21.2, same as the firmware)
 common/                           interface.h (device protocol) and fonts, shared with the firmware
 espmon-esp32/                     ESP32 firmware sources and build_all.ps1
+espmon-probes/                    probe firmware for Autodetect (one per chip) and build_probes.ps1
 firmware/                         firmware build output: boards.zip, boards.json,
-                                  FirmwareBuildTimestamp.cs, esptool.exe
+                                  FirmwareBuildTimestamp.cs, esptool.exe, probes.zip, probes.json
 build-esp32.ps1, build-lib.ps1    rebuild firmware / libespmon when their sources change
+build-probes.ps1                  rebuilds the probes when their sources change
 publish-payload.ps1               publishes everything but the installer into Espmon.zip
 buffers_gen_cs12.py               htcw_buffers C# generator
 ```
@@ -406,6 +408,9 @@ In order to build the complete solution, you simply need to publish the Installe
   | `boards.zip`, `boards.json` | embedded resources, for flashing |
   | `FirmwareBuildTimestamp.cs` | compiled in; connected devices are checked against it |
   | `esptool.exe` | copied next to the exe; runs the flash |
+  | `probes.zip`, `probes.json` | embedded when present, for Autodetect (see below) |
+
+- `Espmon.Service` also runs `build-probes.ps1`, a separate build of the probe firmware in `espmon-probes` (see its README): small images the flash panel's **Autodetect** flashes first to find out which board a device is, before flashing that board's firmware. It rebuilds only when `espmon-probes` or `espmon-esp32/boards.json` changed, and changing the probes never rebuilds the Espmon firmware. `-p:SkipProbeBuild=true` uses what's already in `firmware/`. The probes are optional: without them the service builds with a warning, and Autodetect reports that it isn't available.
 
 - `Espmon` runs `build-lib.ps1` to rebuild libespmon when it changed.
 - The Installer project runs `publish-payload.ps1` before it builds; that publishes Espmon, Espmon.Service, Espmon.Elevation and Uninstall into one folder and zips it to `Espmon.zip`, which the installer embeds.

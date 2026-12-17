@@ -324,7 +324,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public DeviceEditController? DeviceEditor => _deviceEditor;
     /// <summary>
     /// The boards offered on the flash panel: those built for the selected device's chip,
-    /// none while that is being found out, and every board if it couldn't be.
+    /// none while that is being found out, and every board if it couldn't be. "Autodetect"
+    /// always comes first and is the default choice (in place of a "Choose..." prompt).
     /// </summary>
     public FirmwareItem[] FirmwareEntries
     {
@@ -336,8 +337,47 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 boards = boards.Where(b => b.Target.Equals(_chipTarget, StringComparison.OrdinalIgnoreCase)).ToArray();
             }
-            return boards.Select(b => new FirmwareItem(b.DisplayName, b.Slug)).ToArray();
+            if (boards.Length == 0) return [];
+            return [FirmwareItem.Autodetect, .. boards.Select(b => new FirmwareItem(b.DisplayName, b.Slug))];
         }
+    }
+
+    /// <summary>
+    /// False when the chip is known and the service has no probe for it, so Autodetect
+    /// would fail (the service says so before flashing anything). Null when the chip isn't known.
+    /// </summary>
+    bool? CanAutodetect
+    {
+        get
+        {
+            if (string.IsNullOrEmpty(_chipTarget)) return null;
+            var firmware = _store?.Firmware ?? [];
+            return firmware.Any(b => b.Autodetect && b.Target.Equals(_chipTarget, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    int _selectedFirmwareIndex = -1;
+
+    /// <summary>The flash panel's board list selection: "Autodetect" by default.</summary>
+    public int SelectedFirmwareIndex
+    {
+        get => _selectedFirmwareIndex;
+        set
+        {
+            if (_selectedFirmwareIndex == value) return;
+            _selectedFirmwareIndex = value;
+            Notify();
+        }
+    }
+
+    /// <summary>Puts the board list back to its default choice (after a flash, say).</summary>
+    public void ResetFirmwareChoice()
+    {
+        var entries = FirmwareEntries;
+        // Set and announce even when unchanged: the list may have cleared its own
+        // selection when its items were replaced.
+        _selectedFirmwareIndex = entries.Length > 0 ? 0 : -1;
+        Notify(nameof(SelectedFirmwareIndex));
     }
 
     /// <summary>The board list and Flash button can be used: the chip is known (or can't be) and there's firmware for it.</summary>
@@ -354,11 +394,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
             if (_detectingTarget) return "Detecting the device's chip...";
             if (_waitingForTarget) return "Waiting for the device...";
             if (_chipTarget == null) return string.Empty;
-            if (_chipTarget.Length == 0) return "Couldn't tell which chip this device has, so every board is listed. Make sure you pick the right one.";
+            if (_chipTarget.Length == 0) return "Couldn't tell which chip this device has, so every board is listed. Autodetect will try again; if you pick a board, make sure it's the right one.";
             var chip = ChipDisplayName(_chipTarget);
-            return FirmwareEntries.Length == 0
-                ? $"This device has an {chip}, and this version of Espmon has no firmware for that chip."
-                : $"Showing firmware for {chip} boards.";
+            if (FirmwareEntries.Length == 0) return $"This device has an {chip}, and this version of Espmon has no firmware for that chip.";
+            return CanAutodetect == false
+                ? $"Showing firmware for {chip} boards. This version of Espmon can't autodetect {chip} boards, so pick yours from the list."
+                : $"Showing firmware for {chip} boards. Autodetect flashes a small probe first to find out which board this is, then its firmware.";
         }
     }
 
@@ -375,6 +416,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Notify(nameof(IsFirmwareChoiceEnabled));
         Notify(nameof(IsNotDetectingTarget));
         Notify(nameof(FirmwareTargetMessage));
+        // After the list: replacing its items clears its selection.
+        ResetFirmwareChoice();
     }
 
     /// <summary>
@@ -723,7 +766,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 try
                 {
-                    await _store.Client.FlashAsync(s.SerialNumber, board.Slug);
+                    if (board.IsAutodetect) await _store.Client.AutoFlashAsync(s.SerialNumber);
+                    else await _store.Client.FlashAsync(s.SerialNumber, board.Slug);
                     break;
                 }
                 catch (Exception ex) when (attempt < 3 && ex is not EspmonServiceException { Result: ServiceResult.ResultNotFound })
@@ -1190,4 +1234,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
 }
 
 /// <summary>A board firmware can be flashed for (a class, so it binds cleanly in a ComboBox).</summary>
-public sealed record FirmwareItem(string DisplayName, string Slug);
+/// <param name="IsAutodetect">The "Autodetect" entry: probe the device for its board, then flash that.</param>
+public sealed record FirmwareItem(string DisplayName, string Slug, bool IsAutodetect = false)
+{
+    public static readonly FirmwareItem Autodetect = new("Autodetect", string.Empty, true);
+}

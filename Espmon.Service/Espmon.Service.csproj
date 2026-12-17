@@ -42,6 +42,7 @@
     Firmware comes from ..\firmware\, written by build-esp32.ps1 / espmon-esp32\build_all.ps1:
       boards.zip, boards.json      embedded; used for flashing (FirmwareEntry, SessionController)
       FirmwareBuildTimestamp.cs    compiled in; devices are checked against it
+      probes.zip, probes.json      optional, embedded when present; written by build-probes.ps1 (see EmbedProbes)
       esptool.exe                  copied next to the exe; runs the flash
     Override with -p:FirmwareDir=... if the folder lives elsewhere.
   -->
@@ -83,6 +84,25 @@
   <Target Name="BuildFirmware" BeforeTargets="PreBuildEvent;BeforeBuild"
           Condition="'$(SkipFirmwareBuild)' != 'true' And Exists('$(RepoRoot)\build-esp32.ps1')">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(RepoRoot)\build-esp32.ps1&quot;" />
+  </Target>
+
+  <!-- Rebuilds the probe firmware (espmon-probes) if its sources changed (needs ESP-IDF; skips itself when up to date).
+       A separate build from the firmware, written to the same folder as probes.zip and probes.json. Pass
+       -p:SkipProbeBuild=true to use whatever is already there. The probes are optional: without them the
+       service builds and runs, and the app just doesn't offer "Autodetect" on the flash panel. -->
+  <Target Name="BuildProbes"
+          Condition="'$(SkipProbeBuild)' != 'true' And Exists('$(RepoRoot)\build-probes.ps1')">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(RepoRoot)\build-probes.ps1&quot;" />
+  </Target>
+
+  <!-- Embedded here rather than in an ItemGroup above, so probes the build just produced are picked up. -->
+  <Target Name="EmbedProbes" DependsOnTargets="BuildProbes" BeforeTargets="BeforeBuild">
+    <ItemGroup Condition="Exists('$(FirmwareDir)\probes.zip') And Exists('$(FirmwareDir)\probes.json')">
+      <EmbeddedResource Include="$(FirmwareDir)\probes.json" LogicalName="Espmon.Service.Firmware.probes.json" Link="Firmware\probes.json" />
+      <EmbeddedResource Include="$(FirmwareDir)\probes.zip" LogicalName="Espmon.Service.Firmware.probes.zip" Link="Firmware\probes.zip" />
+    </ItemGroup>
+    <Warning Condition="!Exists('$(FirmwareDir)\probes.zip') Or !Exists('$(FirmwareDir)\probes.json')"
+             Text="Probes not found in $(FirmwareDir); autodetect won't be offered. Run build-probes.ps1 (needs ESP-IDF)." />
   </Target>
 
   <Target Name="CheckFirmware" AfterTargets="BuildFirmware" BeforeTargets="BeforeBuild">

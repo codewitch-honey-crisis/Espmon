@@ -315,6 +315,17 @@ public sealed class EspmonServiceClient : IAsyncDisposable
             new SessionFlashRequest { SerialNumber = serialNumber, Slug = slug }, cancellationToken, Timeout.InfiniteTimeSpan)).Session;
 
     /// <summary>
+    /// Finds out which board a device is and flashes its firmware: the service flashes
+    /// a probe for the device's chip, asks it which board it's on, then flashes that
+    /// board's firmware. Only for a chip whose <see cref="FirmwareBoard.Autodetect"/> is
+    /// set. Fails with <see cref="ServiceResult.ResultNotFound"/> when the board couldn't
+    /// be told (the user picks it instead). Progress and cancelling as for <see cref="FlashAsync"/>.
+    /// </summary>
+    public async Task<SessionInfo> AutoFlashAsync(string serialNumber, CancellationToken cancellationToken = default)
+        => (await CallAsync<SessionFlashRequest, SessionResponse>(ServiceCommand.CmdSessionFlash,
+            new SessionFlashRequest { SerialNumber = serialNumber, Autodetect = true }, cancellationToken, Timeout.InfiniteTimeSpan)).Session;
+
+    /// <summary>
     /// The chip on a port as ESP-IDF names it ("esp32s3"), to offer only the firmware whose
     /// <see cref="FirmwareBoard.Target"/> matches. Empty if it couldn't be told. When no
     /// Espmon firmware answers on the port, the service runs esptool, which resets the board.

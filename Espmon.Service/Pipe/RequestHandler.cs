@@ -378,7 +378,7 @@ sealed class RequestHandler
                     {
                         Status = ServiceFrame.Ok,
                         Boards = FirmwareEntry.GetFirmwareEntries().Take(32)
-                            .Select(e => new FirmwareBoard { DisplayName = e.DisplayName, Slug = e.Slug, Target = e.Target }).ToArray()
+                            .Select(e => new FirmwareBoard { DisplayName = e.DisplayName, Slug = e.Slug, Target = e.Target, Autodetect = ProbeEntry.HasProbe(e.Target) }).ToArray()
                     });
 
                 default:
@@ -422,12 +422,13 @@ sealed class RequestHandler
             {
                 var req = ServiceFrame.Decode<SessionFlashRequest>(payload);
                 session = _port.GetSession(req.SerialNumber);
-                var firmware = FirmwareEntry.Find(req.Slug)
+                var firmware = req.Autodetect ? null : FirmwareEntry.Find(req.Slug)
                     ?? throw new ServiceException(ServiceResult.ResultNotFound, $"No firmware for '{req.Slug}'.");
                 if (session.IsBusyFlashing) throw new ServiceException(ServiceResult.ResultUnavailable, "The device is already being flashed or reset.");
                 // Deliberately not cancelled when the requesting client goes away:
                 // an interrupted flash leaves the board unusable until reflashed.
-                await _port.FlashAsync(session, firmware, _stopping);
+                if (firmware == null) await _port.AutoFlashAsync(session, _stopping);
+                else await _port.FlashAsync(session, firmware, _stopping);
             }
             else
             {

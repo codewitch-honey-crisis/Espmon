@@ -437,7 +437,7 @@ public sealed partial class MainWindow : Window
     {
         if (flashCombo.SelectedItem is not FirmwareItem board) return;
         await ViewModel.FlashSelectedAsync(board);
-        flashCombo.SelectedIndex = -1;
+        ViewModel.ResetFirmwareChoice();
     }
 
     private async void retryConnectButton_Click(object sender, RoutedEventArgs e) => await ViewModel.ResetSelectedAsync();

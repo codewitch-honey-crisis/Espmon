@@ -1,0 +1,6 @@
+targets/*/build/
+targets/*/sdkconfig
+targets/*/sdkconfig.old
+targets/*/managed_components/
+targets/*/dependencies.lock
+out/

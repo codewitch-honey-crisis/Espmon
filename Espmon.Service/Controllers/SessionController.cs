@@ -505,6 +505,8 @@ public sealed class SessionController : IDisposable
 
     // ---- flashing ---------------------------------------------------------
 
+    const string BoardsResource = "Espmon.Service.Firmware.boards.zip";
+
     public async Task FlashAsync(FirmwareEntry firmware, IProgress<(string Action, int Progress)>? progress, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_isDisposed, this);
@@ -522,34 +524,9 @@ public sealed class SessionController : IDisposable
         // An interrupted flash leaves the board unusable until it is flashed again,
         // so hold off idle sleep until esptool is done.
         using var keepAwake = PowerGuard.KeepAwake();
-        var dataPath = Parent.DataPath;
-        var files = new[] { "partition-table.bin", "bootloader.bin", "firmware.bin" };
         try
         {
-            progress?.Report(("Extracting firmware...", 0));
-            using (var stm = Assembly.GetExecutingAssembly().GetManifestResourceStream("Espmon.Service.Firmware.boards.zip")
-                ?? throw new InvalidProgramException("boards not found in executable resources"))
-            using (var archive = new ZipArchive(stm))
-            {
-                var entries = archive.Entries
-                    .Where(e => e.FullName.StartsWith(firmware.Slug + "\\") || e.FullName.StartsWith(firmware.Slug + "/"))
-                    .ToDictionary(e => e.Name);
-                for (var i = 0; i < files.Length; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (!entries.TryGetValue(files[i], out var entry)) throw new InvalidProgramException("Files missing from boards");
-                    entry.ExtractToFile(Path.Combine(dataPath, files[i]), overwrite: true);
-                    progress?.Report(("Extracting firmware...", (i + 1) * 100 / files.Length));
-                }
-            }
-
-            progress?.Report(("Running Esptool...", 0));
-            var offsets = firmware.Offsets;
-            var args = $"--baud 921600 --port {PortName} write_flash " +
-                $"0x{offsets.Partitions:X} \"{Path.Combine(dataPath, files[0])}\" " +
-                $"0x{offsets.Bootloader:X} \"{Path.Combine(dataPath, files[1])}\" " +
-                $"0x{offsets.Firmware:X} \"{Path.Combine(dataPath, files[2])}\"";
-            await RunEsptoolAsync(args, progress, cancellationToken);
+            await WriteImageAsync(BoardsResource, firmware.Slug, firmware.Offsets, "firmware", progress, cancellationToken);
             _needsFlash = false;
             VersionMajor = 0; // unknown until the next ident
             SetStatus(SessionStatus.Closed);
@@ -559,6 +536,179 @@ public sealed class SessionController : IDisposable
             SetStatus(SessionStatus.Closed);
             throw;
         }
+        if (wasOpen) Connect();
+    }
+
+    // How long a probe has to answer: it boots, runs its checks (about a second),
+    // and replies. Each attempt reopens the port, which restarts our frame numbering;
+    // the probe restarts its own after 5 s of not hearing a frame it could accept,
+    // so attempts are spaced a bit wider than that.
+    static readonly TimeSpan ProbeAttemptTimeout = TimeSpan.FromSeconds(6);
+    const int ProbeAttempts = 4;
+    // A board on the chip's own USB port drops off the bus while esptool resets it,
+    // so the port may not open straight away.
+    static readonly TimeSpan ProbePortTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Flashes the probe for this device's chip, asks it which board it is on, then
+    /// flashes that board's firmware. Returns the firmware flashed.
+    /// </summary>
+    /// <exception cref="ServiceException">ResultNotFound when the chip has no probe, or the
+    /// probe couldn't tell which board this is (the probe is left on the device then, and
+    /// the user picks the board instead).</exception>
+    public async Task<FirmwareEntry> AutoFlashAsync(IProgress<(string Action, int Progress)>? progress, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        if (IsBusyFlashing) throw new InvalidOperationException("The session is already flashing or resetting.");
+
+        var wasOpen = _transport.IsOpen || IdentFailed;
+        if (wasOpen)
+        {
+            progress?.Report(("Closing...", -1));
+            Disconnect();
+        }
+        // Flashing from here on, before anything is awaited, so the reconnect timer
+        // leaves the port alone for the whole operation.
+        SetStatus(SessionStatus.Flashing);
+        using var keepAwake = PowerGuard.KeepAwake();
+        FirmwareEntry firmware;
+        var flashed = false;
+        try
+        {
+            // Usually known already: the app asks for it when the flash panel opens.
+            progress?.Report(("Detecting the device's chip...", -1));
+            var target = await ReadChipTargetAsync(cancellationToken);
+            if (target.Length == 0)
+            {
+                throw new ServiceException(ServiceResult.ResultNotFound, "Couldn't tell which chip this device has. Choose its board from the list.");
+            }
+            var probe = ProbeEntry.Find(target)
+                ?? throw new ServiceException(ServiceResult.ResultNotFound, $"This version of Espmon can't autodetect {target} boards. Choose the board from the list.");
+
+            flashed = true; // from here on the board may no longer run what it did
+            await WriteImageAsync(ProbeEntry.ZipResource, probe.Target, probe.Offsets, "probe", progress, cancellationToken);
+            // Whatever happens next, the board now runs the probe, not Espmon.
+            _needsFlash = true;
+            VersionMajor = 0;
+            progress?.Report(("Asking the probe which board this is...", -1));
+            var id = await RunProbeAsync(progress, cancellationToken);
+            var found = FirmwareEntry.FindById(id);
+            if (found == null || (found.Target.Length > 0 && !found.Target.Equals(target, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ServiceException(ServiceResult.ResultNotFound, id == ProbeProtocol.UnknownBoard
+                    ? "The probe couldn't tell which board this is. Choose it from the list."
+                    : $"The probe reported board {id}, which this version of Espmon has no {target} firmware for. Choose the board from the list.");
+            }
+            firmware = found;
+            Console.Error.WriteLine($"[Espmon.Service] {PortName}: probe detected {firmware.DisplayName} ({firmware.Slug})");
+            progress?.Report(($"Detected {firmware.DisplayName}", -1));
+            await WriteImageAsync(BoardsResource, firmware.Slug, firmware.Offsets, "firmware", progress, cancellationToken);
+            _needsFlash = false;
+            SetStatus(SessionStatus.Closed);
+        }
+        catch
+        {
+            SetStatus(SessionStatus.Closed);
+            // Nothing was written (no probe for the chip, say): the board still runs
+            // what it did, so put the connection back the way it was.
+            if (!flashed && wasOpen && !_isDisposed)
+            {
+                try { Connect(); } catch { }
+            }
+            throw;
+        }
+        if (wasOpen) Connect();
+        return firmware;
+    }
+
+    /// <summary>Talks to a probe that was just flashed: the board id it reports (0 if it couldn't tell).</summary>
+    async Task<int> RunProbeAsync(IProgress<(string Action, int Progress)>? progress, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; attempt <= ProbeAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (attempt > 1) progress?.Report(("Asking the probe which board this is...", -1));
+            // A transport of its own, with no sync context: the session's transport
+            // would route the reply through the Espmon protocol handling.
+            var transport = new EspSerialSession(PortName, false, null, ackTimeoutMs: 500);
+            var reply = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            transport.FrameReceived += (_, e) =>
+            {
+                if (e.Command == ProbeProtocol.Command && ProbeProtocol.ReadBoardId(e.Data) is { } id) reply.TrySetResult(id);
+            };
+            try
+            {
+                var openStarted = Stopwatch.GetTimestamp();
+                while (true)
+                {
+                    try
+                    {
+                        transport.Open();
+                        break;
+                    }
+                    catch (Win32Exception) when (Stopwatch.GetElapsedTime(openStarted) < ProbePortTimeout)
+                    {
+                        await Task.Delay(250, cancellationToken);
+                    }
+                }
+                // One request is enough: the transport resends it until the probe
+                // acknowledges it, and the probe answers each request it accepts.
+                transport.Send(ProbeProtocol.Command, []);
+                var done = await Task.WhenAny(reply.Task, Task.Delay(ProbeAttemptTimeout, cancellationToken));
+                if (done == reply.Task) return await reply.Task;
+                cancellationToken.ThrowIfCancellationRequested();
+                Console.Error.WriteLine($"[Espmon.Service] {PortName}: no answer from the probe (attempt {attempt})");
+            }
+            catch (Win32Exception ex)
+            {
+                Console.Error.WriteLine($"[Espmon.Service] {PortName}: probe port error (attempt {attempt}): {ex.Message}");
+                await Task.Delay(1000, cancellationToken);
+            }
+            finally
+            {
+                try { transport.Close(); } catch { }
+                ((IDisposable)transport).Dispose();
+            }
+        }
+        throw new ServiceException(ServiceResult.ResultError, "The probe didn't answer. Try again, or choose the board from the list.");
+    }
+
+    /// <summary>
+    /// Writes one image from an embedded zip: the files under folder\ in it
+    /// (bootloader.bin, partition-table.bin, firmware.bin) at the given offsets.
+    /// The caller owns the session's status.
+    /// </summary>
+    async Task WriteImageAsync(string resource, string folder, FirmwareOffsets offsets, string what,
+        IProgress<(string Action, int Progress)>? progress, CancellationToken cancellationToken)
+    {
+        var dataPath = Parent.DataPath;
+        var files = new[] { "partition-table.bin", "bootloader.bin", "firmware.bin" };
+        try
+        {
+            progress?.Report(($"Extracting {what}...", 0));
+            using (var stm = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource)
+                ?? throw new InvalidProgramException($"{resource} not found in executable resources"))
+            using (var archive = new ZipArchive(stm))
+            {
+                var entries = archive.Entries
+                    .Where(e => e.FullName.StartsWith(folder + "\\") || e.FullName.StartsWith(folder + "/"))
+                    .ToDictionary(e => e.Name);
+                for (var i = 0; i < files.Length; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!entries.TryGetValue(files[i], out var entry)) throw new InvalidProgramException($"Files missing from {resource}");
+                    entry.ExtractToFile(Path.Combine(dataPath, files[i]), overwrite: true);
+                    progress?.Report(($"Extracting {what}...", (i + 1) * 100 / files.Length));
+                }
+            }
+
+            progress?.Report(("Running Esptool...", 0));
+            var args = $"--baud 921600 --port {PortName} write_flash " +
+                $"0x{offsets.Partitions:X} \"{Path.Combine(dataPath, files[0])}\" " +
+                $"0x{offsets.Bootloader:X} \"{Path.Combine(dataPath, files[1])}\" " +
+                $"0x{offsets.Firmware:X} \"{Path.Combine(dataPath, files[2])}\"";
+            await RunEsptoolAsync(args, progress, cancellationToken);
+        }
         finally
         {
             foreach (var file in files)
@@ -566,7 +716,6 @@ public sealed class SessionController : IDisposable
                 try { File.Delete(Path.Combine(dataPath, file)); } catch { }
             }
         }
-        if (wasOpen) Connect();
     }
 
     public async Task ResetAsync(IProgress<(string Action, int Progress)>? progress, CancellationToken cancellationToken)
@@ -627,6 +776,24 @@ public sealed class SessionController : IDisposable
         SetStatus(SessionStatus.Resetting);
         try
         {
+            return await ReadChipTargetAsync(cancellationToken);
+        }
+        finally
+        {
+            // Back to how it was: a board that didn't answer still needs flashing.
+            SetStatus(previous);
+        }
+    }
+
+    /// <summary>
+    /// The chip as remembered, or as esptool reports it (which resets the board). The
+    /// caller owns the port and the session's status. Empty if it couldn't be told.
+    /// </summary>
+    async Task<string> ReadChipTargetAsync(CancellationToken cancellationToken)
+    {
+        if (_chipTarget != null) return _chipTarget;
+        try
+        {
             // Any command reports the chip it connected to; read_mac is the one ReadMacAsync
             // already relies on, and unlike chip_id it works on every chip.
             var output = await RunEsptoolAsync($"--port {PortName} read_mac", null, cancellationToken);
@@ -639,11 +806,6 @@ public sealed class SessionController : IDisposable
         {
             Console.Error.WriteLine($"[Espmon.Service] could not detect the chip on {PortName}: {ex.Message}");
             return string.Empty;
-        }
-        finally
-        {
-            // Back to how it was: a board that didn't answer still needs flashing.
-            SetStatus(previous);
         }
     }
 

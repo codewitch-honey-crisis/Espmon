@@ -668,6 +668,13 @@ public sealed class PortController : IDisposable
         await session.FlashAsync(firmware, progress, cancellationToken);
     }
 
+    /// <summary>Flashes the probe for the device's chip, then the firmware for the board it reports.</summary>
+    public async Task<FirmwareEntry> AutoFlashAsync(SessionController session, CancellationToken cancellationToken)
+    {
+        var progress = new InlineProgress(p => FlashProgress?.Invoke(session, p.Action, p.Progress));
+        return await session.AutoFlashAsync(progress, cancellationToken);
+    }
+
     public async Task ResetAsync(SessionController session, CancellationToken cancellationToken)
     {
         var progress = new InlineProgress(p => FlashProgress?.Invoke(session, p.Action, p.Progress));
