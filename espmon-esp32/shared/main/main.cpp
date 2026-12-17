@@ -543,8 +543,16 @@ extern "C" void app_main() {
 #endif
         app.refresh(true);
         
-        if(xTaskGetTickCount()>send_ts+pdMS_TO_TICKS(100)) {
-            send_ts = xTaskGetTickCount();
+        // Fixed-rate request schedule: advance send_ts by exactly one period instead of
+        // resetting it to "now", so loop time (app.refresh, the delay below) doesn't
+        // accumulate and stretch the period past 100 ms. If we fall more than a period
+        // behind (stall, reconnect), resync rather than firing a burst to catch up.
+        if((TickType_t)(xTaskGetTickCount() - send_ts) >= pdMS_TO_TICKS(100)) {
+            const TickType_t now = xTaskGetTickCount();
+            send_ts += pdMS_TO_TICKS(100);
+            if((TickType_t)(now - send_ts) >= pdMS_TO_TICKS(100)) {
+                send_ts = now;
+            }
             if(screen_index==-1) {
                 write_nop(active);
             } else {

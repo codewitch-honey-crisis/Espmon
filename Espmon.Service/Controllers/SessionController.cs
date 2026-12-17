@@ -365,7 +365,22 @@ public sealed class SessionController : IDisposable
             case Command.CmdData:
                 if (RequestData.TryRead(e.Data, out var dataReq, out _) && dataReq.ScreenIndex == ScreenIndex)
                 {
-                    _dataReady = true;
+                    // For 100 ms screens, answer the request as it arrives so the board's
+                    // clock alone sets the pace. Waiting for our own 100 ms timer made the
+                    // two clocks beat against each other: replies sometimes sat for most of
+                    // a tick, or a tick found no request and an update was skipped (jitter).
+                    // Slower screens keep the timer's throttling. A pending screen change
+                    // still goes first, via Refresh(). This runs on the same SyncContext as
+                    // the timer, so no extra locking is needed.
+                    if (Status == SessionStatus.Busy && _needScreen < 0 && ScreenIndex > -1 &&
+                        Screen is { Interval: 100 })
+                    {
+                        SendData();
+                    }
+                    else
+                    {
+                        _dataReady = true;
+                    }
                 }
                 break;
             case Command.CmdIdent:
