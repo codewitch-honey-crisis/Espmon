@@ -177,25 +177,51 @@
                         </ListView>
                     </StackPanel>
                 </Border>
-                <ScrollViewer Grid.Column="2" VerticalScrollMode="Auto" HorizontalScrollMode="Auto">
-                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                        <!-- not connected -->
-                        <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel1Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
+                <!-- Panels with a log: the controls sit in the middle of the panel in
+                     fixed-height rows, and everything that changes as things happen
+                     (messages, the log) lives in the bottom half under them. That half
+                     can only shrink the log, never push the controls, so the buttons
+                     stay put. -->
+                <Grid Grid.Column="2">
+                    <!-- not connected -->
+                    <Grid Visibility="{x:Bind ViewModel.DevicePanel1Visibility, Mode=OneWay}" Padding="16" MaxWidth="720">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Grid.Row="1" Spacing="12" Margin="0,0,0,12">
                             <TextBlock Text="Connect to device" HorizontalAlignment="Center"/>
-                            <ScrollViewer x:Name="openLogScroller" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
-                                <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="x:String">
-                                            <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </ScrollViewer>
-                            <TextBlock Text="{x:Bind ViewModel.ConnectMessage,Mode=OneWay}" TextWrapping="Wrap" />
-                            <Button x:Name="openButton" Content="Connect" HorizontalAlignment="Center" Click="openButton_Click" Visibility="{x:Bind ViewModel.ConnectVisibility,Mode=OneWay}" />
+                            <!-- the row keeps its height while the button is hidden -->
+                            <Grid MinHeight="32">
+                                <Button x:Name="openButton" Content="Connect" HorizontalAlignment="Center" Click="openButton_Click" Visibility="{x:Bind ViewModel.ConnectVisibility,Mode=OneWay}" />
+                            </Grid>
                         </StackPanel>
-                        <!-- live view: draws what the service sends the device -->
-                        <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel2Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
+                        <Grid Grid.Row="2" RowSpacing="8">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="{x:Bind ViewModel.ConnectMessage,Mode=OneWay}" TextWrapping="Wrap" HorizontalAlignment="Center" TextAlignment="Center"/>
+                            <!-- the log gets its own box; it only ever grows inside it -->
+                            <Border Grid.Row="1" Margin="0,4,0,0" Padding="8,4" CornerRadius="4" BorderThickness="1"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                                <ScrollViewer x:Name="openLogScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto">
+                                    <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="x:String">
+                                                <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </Border>
+                        </Grid>
+                    </Grid>
+                    <!-- live view: draws what the service sends the device. Its size only
+                         changes with the device, so it stays centered and scrollable. -->
+                    <ScrollViewer VerticalScrollMode="Auto" HorizontalScrollMode="Auto" Visibility="{x:Bind ViewModel.DevicePanel2Visibility, Mode=OneWay}">
+                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
                             <local:ScreenView x:Name="currentScreenView" ScalingMode="DpiAware" Width="{x:Bind ViewModel.SelectedSessionEntry.HorizontalResolution, Mode=OneWay}" Height="{x:Bind ViewModel.SelectedSessionEntry.VerticalResolution, Mode=OneWay}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.ReadyVisibility, Mode=OneWay}" />
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.WaitingText, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360" Visibility="{x:Bind ViewModel.SelectedSessionEntry.WaitingVisibility, Mode=OneWay}"/>
                             <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeError, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360"
@@ -211,38 +237,63 @@
                                 IsReadOnly="{x:Bind ViewModel.IsDeviceScreenListReadOnly, Mode=OneWay}"
                                 ReadOnlyMessage="{x:Bind ViewModel.DeviceScreenListReadOnlyMessage, Mode=OneWay}"/>
                         </StackPanel>
-                        <!-- flash -->
-                        <StackPanel HorizontalAlignment="Center" Visibility="{x:Bind ViewModel.DevicePanel3Visibility, Mode=OneWay}" VerticalAlignment="Center" Spacing="12">
-                            <TextBlock Text="{x:Bind ViewModel.FlashPanelTitle, Mode=OneWay}" HorizontalAlignment="Center"/>
-                            <ComboBox x:Name="flashCombo" ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" SelectedIndex="{x:Bind ViewModel.SelectedFirmwareIndex, Mode=TwoWay}" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
-                                      IsEnabled="{x:Bind ViewModel.IsFirmwareChoiceEnabled, Mode=OneWay}">
-                                <ComboBox.ItemTemplate>
-                                    <DataTemplate x:DataType="local:FirmwareItem">
-                                        <TextBlock Text="{x:Bind DisplayName,Mode=OneTime}"/>
-                                    </DataTemplate>
-                                </ComboBox.ItemTemplate>
-                            </ComboBox>
-                            <TextBlock Text="{x:Bind ViewModel.FirmwareTargetMessage, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360"
-                                       Style="{ThemeResource CaptionTextBlockStyle}" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"/>
-                            <ScrollViewer x:Name="openFlashLogScroller" VerticalScrollBarVisibility="Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
-                                <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="x:String">
-                                            <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </ScrollViewer>
-                            <TextBlock Text="{x:Bind ViewModel.FlashMessage,Mode=OneWay}" TextWrapping="Wrap" />
-                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeError, Mode=OneWay}" TextWrapping="Wrap" MaxWidth="360"
-                                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeErrorVisibility, Mode=OneWay}"/>
-                            <Button x:Name="flashButton" Content="Flash" HorizontalAlignment="Center" Click="flashButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
-                                    IsEnabled="{x:Bind ViewModel.IsFirmwareChoiceEnabled, Mode=OneWay}"/>
-                            <Button x:Name="retryConnectButton" Content="Retry Connection" HorizontalAlignment="Center" Click="retryConnectButton_Click" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
-                                    IsEnabled="{x:Bind ViewModel.IsNotDetectingTarget, Mode=OneWay}"/>
+                    </ScrollViewer>
+                    <!-- flash -->
+                    <Grid Visibility="{x:Bind ViewModel.DevicePanel3Visibility, Mode=OneWay}" Padding="16" MaxWidth="720">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Grid.Row="1" Spacing="12" Margin="0,0,0,12">
+                            <TextBlock Text="{x:Bind ViewModel.FlashPanelTitle, Mode=OneWay}" HorizontalAlignment="Center" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                            <ComboBox x:Name="flashCombo" HorizontalAlignment="Center" MinWidth="280"
+                                  ItemsSource="{x:Bind ViewModel.FirmwareEntries, Mode=OneWay}" SelectedIndex="{x:Bind ViewModel.SelectedFirmwareIndex, Mode=TwoWay}" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"
+                                  IsEnabled="{x:Bind ViewModel.IsFirmwareChoiceEnabled, Mode=OneWay}">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate x:DataType="local:FirmwareItem">
+                                    <TextBlock Text="{x:Bind DisplayName,Mode=OneTime}"/>
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                            <!-- side by side in a row that keeps its height -->
+                            <Grid MinHeight="32">
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}">
+                                <Button x:Name="flashButton" Content="Flash" Click="flashButton_Click"
+                                        IsEnabled="{x:Bind ViewModel.IsFirmwareChoiceEnabled, Mode=OneWay}"/>
+                                <Button x:Name="retryConnectButton" Content="Retry Connection" Click="retryConnectButton_Click"
+                                        IsEnabled="{x:Bind ViewModel.IsNotDetectingTarget, Mode=OneWay}"/>
+                            </StackPanel>
+                            </Grid>
                         </StackPanel>
+                        <Grid Grid.Row="2" RowSpacing="8">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <StackPanel Grid.Row="0" Spacing="8" HorizontalAlignment="Center" MaxWidth="480">
+                                <TextBlock Text="{x:Bind ViewModel.FirmwareTargetMessage, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"
+                                       Style="{ThemeResource CaptionTextBlockStyle}" Visibility="{x:Bind ViewModel.ManualFlashVisibility, Mode=OneWay}"/>
+                            <TextBlock Text="{x:Bind ViewModel.FlashMessage,Mode=OneWay}" TextWrapping="Wrap" HorizontalAlignment="Center" TextAlignment="Center"/>
+                            <TextBlock Text="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeError, Mode=OneWay}" TextWrapping="Wrap" HorizontalAlignment="Center" TextAlignment="Center"
+                                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="{x:Bind ViewModel.SelectedSessionEntry.AutoUpgradeErrorVisibility, Mode=OneWay}"/>
+                            </StackPanel>
+                            <!-- the log gets its own box; it only ever grows inside it -->
+                            <Border Grid.Row="1" Margin="0,4,0,0" Padding="8,4" CornerRadius="4" BorderThickness="1"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                                <ScrollViewer x:Name="openFlashLogScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto">
+                                    <ItemsControl ItemsSource="{x:Bind ViewModel.Log, Mode=OneWay}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="x:String">
+                                                <TextBlock Text="{x:Bind}" TextWrapping="NoWrap" Margin="0,2"/>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </Border>
+                        </Grid>
                     </Grid>
-                </ScrollViewer>
+                </Grid>
             </Grid>
 
             <!-- ======================= Providers ======================= -->

@@ -2,7 +2,9 @@
 using Microsoft.Win32.SafeHandles;
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
@@ -469,7 +471,11 @@ internal partial class EspSerialSession : IDisposable
                     }
                 }
 
-                int written = tcs.Task.GetAwaiter().GetResult(); // block outside the lock
+                int written = tcs.Task.GetAwaiter().GetResult(); // block outside the lock (bounded by the write timeout)
+                // A serial write timeout completes "successfully" with fewer bytes than
+                // asked for. Treat it as a dead link; looping would just stall again.
+                if (written < data.Length - offset)
+                    throw new Win32Exception(ERROR_SEM_TIMEOUT);
                 offset += written;
             }
         }
@@ -786,59 +792,26 @@ internal partial class EspSerialSession : IDisposable
             _sendQueue.Clear();
         }
         _ackTimer ??= new System.Threading.Timer(OnAckTimeout, null, Timeout.Infinite, Timeout.Infinite);
-        var rawHandle = CreateFile(
-                    $@"\\.\{_portName}",
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
-                    IntPtr.Zero);
-        if (rawHandle.IsInvalid)
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-        _handle = rawHandle;
+
+        // CreateFile and the comm setup calls are synchronous, and some virtual
+        // or broken port drivers never return from them. Run them on a throwaway
+        // thread so a bad port costs at most OpenTimeout instead of the caller's
+        // thread (the controller thread, which would hang the whole service).
+        _handle = OpenHandleWithTimeout(_portName);
 
         // Bind to the CLR's IOCP thread pool.  All overlapped completions
         // on this handle are now dispatched via the thread pool — no need
         // for manual event handles or RegisterWaitForSingleObject.
-        _boundHandle = ThreadPoolBoundHandle.BindHandle(_handle);
-
-        DCB dcb = default;
-        dcb.DCBlength = (uint)Unsafe.SizeOf<DCB>();
-        if (!GetCommState(_handle, ref dcb))
+        try
         {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+            _boundHandle = ThreadPoolBoundHandle.BindHandle(_handle);
         }
-
-        dcb.BaudRate = 115200;
-        dcb.ByteSize = 8;
-        dcb.Parity = 0;
-        dcb.StopBits = 0;
-        if (!SetCommState(_handle, ref dcb))
+        catch
         {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+            _handle.Dispose();
+            _handle = null;
+            throw;
         }
-
-        if (!SetCommMask(_handle, EV_RLSD))
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-        if (!SetupComm(_handle, 8192, 0))
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-        var timeouts = new COMMTIMEOUTS
-        {
-            ReadIntervalTimeout = 10, // ms gap between bytes after which the read returns its burst
-            ReadTotalTimeoutMultiplier = 0,
-            ReadTotalTimeoutConstant = 0,  // 0 total => pend (0 CPU) until the FIRST byte, no overall timeout
-            WriteTotalTimeoutMultiplier = 0,
-            WriteTotalTimeoutConstant = 0,
-        };
-        if (!SetCommTimeouts(_handle, ref timeouts))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
         RegisterPowerNotification();
 
         _statTask = Task.Run(async () =>
@@ -911,6 +884,158 @@ internal partial class EspSerialSession : IDisposable
 
         });
     }
+    /// <summary>How long opening and configuring a port may take before we give up on it.</summary>
+    public static TimeSpan OpenTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>How long one write may sit unsent (nothing taking the data) before it counts as a dead link.</summary>
+    const uint WriteTimeoutMs = 2000;
+
+    // Ports whose open timed out and whose worker thread hasn't come back yet.
+    // While a port is in here, new opens fail fast instead of stacking up more
+    // stuck threads on the same driver.
+    static readonly HashSet<string> s_stuckOpens = new(StringComparer.OrdinalIgnoreCase);
+
+    static SafeFileHandle OpenHandleWithTimeout(string portName)
+    {
+        lock (s_stuckOpens)
+        {
+            if (s_stuckOpens.Contains(portName))
+                throw new TimeoutException($"{portName} is not responding (an earlier attempt to open it is still stuck in the driver).");
+        }
+
+        var gate = new object();
+        bool abandoned = false;
+        bool finished = false;
+        SafeFileHandle? result = null;
+        Exception? error = null;
+        IntPtr threadHandle = IntPtr.Zero;   // real handle to the worker, for CancelSynchronousIo
+
+        var worker = new Thread(() =>
+        {
+            // A real (not pseudo) handle with THREAD_TERMINATE, which CancelSynchronousIo needs.
+            var th = OpenThread(THREAD_TERMINATE, false, GetCurrentThreadId());
+            lock (gate) threadHandle = th;
+
+            SafeFileHandle? h = null;
+            Exception? ex = null;
+            try { h = OpenAndConfigure(portName); }
+            catch (Exception e) { ex = e; }
+
+            lock (gate)
+            {
+                finished = true;
+                threadHandle = IntPtr.Zero;
+                if (th != IntPtr.Zero) CloseHandle(th);
+                if (abandoned)
+                {
+                    // Nobody is waiting any more: release what we got and clear the stuck flag.
+                    h?.Dispose();
+                    lock (s_stuckOpens) s_stuckOpens.Remove(portName);
+                    Console.Error.WriteLine($"[Espmon.Service] {portName}: abandoned open finally returned{(ex != null ? $" ({ex.Message})" : "")}");
+                }
+                else
+                {
+                    result = h;
+                    error = ex;
+                }
+                Monitor.PulseAll(gate);
+            }
+        })
+        {
+            IsBackground = true,   // never keeps the service process alive
+            Name = $"Espmon open {portName}"
+        };
+        worker.Start();
+
+        lock (gate)
+        {
+            var deadline = Stopwatch.GetTimestamp() + (long)(OpenTimeout.TotalSeconds * Stopwatch.Frequency);
+            while (!finished)
+            {
+                var left = deadline - Stopwatch.GetTimestamp();
+                if (left <= 0) break;
+                Monitor.Wait(gate, TimeSpan.FromSeconds((double)left / Stopwatch.Frequency));
+            }
+
+            if (finished)
+            {
+                if (error != null) ExceptionDispatchInfo.Capture(error).Throw();
+                return result!;
+            }
+
+            // Timed out. Mark it abandoned (the worker cleans up whenever it returns)
+            // and ask Windows to cancel the blocked call. Some drivers honor that,
+            // some don't; either way we stop waiting now.
+            abandoned = true;
+            lock (s_stuckOpens) s_stuckOpens.Add(portName);
+            if (threadHandle != IntPtr.Zero) CancelSynchronousIo(threadHandle);
+        }
+
+        Console.Error.WriteLine($"[Espmon.Service] {portName}: open timed out after {OpenTimeout.TotalSeconds:0} s");
+        throw new TimeoutException($"{portName} did not open within {OpenTimeout.TotalSeconds:0} seconds. It may be a virtual port with nothing behind it.");
+    }
+
+    // Runs on the open worker thread. Touches no instance state, so an
+    // abandoned attempt that returns late can't disturb a live session.
+    static SafeFileHandle OpenAndConfigure(string portName)
+    {
+        var handle = CreateFile(
+                    $@"\\.\{portName}",
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var err = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new Win32Exception(err);
+        }
+        try
+        {
+            DCB dcb = default;
+            dcb.DCBlength = (uint)Unsafe.SizeOf<DCB>();
+            if (!GetCommState(handle, ref dcb))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            dcb.BaudRate = 115200;
+            dcb.ByteSize = 8;
+            dcb.Parity = 0;
+            dcb.StopBits = 0;
+            if (!SetCommState(handle, ref dcb))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            if (!SetCommMask(handle, EV_RLSD))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!SetupComm(handle, 8192, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            var timeouts = new COMMTIMEOUTS
+            {
+                ReadIntervalTimeout = 10, // ms gap between bytes after which the read returns its burst
+                ReadTotalTimeoutMultiplier = 0,
+                ReadTotalTimeoutConstant = 0,  // 0 total => pend (0 CPU) until the FIRST byte, no overall timeout
+                // Writes must not pend forever: on a port with nothing behind it
+                // (or flow control that never releases) an unbounded write wedges
+                // whichever thread sent it. Generous for real links: a full
+                // 32 KB frame at 115200 baud is ~2.9 s, hence the per-byte term.
+                WriteTotalTimeoutMultiplier = 1,
+                WriteTotalTimeoutConstant = WriteTimeoutMs,
+            };
+            if (!SetCommTimeouts(handle, ref timeouts))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
     public void Close()
     {
         UnregisterPowerNotification();
@@ -1056,6 +1181,8 @@ internal partial class EspSerialSession : IDisposable
 
     const int ERROR_IO_PENDING = 0x000003E5;
     const uint ERROR_OPERATION_ABORTED = 995;
+    const int ERROR_SEM_TIMEOUT = 121;
+    const uint THREAD_TERMINATE = 0x0001;
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
     const uint OPEN_EXISTING = 3;
@@ -1217,6 +1344,21 @@ internal partial class EspSerialSession : IDisposable
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CancelSynchronousIo(IntPtr hThread);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial IntPtr OpenThread(uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwThreadId);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetCurrentThreadId();
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(IntPtr hObject);
     #endregion
 
 
