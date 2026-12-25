@@ -382,7 +382,7 @@ Espmon.Elevation/                 small elevated helper: installs/starts the ser
 Espmon.Elevation.Interface/       its pipe protocol
 Espmon.Json/, HWKit/              JSON reader/writer; hardware providers and the query language
 Installer/, Uninstall/            native AOT installer and uninstaller
-libespmon/                        C++ DLL that renders device screens (htcw_uix 1.21.2, same as the firmware)
+libespmon/                        C++ DLL that renders device screens (htcw_uix 2.0.0, same as the firmware)
 common/                           interface.h (device protocol) and fonts, shared with the firmware
 espmon-esp32/                     ESP32 firmware sources and build_all.ps1
 espmon-probes/                    probe firmware for Autodetect (one per chip) and build_probes.ps1

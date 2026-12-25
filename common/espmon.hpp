@@ -1,11 +1,26 @@
+// Espmon's screen, shared by the firmware, the desktop app and the web page. On uix 2 and gfx 3.
+//
+//   - PixelType is the panel's pixels, in the byte order that they're sent in.
+//   - What a panel needs areas to be a multiple of is display().alignment()'s.
+//   - refresh() never waits for the panel, so call it over and over. refresh(false) flushes once
+//     at most.
+//   - Memory comes from two gfx::allocators: one for the graph's picture, which is big and can be
+//     slow, and one for what draws use.
+//
+// The look: a card for each section with its label on a tab, bars made of segments, and the graph on a
+// card of its own. On a monochrome display there's only black and white, with hard edges, and
+// nothing that needs a color to be told apart. 128x64 is the smallest that it's meant for.
+//
+// #define MONOXBOLD_IMPLEMENTATION and include monoxbold.hpp in exactly one .cpp file
 #pragma once
 #include <interface.h>
 #include <math.h>
-#include <memory.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <gfx.hpp>
+#include <misc_fixed.hpp>
 #include <monoxbold.hpp>
 #include <uix.hpp>
 
@@ -24,1823 +39,934 @@ enum struct espmon_hit {
     graph
 };
 
-// A text label that fills its box: the font starts as big as the box is
-// across, then shrinks until the text spans at most 80% of the box's length.
-// Vertical (the default) reads bottom to top; horizontal reads left to right.
-template <typename ControlSurfaceType>
-class vvert_label : public uix::canvas_control<ControlSurfaceType> {
-    using base_type = uix::canvas_control<ControlSurfaceType>;
+namespace espmon_ui {
+using color_type = gfx::rgba_pixel<32>;
+using uix::spoint16;
+using uix::srect16;
+static constexpr int k_samples = 101;
 
-   public:
-    using type = vvert_label;
-    using control_surface_type = ControlSurfaceType;
+// adds a point to a line, leaving out the ones in the middle of a level run
+inline int add_point(spoint16* points, int count, spoint16 p) {
+    if (count > 0 && points[count - 1].x == p.x && points[count - 1].y == p.y) return count;
+    if (count >= 2 && points[count - 1].y == p.y && points[count - 2].y == p.y) --count;
+    points[count] = p;
+    return count + 1;
+}
 
-   private:
-    gfx::canvas_text_info m_label_text;
-    gfx::canvas_path m_label_text_path;
-    gfx::rectf m_label_text_bounds;
-    bool m_label_text_dirty;
-    bool m_vertical;
-    gfx::vector_pixel m_color;
-    uix::uix_pixel m_background_color;
-    // Builds the text's path at fsize and records its bounds.
-    void build_path(float fsize) {
-        if (m_label_text_path.initialized()) {
-            m_label_text_path.clear();
-        } else {
-            m_label_text_path.initialize();
-        }
-        m_label_text_path.clear();
-        m_label_text.font_size = fsize;
-        m_label_text_path.text({0.f, 0.f}, m_label_text);
-        m_label_text_bounds = m_label_text_path.bounds(false);
+inline srect16 rect(int x1, int y1, int x2, int y2) { return srect16(int16_t(x1), int16_t(y1), int16_t(x2), int16_t(y2)); }
+inline int red(color_type c) { return c.template channel<gfx::channel_name::R>(); }
+inline int green(color_type c) { return c.template channel<gfx::channel_name::G>(); }
+inline int blue(color_type c) { return c.template channel<gfx::channel_name::B>(); }
+inline color_type with_alpha(color_type c, int a) { return color_type(uint8_t(red(c)), uint8_t(green(c)), uint8_t(blue(c)), uint8_t(a)); }
+// from a to b, in 256ths
+inline color_type mix(color_type a, color_type b, int t) {
+    return color_type(uint8_t(red(a) + (red(b) - red(a)) * t / 256), uint8_t(green(a) + (green(b) - green(a)) * t / 256), uint8_t(blue(a) + (blue(b) - blue(a)) * t / 256), 255);
+}
+inline color_type white() { return color_type(255, 255, 255, 255); }
+inline color_type black() { return color_type(0, 0, 0, 255); }
+inline color_type back_color() { return color_type(10, 12, 17, 255); }
+inline color_type card_color() { return color_type(24, 28, 37, 255); }
+inline color_type grid_color() { return color_type(42, 48, 61, 255); }
+// green to yellow to orange to red, for i of n
+inline color_type heat(int i, int n) {
+    const color_type stops[] = {color_type(40, 200, 90, 255), color_type(250, 205, 40, 255), color_type(250, 120, 30, 255), color_type(230, 35, 45, 255)};
+    static const int at[] = {0, 128, 200, 256};
+    const int t = n > 1 ? i * 256 / (n - 1) : 0;
+    int k = 0;
+    while (k < 2 && t > at[k + 1]) ++k;
+    return mix(stops[k], stops[k + 1], (t - at[k]) * 256 / (at[k + 1] - at[k]));
+}
+
+// A bar made of segments, with a row of green to red ones under them if it's a gradient, and the
+// value's history over it if there's no graph. If it's monochrome it's a plain bar with an outline.
+template <typename SurfaceType>
+class bar final : public uix::control<SurfaceType> {
+    using pixel_type = typename SurfaceType::pixel_type;
+    color_type m_color;
+    bool m_gradient, m_mono;
+    float m_value;
+    const uix::graph_line* m_history;
+    spoint16* m_points;
+    gfx::draw_cache* m_cache;
+
+    int width() const { return this->dimensions().width; }
+    int height() const { return this->dimensions().height; }
+    int segments() const { return width() >= 400 ? 44 : width() >= 250 ? 36 : 24; }
+    int space() const { return width() >= 250 ? 3 : 2; }
+    // where a segment begins. The one after the last is where the next would
+    int segment_x(int i) const { return i * (width() + space()) / segments(); }
+    int lit(float value) const { return int(value * segments() + .5f); }
+    // the space around a monochrome one's fill, with its outline
+    int inset() const { return height() >= 10 ? 2 : 1; }
+    int filled(float value) const { return int(lroundf(value * (width() - 2 * inset()))); }
+
+    // the history's points, in a box
+    int history_points(int x1, int y1, int x2, int y2) {
+        const int n = int(m_history->size());
+        int count = 0;
+        for (int i = 0; i < n; ++i)
+            count = add_point(m_points, count, spoint16(int16_t(x1 + (i * (x2 - x1) + (k_samples - 1) / 2) / (k_samples - 1)), int16_t(y1 + ((255 - (*m_history)[size_t(i)]) * (y2 - y1) + 127) / 255)));
+        return count;
     }
-    // The font size the text gets in a box this size, in either orientation.
-    float fit(bool vertical) {
-        const float across = vertical ? this->dimensions().width : this->dimensions().height;
-        const float along = vertical ? this->dimensions().height : this->dimensions().width;
-        build_path(across);
-        float scale = 1.0f;
-        const float tw = along * .8f;
-        gfx::rectf ro = m_label_text_bounds;
-        while (scale > 0.f && ((int)((ro.x2 - ro.x1 + 1.f) * scale)) >= tw) {
-            scale -= 0.01;
-        }
-        return scale > 0.f ? across * scale : 0.f;  // 0: no size fits (nothing drawn)
-    }
-    void build_label_path_untransformed() {
-        build_path(fit(m_vertical));
+    void paint_mono(SurfaceType& to, const srect16& clip) {
+        const pixel_type on = gfx::convert<pixel_type>(white()), off = gfx::convert<pixel_type>(black());
+        const int w = width(), h = height(), in = inset(), split = in + filled(m_value);  // the first column that isn't filled
+        (void)gfx::draw::fast_filled_rectangle(to, clip, off);
+        (void)gfx::draw::fast_rectangle(to, rect(0, 0, w - 1, h - 1), on, clip);
+        if (split > in) (void)gfx::draw::fast_filled_rectangle(to, rect(in, in, split - 1, h - 1 - in), on, clip);
+        // (a line in one that's this thin would only look like dirt)
+        if (h < 16 || m_history == nullptr || m_history->size() < 2) return;
+        const gfx::const_spath16 path(size_t(history_points(in, in + 1, w - 1 - in, h - 2 - in)), m_points);
+        const srect16 over = rect(in, in, split - 1, h - 1 - in), past = rect(split, in, w - 1 - in, h - 1 - in);
+        if (split > in && over.intersects(clip)) (void)gfx::draw::fast_polyline(to, path, off, over.crop(clip));
+        if (split <= w - 1 - in && past.intersects(clip)) (void)gfx::draw::fast_polyline(to, path, on, past.crop(clip));
     }
 
-   public:
-    vvert_label() : base_type(), m_label_text_dirty(true), m_vertical(true) {
-        m_label_text.ttf_font = &monoxbold;
-        m_label_text.text_sz("Label");
-        m_label_text.encoding = &gfx::text_encoding::utf8;
-        m_label_text.ttf_font_face = 0;
-        m_color = gfx::vector_pixel(255, 255, 255, 255);
-    }
-    virtual ~vvert_label() {
-    }
-    gfx::text_handle text() const {
-        return m_label_text.text;
-    }
-    void text(gfx::text_handle text, size_t text_byte_count) {
-        m_label_text.text = text;
-        m_label_text.text_byte_count = text_byte_count;
-        m_label_text_dirty = true;
-        this->invalidate();
-    }
-    void text(const char* sz) {
-        m_label_text.text_sz(sz);
-        m_label_text_dirty = true;
-        this->invalidate();
-    }
-    bool vertical() const {
-        return m_vertical;
-    }
-    void vertical(bool value) {
-        if (value == m_vertical) return;
-        m_vertical = value;
-        m_label_text_dirty = true;
-        this->invalidate();
-    }
-    // The font size the current text would get in this orientation, for
-    // choosing one (the label's bounds must already be set).
-    float font_size_for(bool vertical) {
-        m_label_text_dirty = true;  // fit() reuses the path; rebuild it before painting
-        return fit(vertical);
-    }
-    uix::uix_pixel color() const {
-        uix::uix_pixel result;
-        convert(m_color, &result);
-        return result;
-    }
-    void color(uix::uix_pixel value) {
-        convert(value, &m_color);
-        this->invalidate();
-    }
-    uix::uix_pixel background_color() const {
-        return m_background_color;
-    }
-    void background_color(uix::uix_pixel value) {
-        m_background_color = value;
-        this->invalidate();
-    }
-    
    protected:
-    virtual void on_before_paint() override {
-        if (m_label_text_dirty) {
-            build_label_path_untransformed();
-            m_label_text_dirty = false;
-        }
-    }
-    virtual void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
-        if (m_background_color.opacity() != 0) {
-            gfx::draw::filled_rectangle(destination, destination.bounds(), m_background_color);
-        }
-        base_type::on_paint(destination, clip);
-    }
-    virtual void on_paint(gfx::canvas& destination, const gfx::srect16& /*clip*/) override {
-        gfx::canvas_style si = destination.style();
-        si.fill_paint_type = gfx::paint_type::solid;
-        si.stroke_paint_type = gfx::paint_type::none;
-        si.fill_color = m_color;
-        destination.style(si);
-        // save the current transform
-        gfx::matrix old = destination.transform();
-        gfx::matrix m;
-        if (m_vertical) {
-            m = old.rotate(gfx::math::deg2rad(-90));
-            m = m.translate(-m_label_text_bounds.width() - ((destination.dimensions().height - m_label_text_bounds.width()) * 0.5f), m_label_text_bounds.height());
-        } else {
-            // centered both ways
-            m = old.translate(((destination.dimensions().width - m_label_text_bounds.width()) * 0.5f) - m_label_text_bounds.x1,
-                              ((destination.dimensions().height - m_label_text_bounds.height()) * 0.5f) - m_label_text_bounds.y1);
-        }
-        destination.transform(m);
-        destination.path(m_label_text_path);
-        destination.render();
-        destination.clear_path();
-        // restore the old transform
-        destination.transform(old);
-    }
-};
-
-// A right-justified value readout drawn from cached glyph bitmaps. The text is
-// rendered with a TrueType font whose rasterized glyphs are kept in a glyph
-// cache, so repainting changing numbers mostly copies glyphs that are already
-// rendered instead of filling vector outlines every time.
-// Sizing: the font starts as big as the box is tall and shrinks only when a
-// longer value needs it (the text spans at most 80% of the box's width), so
-// the digits don't change size as the value changes. reset_fit() (a new
-// screen, or new bounds) starts over at the biggest size.
-template <typename ControlSurfaceType>
-class value_label : public uix::control<ControlSurfaceType> {
-    using base_type = uix::control<ControlSurfaceType>;
-
-   public:
-    using type = value_label;
-    using control_surface_type = ControlSurfaceType;
-
-   private:
-    gfx::stream* m_stream;
-    gfx::tt_font m_font;
-    gfx::font_draw_cache m_draw_cache;
-    gfx::font_measure_cache m_measure_cache;
-    gfx::text_info m_text_info;
-    gfx::rgba_pixel<32> m_color;
-    float m_size;           // current font size (em); 0 = not fitted yet
-    bool m_layout_dirty;    // text or size changed: work out the text origin again
-    gfx::spoint16 m_origin; // where the text is drawn from, in control coordinates
-    value_label(const value_label& rhs) = delete;
-    value_label& operator=(const value_label& rhs) = delete;
-    bool ensure_font() {
-        if (m_stream == nullptr) return false;
-        if (!m_font.initialized()) {
-            const float sz = m_size > 0.f ? m_size : max_size();
-            m_font = gfx::tt_font(*m_stream, sz, gfx::font_size_units::em);
-            if (gfx::gfx_result::success != m_font.initialize()) return false;
-            m_size = sz;
-        }
-        return true;
-    }
-    float max_size() const {
-        const float h = (float)this->dimensions().height;
-        return h > 1.f ? h : 1.f;
-    }
-    // shrinks the font until the current text fits; never grows it
-    void fit() {
-        if (!ensure_font() || m_text_info.text == nullptr || m_text_info.text_byte_count == 0) return;
-        const float tw = this->dimensions().width * .8f;
-        for (int tries = 0; tries < 4; ++tries) {
-            gfx::size16 area;
-            if (gfx::gfx_result::success != m_font.measure(uint16_t(-1), m_text_info, &area)) return;
-            if (area.width <= tw || area.width == 0) return;
-            float ns = m_size * (tw / area.width);
-            if (ns >= m_size) ns = m_size - .5f;  // rounding: make progress
-            if (ns < 1.f) ns = 1.f;
-            if (ns == m_size) return;
-            m_size = ns;
-            m_font.size(m_size, gfx::font_size_units::em);  // the caches notice the change themselves
-            m_layout_dirty = true;
-        }
-    }
-    struct ink_state {
-        int x1, y1, x2, y2;
-        bool any;
-    };
-    static gfx::gfx_result ink_cb(gfx::spoint16 location, const gfx::const_bitmap<gfx::alpha_pixel<8>>& glyph, void* state) {
-        ink_state& st = *(ink_state*)state;
-        const int x2 = location.x + (int)glyph.dimensions().width - 1;
-        const int y2 = location.y + (int)glyph.dimensions().height - 1;
-        if (!st.any) {
-            st.x1 = location.x; st.y1 = location.y; st.x2 = x2; st.y2 = y2; st.any = true;
-        } else {
-            if (location.x < st.x1) st.x1 = location.x;
-            if (location.y < st.y1) st.y1 = location.y;
-            if (x2 > st.x2) st.x2 = x2;
-            if (y2 > st.y2) st.y2 = y2;
-        }
-        return gfx::gfx_result::success;
-    }
-    // Places the text like the vector label did: the ink box vertically
-    // centered, the origin at width - 1.2 x the ink width.
-    void layout() {
-        m_layout_dirty = false;
-        ink_state st = {0, 0, 0, 0, false};
-        // a layout pass: the glyphs it renders land in the cache for the real draw
-        m_font.draw(gfx::srect16(0, 0, 8191, 8191), m_text_info, ink_cb, &st);
-        if (!st.any) {
-            m_origin = gfx::spoint16(0, 0);
+    void on_paint(SurfaceType& to, const uix::paint_context& context) override {
+        const srect16& clip = context.clip;
+        if (m_mono) {
+            paint_mono(to, clip);
             return;
         }
-        const int ink_w = st.x2 - st.x1 + 1, ink_h = st.y2 - st.y1 + 1;
-        const int W = this->dimensions().width, H = this->dimensions().height;
-        m_origin = gfx::spoint16((int16_t)lroundf(W - ink_w * 1.2f),
-                                 (int16_t)((H - ink_h) / 2 - st.y1));
+        const int h = height(), n = segments(), on = lit(m_value), bottom = m_gradient ? h * 2 / 3 - 1 : h - 1, radius = h < 20 ? 1 : 2;
+        const color_type dim = mix(back_color(), m_color, 51), tip = mix(m_color, white(), 115);
+        for (int i = 0; i < n; ++i) {
+            const int x1 = segment_x(i), x2 = segment_x(i + 1) - space() - 1;
+            if (x2 < clip.x1) continue;
+            if (x1 > clip.x2) break;
+            if (clip.y1 <= bottom) (void)gfx::draw::filled_rounded_rectangle(to, rect(x1, 0, x2, bottom), i >= on ? dim : i == on - 1 ? tip : m_color, radius, *m_cache, clip);
+            if (m_gradient && clip.y2 > bottom) {
+                const color_type c = heat(i, n);
+                (void)gfx::draw::filled_rounded_rectangle(to, rect(x1, bottom + (h < 20 ? 2 : 3), x2, h - 1), i < on ? c : mix(back_color(), c, 72), radius - 1, *m_cache, clip);
+            }
+        }
+        if (m_history == nullptr || m_history->size() < 2) return;
+        const int w = width(), split = segment_x(on), pad = 2 + h / 14;
+        const gfx::const_spath16 path(size_t(history_points(0, pad, w - 1, bottom - pad)), m_points);
+        const gfx::coord thickness = h < 26 ? 1.f : float(h) / 26.f;
+        // black over the part that's lit, and the bar's color past it
+        const srect16 over = rect(0, 0, split - 1, bottom), past = rect(split, 0, w - 1, bottom);
+        if (split > 0 && over.intersects(clip)) (void)gfx::draw::polyline(to, path, color_type(0, 0, 0, 200), thickness, gfx::line_cap::butt, gfx::line_join::round, 4, *m_cache, over.crop(clip));
+        if (split < w && past.intersects(clip)) (void)gfx::draw::polyline(to, path, m_color, thickness, gfx::line_cap::butt, gfx::line_join::round, 4, *m_cache, past.crop(clip));
     }
 
    public:
-    value_label() : base_type(), m_stream(nullptr), m_size(0.f), m_layout_dirty(true), m_origin(0, 0) {
-        m_color = gfx::rgba_pixel<32>(255, 255, 255, 255);
-        m_draw_cache.initialize();
-        m_measure_cache.initialize();
-        m_text_info.text_font = &m_font;
-        m_text_info.encoding = &gfx::text_encoding::utf8;
-        m_text_info.draw_cache = &m_draw_cache;
-        m_text_info.measure_cache = &m_measure_cache;
-        m_text_info.text_sz("");
-    }
-    virtual ~value_label() {
-        m_draw_cache.deinitialize();
-        m_measure_cache.deinitialize();
-        m_font.deinitialize();
-    }
-    gfx::stream& font() const { return *m_stream; }
-    void font(gfx::stream& value) {
-        if (m_stream != &value) {
-            m_stream = &value;
-            m_font.deinitialize();
-            m_draw_cache.clear();
-            m_measure_cache.clear();
-            reset_fit();
+    bar(spoint16* points, gfx::draw_cache& cache) : m_color(0, 128, 0, 255), m_gradient(false), m_mono(false), m_value(0), m_history(nullptr), m_points(points), m_cache(&cache) {}
+    // (what's between the segments is the card's)
+    bool opaque() const override { return m_mono; }
+    void value(float value) {
+        value = value < 0.f ? 0.f : value > 1.f ? 1.f : value;
+        if (value == m_value) return;
+        // only what's different is drawn again
+        int from = m_mono ? inset() + filled(m_value) : lit(m_value), to = m_mono ? inset() + filled(value) : lit(value);
+        m_value = value;
+        if (from == to) return;
+        if (from > to) {
+            const int t = from;
+            from = to;
+            to = t;
         }
-    }
-    // let the next text start over at the biggest size that fits
-    void reset_fit() {
-        if (m_size != 0.f) {
-            m_size = 0.f;
-            m_font.deinitialize();  // re-made at the new size on demand
+        if (!m_mono) {
+            // (the last one that was lit has a color of its own)
+            from = segment_x(from > 0 ? from - 1 : 0);
+            to = segment_x(to);
         }
-        m_layout_dirty = true;
+        this->invalidate(rect(from, 0, to - 1, height() - 1));
+    }
+    void gradient(bool value) {
+        if (value == m_gradient) return;
+        m_gradient = value;
         this->invalidate();
     }
-    gfx::rgba_pixel<32> color() const { return m_color; }
-    void color(gfx::rgba_pixel<32> value) {
-        if (m_color != value) {
-            m_color = value;
-            this->invalidate();
-        }
-    }
-    // kept for compatibility with the vector label; the text is right justified
-    void text_justify(uix::uix_justify /*value*/) {}
-    const char* text() const { return (const char*)m_text_info.text; }
-    // value must stay valid while it's shown (it isn't copied)
-    void text(const char* value) {
-        m_text_info.text_sz(value);
-        m_layout_dirty = true;
-        fit();
+    void monochrome(bool value) {
+        if (value == m_mono) return;
+        m_mono = value;
         this->invalidate();
     }
-
-   protected:
-    virtual void on_after_resize() override {
-        base_type::on_after_resize();
-        reset_fit();
+    void color(color_type value) {
+        if (value == m_color) return;
+        m_color = value;
+        if (!m_mono) this->invalidate();
     }
-    virtual void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
-        if (m_text_info.text == nullptr || m_text_info.text_byte_count == 0) return;
-        if (!m_font.initialized()) {
-            if (!ensure_font()) return;
-            fit();
-            m_layout_dirty = true;
-        }
-        if (m_layout_dirty) layout();
-        // wide enough that the text never wraps; the surface clips it
-        const gfx::srect16 r(m_origin.x, m_origin.y, (int16_t)(m_origin.x + 4096), (int16_t)(m_origin.y + 4096));
-        gfx::draw::text(destination, r, m_text_info, m_color, &clip);
+    void line(const uix::graph_line* value) {
+        if (value == m_history) return;
+        m_history = value;
+        this->invalidate();
     }
+    bool has_line() const { return m_history != nullptr; }
 };
 
-template <typename ControlSurfaceType>
-class graph : public uix::control<ControlSurfaceType> {
-    using base_type = uix::control<ControlSurfaceType>;
+// The graph: lines with a fill that fades under them, on a card. They go to the right until they
+// get there, and then they scroll.
+//
+// If the allocator has the memory (its size, in the display's pixels), what's drawn is kept in a ring, and a
+// sample only draws the end of the lines. For that, a pixel mustn't depend on samples that aren't
+// near it. So the fill fades with the height, and a sample's place is worked out from how many there have
+// ever been, so that it's the same distance from its neighbors for as long as it's there.
+template <typename SurfaceType>
+class plot final : public uix::control<SurfaceType> {
+    using pixel_type = typename SurfaceType::pixel_type;
+    using bitmap_type = gfx::bitmap<pixel_type>;
+    static constexpr int k_lines = 4;
+    static constexpr int k_steps = k_samples - 1;
+    uix::graph_line* m_lines;
+    color_type m_colors[k_lines];
+    gfx::draw_cache* m_cache;
+    gfx::allocator* m_alloc;
+    void* m_memory;
+    size_t m_memory_size;
+    bitmap_type m_ring;
+    int m_turn;       // the ring's column that's drawn first
+    int32_t m_total;  // samples since it was cleared
+    int32_t m_drawn;  // how many of them are in the ring
+    bool m_stale, m_failed, m_mono;
 
-   public:
-    using type = graph;
-    using control_surface_type = ControlSurfaceType;
-    using buffer_type = data::circular_buffer<uint8_t, 101>;
-    // The lines are kept in a backing bitmap in the screen's own pixel format,
-    // already drawn over the graph's (black) background, so a paint is a
-    // plain row copy. It's a ring: new samples are drawn at the logical right
-    // edge and m_ring_x says which physical column is logical column 0, so
-    // scrolling moves an index instead of the whole bitmap.
-    using lines_bitmap_type = gfx::bitmap<typename ControlSurfaceType::pixel_type>;
-    typedef void* (*allocator_type)(size_t);
-    typedef void  (*deallocator_type)(void*);
-   private:
-    struct data_line {
-        uix::uix_pixel color;
-        buffer_type* buffer;
-        data_line* next;
-    };
-    gfx::mask_draw_cache* m_draw_cache;
-    gfx::spoint16* m_point_buffer;
-    data_line* m_first;
-    lines_bitmap_type m_lines_bmp;
-    int m_ring_x;
-    bool m_backing_dirty;
-    size_t m_new_samples;
-    allocator_type m_allocator;
-    deallocator_type m_deallocator;
-    void clear_lines() {
-        data_line* entry = m_first;
-        while (entry != nullptr) {
-            data_line* n = entry->next;
-            delete entry;
-            entry = n;
-        }
-        m_first = nullptr;
-        if (m_lines_bmp.begin()) {
-            backing_clear(m_lines_bmp.bounds());
-        }
-        m_backing_dirty = true;
+    int inset() const { return m_mono ? 2 : this->dimensions().height < 80 ? 3 : 6; }
+    // what the lines are in
+    int inner_width() const { return this->dimensions().width - 2 * inset(); }
+    int inner_height() const { return this->dimensions().height - 2 * inset(); }
+    gfx::coord thickness() const {
+        const int h = this->dimensions().height;
+        return h < 80 ? 1.4f : h < 160 ? 2.f : 3.f;
     }
-   public:
-    graph(allocator_type allocator=::malloc,deallocator_type deallocator=::free) : base_type(), m_draw_cache(nullptr), m_point_buffer(nullptr), m_first(nullptr), m_ring_x(0), m_backing_dirty(true), m_new_samples(0),m_allocator(allocator),m_deallocator(deallocator) {
+    // how far a sample is from the first there ever was
+    int32_t place(int32_t sample) const { return int32_t(int64_t(sample) * (inner_width() - 1) / k_steps); }
+    static int32_t oldest(int32_t total) { return total > k_samples ? total - k_samples : 0; }
+    void release() {
+        if (m_memory != nullptr) m_alloc->deallocate(m_alloc->state, m_memory, m_memory_size);
+        m_memory = nullptr;
+        m_memory_size = 0;
+        m_failed = false;
+        m_stale = true;
     }
-    virtual ~graph() {
-        clear_lines();
-        if (m_lines_bmp.begin()) {
-            m_deallocator(m_lines_bmp.begin());
-        }
-    }
-    bool fast_path_available() const {
-        return m_lines_bmp.begin()!=nullptr;   
-    }
-    void remove_lines() {
-        clear_lines();
-        this->invalidate();
-    }
-    bool has_lines() const {
-        return m_first != nullptr;
-    }
-    size_t add_line(uix::uix_pixel color, buffer_type* buffer) {
-        data_line* n;
-        if (m_first == nullptr) {
-            n = new data_line();
-            if (n == nullptr) {
-                return 0;  // out of memory
-            }
-            n->color = color;
-            n->buffer = buffer;
-            n->next = nullptr;
-            m_first = n;
-            return 1;
-        }
-        size_t result = 0;
-        data_line* entry = m_first;
-        while (entry != nullptr) {
-            n = entry->next;
-            if (n == nullptr) {
-                n = new data_line();
-                if (n == nullptr) {
-                    return 0;  // out of memory
-                }
-                n->color = color;
-                n->buffer = buffer;
-                n->next = nullptr;
-                entry->next = n;
-                break;
-            }
-            entry = n;
-            ++result;
-        }
-        m_backing_dirty = true;
-        this->invalidate();
-        return result + 1;
-    }
-    uix::uix_pixel get_line(size_t index) const {
-        if (m_first == nullptr) {
-            return uix::uix_pixel(0, true);
-        }
-        data_line* entry = m_first;
-        while (entry != nullptr && index-- > 0) {
-            entry = entry->next;
-            if (entry == nullptr) {
-                return uix::uix_pixel(0, true);
-            }
-        }
-        return entry->color;
-    }
-    bool set_line(size_t index, uix::uix_pixel color) {
-        if (m_first == nullptr) {
+    bool reserve() {
+        if (m_memory != nullptr) return true;
+        if (m_failed) return false;
+        const uix::size16 d{uint16_t(inner_width()), uint16_t(inner_height())};
+        const size_t size = size_t(bitmap_type::sizeof_buffer(d));
+        m_memory = m_alloc->allocate(m_alloc->state, size, gfx::max_align);
+        if (m_memory == nullptr) {
+            m_failed = true;
             return false;
         }
-        data_line* entry = m_first;
-        while (entry != nullptr && index-- > 0) {
-            entry = entry->next;
-            if (entry == nullptr) {
-                return false;
-            }
-        }
-        entry->color = color;
-        m_backing_dirty = true;
-        this->invalidate();
+        m_memory_size = size;
+        m_ring = bitmap_type(d, m_memory);
+        m_stale = true;
         return true;
     }
-    bool add_data(size_t line_index, float value) {
-        uint8_t v = gfx::math::clamp(0.f, value, 1.f) * 255;
-        size_t i = 0;
-        for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
-            if (i == line_index) {
-                const bool evicted = entry->buffer->size() == entry->buffer->capacity;
-                if (evicted) {
-                    uint8_t tmp;
-                    entry->buffer->get(&tmp);
-                }
-                entry->buffer->put(v);
-                if (line_index == 0) {
-                    if (evicted) {
-                        // history actually scrolled by one sample
-                        if (m_new_samples < (size_t)buffer_type::capacity) ++m_new_samples;
-                    } else {
-                        // still filling: nothing scrolls, so the next paint does a full rebuild
-                        m_backing_dirty = true;
-                    }
-                }
-                this->invalidate();
-                return true;
+    // Draws columns x1 to x2 of the inside, moved by (dx, dy). clip is in the destination
+    template <typename Destination>
+    void draw_columns(Destination& to, int x1, int x2, int dx, int dy, const srect16& clip) {
+        const int w = inner_width(), h = inner_height();
+        const srect16 part = rect(x1 + dx, dy, x2 + dx, dy + h - 1);
+        if (!part.intersects(clip)) return;
+        const srect16 area = part.crop(clip);
+        (void)gfx::draw::fast_filled_rectangle(to, area, gfx::convert<pixel_type>(card_color()));
+        for (int i = 1; i < 4; ++i) (void)gfx::draw::fast_line(to, rect(dx, dy + (h - 1) * i / 4, dx + w - 1, dy + (h - 1) * i / 4), gfx::convert<pixel_type>(grid_color()), area);
+        const int32_t first = oldest(m_total), origin = place(first);
+        const int n = int(m_total - first), by = (w - 1) / k_steps > 0 ? (w - 1) / k_steps : 1, pad = int(thickness().raw >> 8) + 2;
+        // (from far enough back that the joins at the edge are the same ones)
+        int from = (x1 - pad) * k_steps / (w - 1) - 2 - (by > 1 ? 0 : 2);
+        if (from < 0) from = 0;
+        if (n - from < 2) return;
+        for (int k = 0; k < k_lines; ++k) {
+            const uix::graph_line& line = m_lines[k];
+            spoint16 points[k_samples + 2];
+            int count = 0;
+            for (int i = from; i < n; ++i) {
+                const int x = int(place(first + i) - origin), y = ((255 - line[size_t(i)]) * (h - 1) + 127) / 255;
+                points[count++] = spoint16(int16_t(x + dx), int16_t(y + dy));
+                if (x > x2 + 2 * by + pad) break;
             }
-            ++i;
+            if (count < 2) continue;
+            const spoint16 last = points[count - 1];
+            points[count] = spoint16(last.x, int16_t(dy + h - 1));
+            points[count + 1] = spoint16(points[0].x, int16_t(dy + h - 1));
+            const gfx::gradient_stop<color_type> fade[] = {{0.f, with_alpha(m_colors[k], 125)}, {1.f, with_alpha(m_colors[k], 0)}};
+            (void)gfx::draw::filled_polygon(to, gfx::const_spath16(size_t(count + 2), points), gfx::linear_gradient(spoint16(0, int16_t(dy)), spoint16(0, int16_t(dy + h - 1)), fade), gfx::fill_rule::non_zero, *m_cache, area);
+            (void)gfx::draw::polyline(to, gfx::const_spath16(size_t(count), points), m_colors[k], thickness(), gfx::line_cap::butt, gfx::line_join::bevel, 4, *m_cache, area);
         }
-        return false;
     }
-    void clear_data() {
-        for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
-            entry->buffer->clear();
+    void update_ring() {
+        if (!m_stale && m_drawn == m_total) return;
+        const int w = inner_width(), h = inner_height();
+        const srect16 all = rect(0, 0, w - 1, h - 1);
+        const int32_t origin = place(oldest(m_total)), was = place(oldest(m_drawn));
+        const int moved = int(origin - was);
+        // where the newest sample that's in it is now, less what the next one changes of it
+        const int x1 = m_stale || m_drawn < 2 || moved >= w ? 0 : int(place(m_drawn - 1) - origin) - int(thickness().raw >> 8) - 2;
+        if (x1 <= 0) {
+            m_turn = 0;
+            draw_columns(m_ring, 0, w - 1, 0, 0, all);
+        } else {
+            m_turn = (m_turn + moved) % w;
+            const int split = w - m_turn;  // the first column that's at the ring's other end
+            if (x1 < split) draw_columns(m_ring, x1, split - 1, m_turn, 0, all);
+            if (split < w) draw_columns(m_ring, x1 > split ? x1 : split, w - 1, m_turn - w, 0, all);
         }
-        m_backing_dirty = true;
+        m_drawn = m_total;
+        m_stale = false;
+    }
+    void paint_mono(SurfaceType& to, const srect16& clip) {
+        const pixel_type on = gfx::convert<pixel_type>(white());
+        const int w = this->dimensions().width, h = this->dimensions().height, in = inset(), iw = inner_width(), ih = inner_height();
+        (void)gfx::draw::fast_filled_rectangle(to, clip, gfx::convert<pixel_type>(black()));
+        (void)gfx::draw::fast_rectangle(to, rect(0, 0, w - 1, h - 1), on, clip);
+        for (int i = 1; i < 4; ++i)
+            for (int x = 4; x < w - 2; x += 8) (void)gfx::draw::fast_point(to, spoint16(int16_t(x), int16_t(h * i / 4)), on, clip);
+        for (int k = 0; k < k_lines; ++k) {
+            const uix::graph_line& line = m_lines[k];
+            const int n = int(line.size()), extra = k == 2 ? (h < 80 ? 1 : 2) : 0;
+            if (n < 2) continue;
+            int before = -1;
+            for (int x = 0; x < iw; ++x) {
+                const int at = x * k_steps * 16 / (iw - 1), i = at >> 4, part = at & 15;
+                if (i >= n || (part != 0 && i + 1 >= n)) break;
+                const int a = line[size_t(i)], b = part != 0 ? line[size_t(i + 1)] : a, y = in + (255 - (a * (16 - part) + b * part) / 16) * (ih - 1) / 255;
+                // up or down to it from the last one
+                const int y1 = before < 0 || before >= y ? y : before + 1, y2 = before <= y ? y : before - 1;
+                before = y;
+                // Solid, dotted, thick and dashed, as there are no colors to tell them apart by
+                if ((k == 1 && x % 4 >= 2) || (k == 3 && x % 9 >= 6)) continue;
+                const int bottom = y2 + extra < h - in ? y2 + extra : h - in - 1;
+                (void)gfx::draw::fast_filled_rectangle(to, rect(in + x, y1, in + x, bottom), on, clip);
+            }
+        }
+    }
+
+   protected:
+    void on_resize() override { release(); }
+    void on_paint(SurfaceType& to, const uix::paint_context& context) override {
+        const srect16& clip = context.clip;
+        const int w = this->dimensions().width, h = this->dimensions().height, in = inset(), iw = inner_width(), ih = inner_height();
+        if (iw < 8 || ih < 8) return;
+        if (m_mono) {
+            paint_mono(to, clip);
+            return;
+        }
+        // the card, where the inside doesn't cover it
+        const srect16 edges[] = {rect(0, 0, w - 1, in - 1), rect(0, h - in, w - 1, h - 1), rect(0, in, in - 1, h - 1 - in), rect(w - in, in, w - 1, h - 1 - in)};
+        for (const srect16& edge : edges)
+            if (edge.intersects(clip)) (void)gfx::draw::filled_rounded_rectangle(to, rect(0, 0, w - 1, h - 1), card_color(), h < 80 ? 4 : 8, *m_cache, edge.crop(clip));
+        if (reserve()) {
+            update_ring();
+            const int first = iw - m_turn;
+            (void)gfx::draw::copy(to, spoint16(int16_t(in), int16_t(in)), m_ring, gfx::rect16(uint16_t(m_turn), 0, uint16_t(iw - 1), uint16_t(ih - 1)), gfx::copy_mode::replace, clip);
+            if (m_turn > 0) (void)gfx::draw::copy(to, spoint16(int16_t(in + first), int16_t(in)), m_ring, gfx::rect16(0, 0, uint16_t(m_turn - 1), uint16_t(ih - 1)), gfx::copy_mode::replace, clip);
+        } else {
+            draw_columns(to, 0, iw - 1, in, in, clip);
+        }
+        // a dot on the newest samples
+        if (m_total < 1) return;
+        const int x = in + int(place(m_total - 1) - place(oldest(m_total))), radius = h < 80 ? 2 : h < 160 ? 3 : 5;
+        for (int k = 0; k < k_lines; ++k) {
+            const spoint16 at(int16_t(x), int16_t(in + ((255 - m_lines[k].back()) * (ih - 1) + 127) / 255));
+            (void)gfx::draw::filled_ellipse(to, srect16(at, int16_t(radius)), mix(m_colors[k], white(), 90), *m_cache, clip);
+        }
+    }
+
+   public:
+    // lines: four of them, of k_samples
+    plot(uix::graph_line* lines, gfx::draw_cache& cache, gfx::allocator& alloc) : m_lines(lines), m_cache(&cache), m_alloc(&alloc), m_memory(nullptr), m_memory_size(0), m_ring(), m_turn(0), m_total(0), m_drawn(0), m_stale(true), m_failed(false), m_mono(false) { this->touchable(false); }
+    ~plot() override { release(); }
+    // (it has round corners)
+    bool opaque() const override { return m_mono; }
+    void color(int line, color_type value) {
+        if (value == m_colors[line]) return;
+        m_colors[line] = value;
+        m_stale = true;
+        if (!m_mono) this->invalidate();
+    }
+    void monochrome(bool value) {
+        if (value == m_mono) return;
+        m_mono = value;
+        release();
         this->invalidate();
     }
-    const buffer_type* buffer(size_t index) const {
-        size_t i = 0;
-        for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
-            if (i == index) {
-                return entry->buffer;
-            }
-            ++i;
+    void add(const int16_t (&values)[k_lines]) {
+        for (int i = 0; i < k_lines; ++i) m_lines[i].push_back(values[i]);
+        ++m_total;
+        // so that it never overflows. It's a whole number of widths, so nothing moves
+        if (m_total >= 2000000) {
+            m_total -= 1000 * k_steps;
+            m_drawn -= 1000 * k_steps;
         }
-        return nullptr;
-    }
-    gfx::mask_draw_cache* draw_cache() {
-        return m_draw_cache;
-    }
-    void draw_cache(gfx::mask_draw_cache* value) {
-        m_draw_cache = value;
-    }
-    gfx::spoint16* point_buffer() {
-        return m_point_buffer;
-    }
-    void point_buffer(gfx::spoint16* value) {
-        m_point_buffer = value;
-    }
-
-   private:  // draw helpers
-    int16_t line_width() const {
-        return (this->dimensions().height + 29) / 30;
-    }
-    // round-to-nearest of span*k/10 (span, k >= 0)
-    static int grid_offset(int span, int k) {
-        return (span * k + 5) / 10;
-    }
-    // floor of j*(aw-1)/(cap-1): x offset from ax1 (non-negative)
-    static int sample_x_floor(int j, int aw, int cap) {
-        if (cap <= 1) return 0;
-        return (j * (aw - 1)) / (cap - 1);
-    }
-    // ceil of j*(aw-1)/(cap-1)
-    static int sample_x_ceil(int j, int aw, int cap) {
-        if (cap <= 1) return 0;
-        return (j * (aw - 1) + (cap - 2)) / (cap - 1);
-    }
-    // floor of (255-v)*(ah-1)/255: y offset from ay1 (non-negative)
-    static int value_y_floor(uint8_t v, int ah) {
-        return ((255 - (int)v) * (ah - 1)) / 255;
-    }
-    // ceil of (255-v)*(ah-1)/255
-    static int value_y_ceil(uint8_t v, int ah) {
-        return ((255 - (int)v) * (ah - 1) + 254) / 255;
-    }
-    // round-to-nearest of (255-v)*(ah-1)/255
-    static int value_y_round(uint8_t v, int ah) {
-        return ((255 - (int)v) * (ah - 1) + 127) / 255;
-    }
-    template <typename Destination>
-    void render_line_smooth(Destination& destination, data_line* entry,
-                            int ax1, int ay1, int ax2, int /*ay2*/,
-                            int aw, int ah, int cap,
-                            size_t j_start, const gfx::srect16& clip, int dx = 0) {
-        const size_t n = entry->buffer->size();
-        if (n < 2 || j_start >= n) return;
-
-        const int bx2 = (int)destination.bounds().x2;
-        const int by2 = (int)destination.bounds().y2;
-        const bool origin = (j_start == 0);
-
-        uint8_t pv = *entry->buffer->peek(j_start);
-        int mx0 = ax1 + (origin ? sample_x_floor((int)j_start, aw, cap)
-                                : sample_x_ceil((int)j_start, aw, cap));
-        if (mx0 < ax1) mx0 = ax1;
-        if (mx0 > ax2) mx0 = ax2;
-        int my0 = ay1 + (origin ? value_y_floor(pv, ah) : value_y_ceil(pv, ah));
-        m_point_buffer[0] = gfx::spoint16(gfx::math::clamp(mx0, 0, bx2),
-                                          gfx::math::clamp(my0, 0, by2));
-        size_t k = 1;
-
-        for (size_t j = j_start + 1; j < n; ++j) {
-            uint8_t cv = *entry->buffer->peek(j);
-            int mx1 = ax1 + sample_x_ceil((int)j, aw, cap);
-            if (mx1 > ax2) mx1 = ax2;
-            int my1 = ay1 + value_y_ceil(cv, ah);
-            const gfx::spoint16 p(gfx::math::clamp(mx1, 0, bx2),
-                                  gfx::math::clamp(my1, 0, by2));
-            if (p.x == m_point_buffer[k - 1].x && p.y == m_point_buffer[k - 1].y) continue;
-            if (k >= 2 && m_point_buffer[k - 1].y == p.y && m_point_buffer[k - 2].y == p.y) {
-                m_point_buffer[k - 1] = p;
-            } else {
-                m_point_buffer[k++] = p;
-            }
-        }
-        if (k < 2) return;
-        if (dx != 0) {
-            // into the ring's physical columns (the clip is already physical)
-            for (size_t i = 0; i < k; ++i) m_point_buffer[i].x = (int16_t)(m_point_buffer[i].x + dx);
-        }
-        gfx::spath16 path(k, m_point_buffer);
-        gfx::draw::aa_polyline(destination, path, entry->color.opacity8(192),
-                               (int16_t)line_width(),
-                               gfx::line_cap::butt, gfx::line_join::bevel,
-                               4, m_draw_cache, &clip);
-    }
-    // The backing's background: opaque black, the screen's background. (Not
-    // bitmap::clear(): for a pixel format with alpha that's transparent, and
-    // the backing is meant to be copied as is.)
-    void backing_clear(const gfx::rect16& r) {
-        m_lines_bmp.fill(r, gfx::color<typename lines_bitmap_type::pixel_type>::black);
-    }
-    // Clears logical columns [lx1, lx2] (full height) of the ring.
-    void clear_ring_cols(int lx1, int lx2) {
-        const int W = (int)m_lines_bmp.dimensions().width;
-        const uint16_t y2 = m_lines_bmp.bounds().y2;
-        const int p1 = (lx1 + m_ring_x) % W;
-        const int p2 = (lx2 + m_ring_x) % W;
-        if (p1 <= p2) {
-            backing_clear(gfx::rect16((uint16_t)p1, (uint16_t)0, (uint16_t)p2, y2));
-        } else {  // wraps past the physical right edge
-            backing_clear(gfx::rect16((uint16_t)p1, (uint16_t)0, (uint16_t)(W - 1), y2));
-            backing_clear(gfx::rect16((uint16_t)0, (uint16_t)0, (uint16_t)p2, y2));
-        }
-    }
-    // Draws each line's samples from js onward, clipped to logical columns
-    // [lx1, lx2], into the ring. A range that wraps is drawn as two pieces,
-    // each with its own offset from logical to physical columns.
-    void render_ring_cols(int lx1, int lx2, int ax1, int ay1, int ax2, int ay2, int aw, int ah, int cap, int S, int pad) {
-        const int W = (int)m_lines_bmp.dimensions().width;
-        const int16_t by2 = m_lines_bmp.bounds().y2;
-        const int split = W - m_ring_x;  // first logical column that wraps to physical 0
-        struct piece { int l1, l2, dx; } pieces[2];
-        int np = 0;
-        if (lx2 < split) {
-            pieces[np++] = {lx1, lx2, m_ring_x};
-        } else if (lx1 >= split) {
-            pieces[np++] = {lx1, lx2, m_ring_x - W};
-        } else {
-            pieces[np++] = {lx1, split - 1, m_ring_x};
-            pieces[np++] = {split, lx2, m_ring_x - W};
-        }
-        for (int i = 0; i < np; ++i) {
-            const piece& pc = pieces[i];
-            const gfx::srect16 sclip((int16_t)(pc.l1 + pc.dx), (int16_t)0, (int16_t)(pc.l2 + pc.dx), by2);
-            for (data_line* e = m_first; e != nullptr; e = e->next) {
-                const size_t n = e->buffer->size();
-                if (n < 2) continue;
-                // include pad + a little context so the entering join is real
-                int js = (pc.l1 - pad - 2 * S - ax1) / S;
-                if (js < 1) js = 1;
-                if ((size_t)js > n - 1) continue;
-                render_line_smooth(m_lines_bmp, e, ax1, ay1, ax2, ay2,
-                                   aw, ah, cap, (size_t)js, sclip, pc.dx);
-            }
-        }
-    }
-    void update_backing(int ax1, int ay1, int ax2, int ay2, int aw, int ah) {
-        // Already current? (steady state between samples, or extra repaints.)
-        if (!m_backing_dirty && m_new_samples == 0) return;
-
-        const int cap = (int)buffer_type::capacity;
-        const bool smooth = (m_point_buffer != nullptr);
-        const bool full_buffer = (m_first != nullptr &&
-                                  m_first->buffer->size() == (size_t)cap);
-        const bool integer_step = (cap > 1) && (((aw - 1) % (cap - 1)) == 0);
-        const int S = (cap > 1) ? (aw - 1) / (cap - 1) : 0;
-        const int pad = line_width() / 2 + 1;
-
-        if (smooth && !m_backing_dirty && m_new_samples > 0 &&
-            full_buffer && integer_step && S >= 1) {
-            const int N = m_new_samples;
-            const int strip_w = N * S + pad;
-            if (strip_w < aw) {
-                // --- incremental: rotate the ring, clear and redraw the tail strip ---
-                const int W = (int)m_lines_bmp.dimensions().width;
-                m_ring_x = (m_ring_x + N * S) % W;
-
-                int strip_left = ax2 - strip_w;  // = ax2 - (N*S + pad)
-                if (strip_left < ax1) strip_left = ax1;
-                const int strip_right = (int)m_lines_bmp.bounds().x2;
-
-                clear_ring_cols(strip_left, strip_right);
-                render_ring_cols(strip_left, strip_right, ax1, ay1, ax2, ay2, aw, ah, cap, S, pad);
-                m_new_samples = 0;
-                return;
-            }
-            // strip too wide (paints stalled badly) -> fall through to full rebuild
-        }
-
-        // --- full rebuild: fill phase, blocky mode, non-integer width,
-        //     dirty geometry, or catch-up too large ---
-        m_ring_x = 0;
-        backing_clear(m_lines_bmp.bounds());
-        draw(m_lines_bmp, gfx::srect16((int16_t)0, (int16_t)0,
-                                       m_lines_bmp.bounds().x2, m_lines_bmp.bounds().y2));
-        m_new_samples = 0;
-        m_backing_dirty = false;
-    }
-    template <typename Destination>
-    void draw(Destination& destination, const gfx::srect16& clip) {
-        gfx::srect16 b = (gfx::srect16)destination.bounds();
-        const gfx::srect16 area(b.x1 + 1, b.y1 + 1, b.x2 - 1, b.y2 - 1);
-        const int ax1 = area.x1, ay1 = area.y1, ax2 = area.x2, ay2 = area.y2;
-        const int aw = ax2 - ax1 + 1;
-        const int ah = ay2 - ay1 + 1;
-        const int cap = (int)buffer_type::capacity;
-
-        for (data_line* entry = m_first; entry != nullptr; entry = entry->next) {
-            const size_t n = entry->buffer->size();
-            if (!n) continue;
-
-            if (m_point_buffer == nullptr) {
-                if (n == 1) {
-                    int yi = ay1 + value_y_round(*entry->buffer->peek(0), ah);
-                    gfx::draw::filled_rectangle(destination,
-                                                gfx::srect16(ax1, yi, ax1, yi), entry->color, &clip);
-                    continue;
-                }
-                for (size_t j = 1; j < n; ++j) {
-                    uint8_t pv = *entry->buffer->peek(j - 1);
-                    uint8_t cv = *entry->buffer->peek(j);
-                    int mx0 = ax1 + sample_x_floor((int)(j - 1), aw, cap);
-                    if (mx0 < ax1) mx0 = ax1;
-                    int my0 = ay1 + value_y_floor(pv, ah);
-                    int mx1 = ax1 + sample_x_ceil((int)j, aw, cap);
-                    if (mx1 > ax2) mx1 = ax2;
-                    int my1 = ay1 + value_y_ceil(cv, ah);
-                    gfx::draw::filled_rectangle(destination,
-                                                gfx::srect16(mx0, my0, mx1, my1), entry->color, &clip);
-                    int ox0 = mx0 + 1;
-                    if (ox0 > ax2) ox0 = ax2;
-                    int oy0 = my0 + 1;
-                    if (oy0 > ay2) oy0 = ay2;
-                    int ox1 = mx1 + 1;
-                    if (ox1 > ax2) ox1 = ax2;
-                    int oy1 = my1 + 1;
-                    if (oy1 > ay2) oy1 = ay2;
-                    gfx::draw::filled_rectangle(destination,
-                                                gfx::srect16(ox0, oy0, ox1, oy1), entry->color, &clip);
-                }
-            } else {
-                render_line_smooth(destination, entry, ax1, ay1, ax2, ay2,
-                                   aw, ah, cap, /*j_start=*/0, clip);
-            }
-        }
-    }
-    static bool fast_path_ok(int aw, int cap) {
-        return cap > 1 && aw > 1 && ((aw - 1) % (cap - 1) == 0) && ((aw - 1) / (cap - 1) >= 1);
-    }
-    
-   protected:
-    void on_after_resize() override {
-        if (m_lines_bmp.begin()) {
-            m_deallocator(m_lines_bmp.begin());
-            m_lines_bmp = lines_bitmap_type();
-        }
-        const int aw = (int)this->dimensions().width - 2;  // inset both sides
-        const int cap = (int)buffer_type::capacity;
-        if (fast_path_ok(aw, cap)) {
-            m_lines_bmp = gfx::create_bitmap<typename lines_bitmap_type::pixel_type>((gfx::size16)this->dimensions(),m_allocator);
-            if (m_lines_bmp.begin()) backing_clear(m_lines_bmp.bounds());
-        }
-        // else: leave m_lines_bmp null -> on_paint takes the direct-draw path
-        m_ring_x = 0;
-        m_backing_dirty = true;
-    }
-    // Grid pixels are drawn only where the background shows, so the grid
-    // stays under the lines. Runs along one row or column, within the clip.
-    static void grid_run(control_surface_type& d, int x1, int y1, int x2, int y2,
-                         typename control_surface_type::pixel_type grid,
-                         typename control_surface_type::pixel_type bg) {
-        using px_t = typename control_surface_type::pixel_type;
-        constexpr const size_t bpp = px_t::bit_depth / 8;
-        if (px_t::bit_depth % 8 == 0 &&
-            d.span(gfx::point16((uint16_t)x1, (uint16_t)y1)).data != nullptr) {
-            // straight through the surface's memory, comparing stored bytes
-            uint8_t gb[bpp ? bpp : 1], bb[bpp ? bpp : 1];
-            gfx::bitmap<px_t> tg(gfx::size16(1, 1), gb), tb(gfx::size16(1, 1), bb);
-            tg.point(gfx::point16(0, 0), grid);
-            tb.point(gfx::point16(0, 0), bg);
-            for (int y = y1; y <= y2; ++y) {
-                int x = x1;
-                while (x <= x2) {
-                    gfx::gfx_span sp = d.span(gfx::point16((uint16_t)x, (uint16_t)y));
-                    size_t n = sp.data != nullptr ? sp.length / bpp : 0;
-                    if (n == 0) break;
-                    if (n > (size_t)(x2 - x + 1)) n = (size_t)(x2 - x + 1);
-                    uint8_t* p = sp.data;
-                    for (size_t i = 0; i < n; ++i, p += bpp) {
-                        if (0 == memcmp(p, bb, bpp)) memcpy(p, gb, bpp);
-                    }
-                    x += (int)n;
-                }
-            }
-            return;
-        }
-        px_t cur;
-        for (int y = y1; y <= y2; ++y) {
-            for (int x = x1; x <= x2; ++x) {
-                const gfx::point16 pt((uint16_t)x, (uint16_t)y);
-                d.point(pt, &cur);
-                if (cur == bg) d.point(pt, grid);
-            }
-        }
-    }
-    // With its backing, a paint copies the backing over the whole control and
-    // draws the border, so every pixel is written and the screen needn't
-    // fill the background first. (The fallback without a backing draws only
-    // the grid and lines, so it needs the fill.)
-    bool opaque() const override {
-        return m_lines_bmp.begin() != nullptr;
-    }
-    void on_paint(control_surface_type& destination, const gfx::srect16& clip) override {
-        gfx::srect16 b = (gfx::srect16)destination.bounds();
-        auto px = gfx::color<typename control_surface_type::pixel_type>::gray;
-
-        const gfx::srect16 area(b.x1 + 1, b.y1 + 1, b.x2 - 1, b.y2 - 1);
-        const int ax1 = area.x1, ay1 = area.y1, ax2 = area.x2, ay2 = area.y2;
-        const int aw = ax2 - ax1 + 1;
-        const int ah = ay2 - ay1 + 1;
-        if (aw <= 0 || ah <= 0) {
-            gfx::draw::rectangle(destination, b, px);
-            return;
-        }
-
-        if (m_lines_bmp.begin() != nullptr) {
-            update_backing(ax1, ay1, ax2, ay2, aw, ah);  // once per frame
-            // the ring, unrolled: physical [m_ring_x, W) then [0, m_ring_x)
-            const int W = (int)m_lines_bmp.dimensions().width;
-            const int16_t H2 = (int16_t)m_lines_bmp.bounds().y2;
-            const int first = W - m_ring_x;
-            gfx::draw::bitmap(destination, gfx::srect16(0, 0, (int16_t)(first - 1), H2),
-                              m_lines_bmp, gfx::rect16((uint16_t)m_ring_x, 0, (uint16_t)(W - 1), (uint16_t)H2),
-                              gfx::bitmap_resize::crop, nullptr, &clip);
-            if (m_ring_x > 0) {
-                gfx::draw::bitmap(destination, gfx::srect16((int16_t)first, 0, (int16_t)(W - 1), H2),
-                                  m_lines_bmp, gfx::rect16(0, 0, (uint16_t)(m_ring_x - 1), (uint16_t)H2),
-                                  gfx::bitmap_resize::crop, nullptr, &clip);
-            }
-            gfx::draw::rectangle(destination, b, px, &clip);
-            // the backing is drawn over opaque black (backing_clear), the screen's background
-            const auto bg = gfx::color<typename control_surface_type::pixel_type>::black;
-            const int cx1 = clip.x1 > ax1 ? clip.x1 : ax1, cx2 = clip.x2 < ax2 ? clip.x2 : ax2;
-            const int cy1 = clip.y1 > ay1 ? clip.y1 : ay1, cy2 = clip.y2 < ay2 ? clip.y2 : ay2;
-            if (cx1 <= cx2 && cy1 <= cy2) {
-                for (int k = 0; k <= 10; ++k) {
-                    const int x = ax1 + grid_offset(aw - 1, k);
-                    if (x >= cx1 && x <= cx2) grid_run(destination, x, cy1, x, cy2, px, bg);
-                }
-                for (int k = 0; k <= 10; ++k) {
-                    const int y = ay1 + grid_offset(ah - 1, k);
-                    if (y >= cy1 && y <= cy2) grid_run(destination, cx1, y, cx2, y, px, bg);
-                }
-            }
-            return;
-        }
-        // memory fallback: grid, then the lines straight onto the screen
-        gfx::draw::rectangle(destination, b, px);
-        for (int k = 0; k <= 10; ++k) {
-            int x = ax1 + grid_offset(aw - 1, k);
-            gfx::draw::line(destination, gfx::srect16(x, ay1, x, ay2), px);
-        }
-        for (int k = 0; k <= 10; ++k) {
-            int y = ay1 + grid_offset(ah - 1, k);
-            gfx::draw::line(destination, gfx::srect16(ax1, y, ax2, y), px);
-        }
-        draw(destination, clip);
-    }
-};
-
-template <typename ControlSurfaceType>
-class bar : public uix::control<ControlSurfaceType> {
-    using base_type = uix::control<ControlSurfaceType>;
-    using uix_color_t = gfx::color<uix::uix_pixel>;
-
-   public:
-    using type = bar;
-    using control_surface_type = ControlSurfaceType;
-
-   private:
-    uix::uix_pixel m_color;
-    uix::uix_pixel m_back_color;
-    bool m_is_gradient;
-    float m_value;
-    const data::circular_buffer<uint8_t, 101>* m_buffer;
-    bool m_dark_mode;
-    gfx::mask_draw_cache* m_draw_cache;
-    gfx::spoint16* m_point_buffer;
-
-   public:
-    bar() : base_type(), m_is_gradient(false), m_value(0), m_buffer(nullptr), m_dark_mode(true), m_draw_cache(nullptr), m_point_buffer(nullptr) {
-        static constexpr const gfx::rgb_pixel<24> px(0, 255, 0);
-        static constexpr const gfx::rgb_pixel<24> black(0, 0, 0);
-        convert(px, &m_color);
-        uix::uix_pixel px2;
-        convert(black, &px2);
-        m_back_color = m_color.blend(px2, .125f);
-    }
-
-    virtual ~bar() {
-    }
-    float value() const {
-        return m_value;
-    }
-    void value(float value) {
-        value = gfx::math::clamp(0.f, value, 1.f);
-        if (value != m_value) {
-            m_value = value;
-            this->invalidate();
-        }
-    }
-
-    void clear() {
-        if (m_buffer != nullptr) {
-            this->invalidate();
-        }
-    }
-
-    bool is_gradient() const {
-        return m_is_gradient;
-    }
-    void is_gradient(bool value) {
-        if (value != m_is_gradient) {
-            m_is_gradient = value;
-            this->invalidate();
-        }
-    }
-    bool is_dark_mode() const {
-        return m_dark_mode;
-    }
-    void is_dark_mode(bool value) {
-        if (m_dark_mode != value) {
-            m_dark_mode = value;
-            this->invalidate();
-        }
-    }
-    const data::circular_buffer<uint8_t, 101>* graph_buffer() const {
-        return m_buffer;
-    }
-    void graph_buffer(const data::circular_buffer<uint8_t, 101>* value) {
-        if (m_buffer != value) {
-            m_buffer = value;
-            this->invalidate();
-        }
-    }
-    uix::uix_pixel color() const {
-        return m_color;
-    }
-    void color(uix::uix_pixel value) {
-        if (value != m_color) {
-            m_color = value;
-            this->invalidate();
-        }
-    }
-    uix::uix_pixel back_color() const {
-        return m_back_color;
-    }
-    void back_color(uix::uix_pixel value) {
-        if (m_back_color != value) {
-            m_back_color = value;
-            this->invalidate();
-        }
-    }
-    gfx::mask_draw_cache* draw_cache() {
-        return m_draw_cache;
-    }
-    void draw_cache(gfx::mask_draw_cache* value) {
-        m_draw_cache = value;
-    }
-    gfx::spoint16* point_buffer() {
-        return m_point_buffer;
-    }
-    void point_buffer(gfx::spoint16* value) {
-        m_point_buffer = value;
-    }
-
-   private:  // draw helpers
-    // round-to-nearest of j*(w-1)/(cap-1) - the x for sample j
-    static int spark_x(int j, int w, int cap) {
-        if (cap <= 1 || w <= 1) return 0;
-        return (j * (w - 1) + (cap - 1) / 2) / (cap - 1);
-    }
-    // round-to-nearest of (255-v)*y_end/255 - the y for value v
-    static int spark_y(uint8_t v, int y_end) {
-        return ((255 - (int)v) * y_end + 127) / 255;
-    }
-    // Renders the sparkline as an antialiased polyline, clipped to the
-    // horizontal window [x_from,x_to]. Where the window boundary cuts a
-    // segment, an interpolated vertex is manufactured on the boundary so
-    // that two adjacent windows share an identical endpoint and meet
-    // without a visible gap. Uses the same point reduction as the graph.
-    void render_spark(control_surface_type& destination, int x_from, int x_to, int y_end, uix::uix_pixel color, float thickness) {
-        if (m_buffer == nullptr || m_point_buffer == nullptr) return;
-        if (x_to <= x_from) return;
-        using buffer_t = data::circular_buffer<uint8_t, 101>;
-        const int cap = (int)buffer_t::capacity;
-        const int w = (int)destination.dimensions().width;
-        const int bx2 = (int)destination.bounds().x2;
-        const int by2 = (int)destination.bounds().y2;
-        const size_t n = m_buffer->size();
-        if (n < 2) return;
-        // the shared point buffer is sized to the data capacity
-        const size_t max_points = (size_t)cap;
-        size_t k = 0;  // number of points kept
-        auto emit = [&](int ex, int ey) {
-            const gfx::spoint16 p(gfx::math::clamp(ex, 0, bx2),
-                                  gfx::math::clamp(ey, 0, by2));
-            // exact duplicate (can happen when w < cap): drop it
-            if (k > 0 && p.x == m_point_buffer[k - 1].x && p.y == m_point_buffer[k - 1].y) return;
-            // interior of a horizontal run: extend the run rather than adding a vertex
-            if (k >= 2 && m_point_buffer[k - 1].y == p.y && m_point_buffer[k - 2].y == p.y) {
-                m_point_buffer[k - 1] = p;
-                return;
-            }
-            if (k >= max_points) return;
-            m_point_buffer[k++] = p;
-        };
-        int lx = 0, ly = 0;
-        for (size_t j = 0; j < n; ++j) {
-            const int x = spark_x((int)j, w, cap);
-            const int y = spark_y(*m_buffer->peek(j), y_end);
-            if (j > 0 && x > lx) {
-                // segment enters the window: manufacture the left endpoint
-                if (lx < x_from && x >= x_from) {
-                    emit(x_from, ly + ((y - ly) * (x_from - lx)) / (x - lx));
-                }
-                // segment leaves the window: manufacture the right endpoint
-                if (lx <= x_to && x > x_to) {
-                    emit(x_to, ly + ((y - ly) * (x_to - lx)) / (x - lx));
-                }
-            }
-            if (x >= x_from && x <= x_to) {
-                emit(x, y);
-            }
-            lx = x;
-            ly = y;
-        }
-        if (k < 2) return;
-        gfx::spath16 path(k, m_point_buffer);
-        // butt caps so the two halves abut at the split instead of
-        // overshooting it and bleeding the wrong color past the bar edge
-        gfx::draw::aa_polyline(destination, path, color, thickness,
-                               gfx::line_cap::butt, gfx::line_join::round,
-                               4, m_draw_cache);
-    }
-
-    // px (with its alpha) composited over bg, in the surface's format
-    static typename control_surface_type::pixel_type segment_color(gfx::hsva_pixel<32> px, typename control_surface_type::pixel_type bg) {
-        const uint8_t a = (uint8_t)px.template channel<gfx::channel_name::A>();
-        px.template channel<gfx::channel_name::A>(255);
-        typename control_surface_type::pixel_type fg;
-        convert(px, &fg);
-        if (a == 255) return fg;
-        return fg.blend(bg, a / 255.f);
-    }
-
-   protected:
-    virtual void on_paint(control_surface_type& destination, const gfx::srect16& /*clip*/) {
-        typename control_surface_type::pixel_type scr_bg;
-        destination.point({0, 0}, &scr_bg);
-        uint16_t x_end = roundf(m_value * destination.dimensions().width - 1);
-        uint16_t y_end = destination.dimensions().height - 1;
-        if (m_is_gradient) {
-            y_end = destination.dimensions().height * .6666;
-            // two reference points for the ends of the graph
-            gfx::hsva_pixel<32> px = gfx::color<gfx::hsva_pixel<32>>::red;
-            gfx::hsva_pixel<32> px2 = gfx::color<gfx::hsva_pixel<32>>::green;
-            auto h1 = px.channel<gfx::channel_name::H>();
-            auto h2 = px2.channel<gfx::channel_name::H>();
-            h2 -= 24;
-            // the actual range we're drawing
-            auto range = abs(h2 - h1) + 1;
-            // the width of each gradient segment
-            int w = (int)ceilf(destination.dimensions().width /
-                               (float)range) +
-                    1;
-            // the step of each segment - default 1
-            int s = 1;
-            // if the gradient is larger than the control
-            if (destination.dimensions().width < range) {
-                // change the segment to width 1
-                w = 1;
-                // and make its step larger
-                s = range / (float)destination.dimensions().width;
-            }
-            int x = 0;
-            // c is the current color offset
-            // it increases by s (step)
-            int c = 0;
-            // for each color in the range
-            for (auto j = 0; j < range; ++j) {
-                // adjust the H value (inverted and offset)
-                px.channel<gfx::channel_name::H>(range - c - 1 + h1);
-                // if we're drawing the filled part
-                // it's fully opaque
-                // otherwise it's semi-transparent
-                int sw = w;
-                int diff = 0;
-                if (m_value == 0 || x > x_end) {
-                    px.channel<gfx::channel_name::A>(95);
-                    if ((x - w) <= x_end) {
-                        sw = x_end - x + 1;
-                        diff = w - sw;
-                    }
-                } else {
-                    px.channel<gfx::channel_name::A>(255);
-                }
-                // create the rect for our segment
-                gfx::srect16 r(x, y_end + 1, x + sw, destination.dimensions().height - 1);
-                // the segment's color over the background, worked out once:
-                // one opaque fill instead of a fill plus a per-pixel blend
-                const typename control_surface_type::pixel_type seg = segment_color(px, scr_bg);
-                gfx::draw::filled_rectangle(destination, r, seg);
-                if (diff > 0) {
-                    r = gfx::srect16(x + sw, y_end + 1, x + w, destination.dimensions().height - 1);
-                    gfx::draw::filled_rectangle(destination, r, seg);
-                }
-                // increment
-                x += w;
-                c += s;
-            }
-        }
-        if (m_value > 0) {
-            // bar rectangles
-            gfx::draw::filled_rectangle(destination, gfx::srect16(0, 0, x_end, y_end), m_color);
-            gfx::draw::filled_rectangle(destination, gfx::srect16(x_end + 1, 0, destination.dimensions().width - 1, y_end), m_back_color);
-        } else {
-            gfx::draw::filled_rectangle(destination, gfx::srect16(0, 0, destination.dimensions().width - 1, y_end), m_back_color);
-        }
-        if (m_buffer != nullptr) {
-            if (m_point_buffer == nullptr) {
-                if (m_buffer->size() > 0) {
-                    float x_step = (destination.dimensions().width - 1) / (float)(data::circular_buffer<uint8_t, 101>::capacity - 1);
-                    float x = x_step;
-                    uint8_t initial = 255 - *m_buffer->peek(0);
-                    gfx::point16 opt(0, initial * (y_end) / 255);
-                    size_t i = 1;
-                    auto px = (m_value == 0) ? m_color : m_dark_mode ? uix_color_t::black
-                                                                     : uix_color_t::white;
-                    while (i < m_buffer->size()) {
-                        uint8_t v = 255 - *m_buffer->peek(i);
-                        gfx::point16 pt(x, v * (y_end) / 255);
-                        gfx::draw::filled_rectangle(destination, gfx::rect16(opt, pt), px);
-                        if (x > x_end) {
-                            px = m_color;
-                        }
-                        opt = pt;
-                        x += x_step;
-                        ++i;
-                    }
-                }
-            } else {
-                // smooth lines
-                if (m_buffer->size() > 1) {
-                    const int w = (int)destination.dimensions().width;
-                    // half as thick as the graph lines, scaled the same way,
-                    // but never thinner than a pixel
-                    float thickness = destination.dimensions().height / 20.0f;
-                    if (thickness < 1.0f) thickness = 1.0f;
-                    // where the filled part of the bar ends. -1 means there
-                    // isn't one, so the whole line is drawn in the bar color.
-                    // (computed signed - x_end is unsigned and wraps at 0)
-                    int split = (m_value > 0.f) ? (int)lroundf(m_value * w) - 1 : -1;
-                    if (split > w - 1) split = w - 1;
-                    const uix::uix_pixel over_px = m_dark_mode ? uix_color_t::black : uix_color_t::white;
-                    // over the filled part: inverse of the bar color
-                    if (split > 0) {
-                        render_spark(destination, 0, split, (int)y_end, over_px, thickness);
-                    }
-                    // past it: the bar color, starting on the shared vertex
-                    if (split < w - 1) {
-                        render_spark(destination, split < 0 ? 0 : split, w - 1, (int)y_end, m_color, thickness);
-                    }
-                }
-            }
-        }
-    }
-};
-
-template <typename BitmapType, uint8_t HorizontalAlignment = 1, uint8_t VerticalAlignment = 1>
-class espmon {
-    using pixel_t = typename BitmapType::pixel_type;
-    using palette_t = typename BitmapType::palette_type;
-    using screen_t = uix::screen_ex<BitmapType, HorizontalAlignment, VerticalAlignment>;
-    using control_surface_t = typename screen_t::control_surface_type;
-    using color_t = gfx::color<typename BitmapType::pixel_type>;
-    using uix_color_t = gfx::color<uix::uix_pixel>;
-    using vcolor_t = gfx::color<gfx::vector_pixel>;
-    using bar_t = bar<typename screen_t::control_surface_type>;
-    using vert_label_t = vvert_label<typename screen_t::control_surface_type>;
-    using label_t = value_label<typename screen_t::control_surface_type>;
-    using vlabel_t = uix::vlabel<typename screen_t::control_surface_type>;
-    using graph_t = graph<typename screen_t::control_surface_type>;
-    using graph_buffer_t = typename graph_t::buffer_type;
-    typedef void* (*allocator_type)(size_t);
-    typedef void  (*deallocator_type)(void*);
-    static constexpr const size_t hit_boxes_size = ((size_t)espmon_hit::graph) + 1;
-    gfx::srect16 m_hit_boxes[hit_boxes_size];
-    uix::display m_display;
-    gfx::const_buffer_stream m_font;
-    bool m_has_graph;
-    bool m_is_monochrome;
-    bool m_is_screen_populated;
-    bool m_is_connected;
-    // Set when the next CMD_SCREEN must be applied as a brand new screen
-    // (after a clear, a reconnect or a layout change). Otherwise a CMD_SCREEN
-    // for the current index is an in-place update: only what changed repaints.
-    bool m_screen_needs_full;
-    gfx::size16 m_display_size;
-    screen_t m_screen;
-    screen_t m_disconnected_screen;
-    typedef struct {
-        char value_buffer[16];
-        float old_value;
-        bool has_value;  // a data packet has been shown since the last clear
-        char suffix_buffer[12];
-        bar_t bar;
-        size_t index;
-        label_t label;
-        vert_label_t vsuffix;
-    } value_entry_t;
-    typedef struct {
-        char text[12];
-        vert_label_t label;
-        value_entry_t value1;
-        value_entry_t value2;
-    } screen_entry_t;
-    screen_entry_t m_top;
-    screen_entry_t m_bottom;
-    vlabel_t m_disconnected_label;
-    int8_t m_screen_index = -1;
-    graph_buffer_t m_buffers[4];
-    gfx::spoint16 m_points[graph_buffer_t::capacity];
-    gfx::mask_draw_cache m_draw_cache;
-    graph_t m_graph;
-    allocator_type m_allocator;
-    deallocator_type m_deallocator;
-    void refresh_display(bool full = true) {
-        while (m_display.dirty()) {
-            m_display.update();
-            if (!full) {
-                break;
-            }
-        }
-    }
-    void init_disconnected_screen() {
-        m_disconnected_label.bounds(gfx::srect16(0, 0, m_disconnected_screen.dimensions().width / 2, m_disconnected_screen.dimensions().width / 8).center(m_disconnected_screen.bounds()));
-        uix::uix_pixel bg = uix_color_t::black;
-        m_disconnected_label.font(monoxbold);
-        m_disconnected_label.color(uix_color_t::white);
-        m_disconnected_label.background_color(bg);
-        m_disconnected_label.text("[ disconnected ]");
-        m_disconnected_label.text_justify(uix::uix_justify::center);
-        m_disconnected_screen.register_control(m_disconnected_label);
-    }
-    void init_screen() {
-        m_screen_needs_full = true;
-        m_top.value1.old_value = -1;
-        m_top.value1.has_value = false;
-        m_top.value1.suffix_buffer[0] = '\0';
-        m_top.value2.old_value = -1;
-        m_top.value2.has_value = false;
-        m_top.value2.suffix_buffer[0] = '\0';
-        m_bottom.value1.old_value = -1;
-        m_bottom.value1.has_value = false;
-        m_bottom.value1.suffix_buffer[0] = '\0';
-        m_bottom.value2.old_value = -1;
-        m_bottom.value2.has_value = false;
-        m_bottom.value2.suffix_buffer[0] = '\0';
-        m_top.text[0] = '\0';
-        m_bottom.text[0] = '\0';
-        m_screen.unregister_controls();
-        int section_height_divisor = m_has_graph ? 4 : 2;
-        m_screen.background_color(color_t::black);
-        if (m_has_graph) {
-            uix::srect16 b = m_screen.bounds();
-            const auto S = (b.x2 - 2) / 100;  // integer floor
-            if (S >= 1) {
-                const auto W_fast = 100 * S + 3;  // nearest conforming width <= W_avail
-                if(W_fast-b.width()<=(m_screen.dimensions().width/4)) {
-                    const auto X1_fast = (m_screen.dimensions().width - W_fast)/2;
-                    b.x1 = X1_fast;
-                    b.x2 = W_fast-1+X1_fast;
-                }
-            }
-            b.y1 = m_screen.dimensions().height / 2 + 1;
-            m_graph.bounds(b);
-            if(!m_graph.fast_path_available()) {
-                b = m_screen.bounds();
-                b.y1 = m_screen.dimensions().height / 2 + 1;
-                m_graph.bounds(b);
-            }
-            m_graph.point_buffer(m_points);
-            m_graph.draw_cache(&m_draw_cache);
-            m_hit_boxes[(size_t)espmon_hit::graph] = m_graph.bounds();
-            if (!m_graph.has_lines()) {
-                m_graph.add_line(uix_color_t::green, &m_buffers[0]);
-                m_graph.add_line(uix_color_t::orange, &m_buffers[1]);
-                m_graph.add_line(uix_color_t::white, &m_buffers[2]);
-                m_graph.add_line(uix_color_t::purple, &m_buffers[3]);
-            }
-        }
-        m_top.label.bounds(gfx::srect16(0, 0, (m_screen.dimensions().width) / 10 - 1, m_screen.dimensions().height / section_height_divisor).inflate(-2, -4));
-        m_hit_boxes[(size_t)espmon_hit::top_label] = m_top.label.bounds();
-        m_top.label.text("---");
-        m_top.label.background_color(uix_color_t::black);
-        m_top.label.color(uix_color_t::white);
-        m_screen.register_control(m_top.label);
-        gfx::srect16 b = m_top.label.bounds();
-        gfx::srect16 vb(b.x2 + 2, b.y1, b.x2 + 1 + (m_screen.dimensions().width / 5), b.height() / 2 + b.y1);
-        m_top.value1.label.bounds(vb);
-        m_hit_boxes[(size_t)espmon_hit::top_value1] = m_top.value1.label.bounds();
-        m_top.value1.label.font(monoxbold);
-        m_top.value1.label.color(uix_color_t::white);
-        m_top.value1.label.text_justify(uix::uix_justify::center_right);
-        strcpy(m_top.value1.value_buffer, "---");
-        m_top.value1.label.text(m_top.value1.value_buffer);
-        m_screen.register_control(m_top.value1.label);
-
-        m_top.value1.vsuffix.bounds(gfx::srect16(vb.x2 - vb.height() / 3 + 2, vb.y1, vb.x2, vb.y1 + m_top.value1.label.dimensions().height - 1));
-        m_top.value1.vsuffix.text("---");
-        m_top.value1.vsuffix.color(m_top.value1.label.color());
-        m_top.value1.vsuffix.background_color(uix_color_t::black);
-        m_top.value1.vsuffix.visible(false);
-        m_screen.register_control(m_top.value1.vsuffix);
-
-        b = m_top.value1.label.bounds();
-        vb = b.offset(0, b.height() + 1);
-        m_top.value2.label.bounds(vb);
-        m_hit_boxes[(size_t)espmon_hit::top_value2] = m_top.value2.label.bounds();
-        m_top.value2.label.font(m_top.value1.label.font());
-        m_top.value2.label.color(uix_color_t::white);
-        m_top.value2.label.text_justify(uix::uix_justify::center_right);
-        strcpy(m_top.value2.value_buffer, "---");
-        m_top.value2.label.text(m_top.value2.value_buffer);
-        m_screen.register_control(m_top.value2.label);
-
-        m_top.value2.vsuffix.bounds(gfx::srect16(vb.x2 - vb.height() / 3 + 2, vb.y1, vb.x2, vb.y1 + m_top.value1.label.dimensions().height - 1));
-        m_top.value2.vsuffix.text("---");
-        m_top.value2.vsuffix.color(m_top.value2.label.color());
-        m_top.value2.vsuffix.background_color(uix_color_t::black);
-        m_top.value2.vsuffix.visible(false);
-        m_screen.register_control(m_top.value2.vsuffix);
-
-        b = m_top.value1.label.bounds();
-        b.x1 = b.x2 + 4;
-        b.x2 = m_screen.dimensions().width - 1;
-        b.y2 -= 2;
-        m_top.value1.bar.bounds(b);
-        m_top.value1.bar.point_buffer(m_points);
-        m_top.value1.bar.draw_cache(&m_draw_cache);
-        m_hit_boxes[(size_t)espmon_hit::top_value1_bar] = m_top.value1.bar.bounds();
-        m_top.value1.bar.back_color(uix_color_t::black);
-        if (!m_has_graph) {
-            m_top.value1.bar.point_buffer(m_points);
-            m_top.value1.bar.draw_cache(&m_draw_cache);
-            m_top.value1.bar.graph_buffer(&m_buffers[0]);
-        }
-        m_top.value1.bar.color(m_has_graph ? m_graph.get_line(0) : uix_color_t::green);
-        m_screen.register_control(m_top.value1.bar);
-
-        b = m_top.value2.label.bounds();
-        b.x1 = b.x2 + 4;
-        b.x2 = m_screen.dimensions().width - 1;
-        b.y2 -= 2;
-        m_top.value2.bar.bounds(b);
-        m_hit_boxes[(size_t)espmon_hit::top_value2_bar] = m_top.value2.bar.bounds();
-        auto px = uix_color_t::white;
-        if (!m_has_graph) {
-            m_top.value2.bar.point_buffer(m_points);
-            m_top.value2.bar.draw_cache(&m_draw_cache);
-            m_top.value2.bar.graph_buffer(&m_buffers[1]);
-        }
-        m_top.value2.bar.color(m_has_graph ? m_graph.get_line(1) : uix_color_t::orange);
-        m_top.value2.bar.is_gradient(true);
-        m_top.value2.bar.back_color(uix_color_t::black);
-        m_screen.register_control(m_top.value2.bar);
-
-        m_bottom.label.bounds(m_top.label.bounds().offset(0, m_screen.dimensions().height / section_height_divisor + 3));
-        m_hit_boxes[(size_t)espmon_hit::bottom_label] = m_bottom.label.bounds();
-        m_bottom.label.color(uix_color_t::white);
-        m_bottom.label.background_color(uix_color_t::black);
-        m_bottom.label.text("---");
-        m_screen.register_control(m_bottom.label);
-        m_bottom.value1.label.bounds(m_top.value1.label.bounds().offset(0, m_screen.dimensions().height / section_height_divisor));
-        m_hit_boxes[(size_t)espmon_hit::bottom_value1] = m_bottom.value1.label.bounds();
-        b = m_top.value2.label.bounds();
-
-        vb = b.offset(0, b.height() + 1);
-        m_bottom.value1.label.font(m_top.value1.label.font());
-        m_bottom.value1.label.color(uix_color_t::white);
-        m_bottom.value1.label.text_justify(uix::uix_justify::center_right);
-        strcpy(m_bottom.value1.value_buffer, "---");
-        m_bottom.value1.label.text(m_bottom.value1.value_buffer);
-        m_bottom.value1.vsuffix.bounds(gfx::srect16(vb.x2 - vb.height() / 3 + 2, vb.y1, vb.x2, vb.y1 + m_top.value1.label.dimensions().height - 1));
-        m_bottom.value1.vsuffix.text("---");
-        m_bottom.value1.vsuffix.color(m_bottom.value1.label.color());
-        m_bottom.value1.vsuffix.background_color(uix_color_t::black);
-        m_bottom.value1.vsuffix.visible(false);
-        m_screen.register_control(m_bottom.value1.vsuffix);
-
-        m_screen.register_control(m_bottom.value1.label);
-        b = m_bottom.value1.label.bounds();
-        vb = b.offset(0, b.height() + 1);
-        m_bottom.value2.label.bounds(vb);
-        m_hit_boxes[(size_t)espmon_hit::bottom_value2] = m_bottom.value2.label.bounds();
-        m_bottom.value2.label.color(uix_color_t::white);
-        m_bottom.value2.label.text_justify(uix::uix_justify::center_right);
-        m_bottom.value2.label.font(m_bottom.value1.label.font());
-        strcpy(m_bottom.value2.value_buffer, "---");
-        m_bottom.value2.label.text(m_bottom.value2.value_buffer);
-        m_screen.register_control(m_bottom.value2.label);
-        m_bottom.value2.vsuffix.bounds(gfx::srect16(vb.x2 - vb.height() / 3 + 2, vb.y1, vb.x2, vb.y1 + m_top.value1.label.dimensions().height - 1));
-        m_bottom.value2.vsuffix.text("---");
-        m_bottom.value2.vsuffix.color(m_bottom.value2.label.color());
-        m_bottom.value2.vsuffix.background_color(uix_color_t::black);
-        m_bottom.value2.vsuffix.visible(false);
-        m_screen.register_control(m_bottom.value2.vsuffix);
-
-        b = m_bottom.value1.label.bounds();
-        b.x1 = b.x2 + 4;
-        b.x2 = m_screen.dimensions().width - 1;
-        b.y2 -= 2;
-        m_bottom.value1.bar.bounds(b);
-
-        m_hit_boxes[(size_t)espmon_hit::bottom_value1_bar] = m_bottom.value1.bar.bounds();
-        if (!m_has_graph) {
-            m_bottom.value1.bar.graph_buffer(&m_buffers[2]);
-            m_bottom.value1.bar.point_buffer(m_points);
-            m_bottom.value1.bar.draw_cache(&m_draw_cache);
-        }
-        m_bottom.value1.bar.color(m_has_graph ? m_graph.get_line(2) : uix_color_t::white);
-        m_bottom.value1.bar.back_color(uix_color_t::black);
-        m_screen.register_control(m_bottom.value1.bar);
-
-        b = m_bottom.value2.label.bounds();
-        b.x1 = b.x2 + 4;
-        b.x2 = m_screen.dimensions().width - 1;
-        b.y2 -= 2;
-        m_bottom.value2.bar.bounds(b);
-        bar_t bb;
-
-        if (!m_has_graph) {
-            m_bottom.value2.bar.graph_buffer(&m_buffers[3]);
-            m_bottom.value2.bar.point_buffer(m_points);
-            m_bottom.value2.bar.draw_cache(&m_draw_cache);
-        }
-
-        m_hit_boxes[(size_t)espmon_hit::bottom_value2_bar] = m_bottom.value2.bar.bounds();
-        px = uix_color_t::white;
-        m_bottom.value2.bar.back_color(uix_color_t::black);
-        if (!m_has_graph) {
-        }
-        m_bottom.value2.bar.color(m_has_graph ? m_graph.get_line(3) : uix_color_t::purple);
-        m_bottom.value2.bar.is_gradient(true);
-        m_screen.register_control(m_bottom.value2.bar);
-
-        if (m_has_graph) {
-            m_screen.register_control(m_graph);
-        }
-        m_display.active_screen(m_screen);
-        m_is_screen_populated = false;
-    }
-
-    static uix::uix_pixel to_color(const response_color_t& col) {
-        return uix::uix_pixel(col.r, col.g, col.b, col.a);
-    }
-    // copies a label into a field that can be shorter than the label. when it
-    // doesn't fit, the cut is moved back to the end of the last whole UTF-8
-    // character so a partial multibyte sequence never ends up on screen.
-    static void copy_label(char* dst, size_t dst_size, const char* src) {
-        if (dst == nullptr || dst_size == 0) {
-            return;
-        }
-        const int n = snprintf(dst, dst_size, "%s", src);
-        if (n < 0 || (size_t)n < dst_size) {
-            return;
-        }
-        size_t end = dst_size - 1;  // bytes kept
-        size_t cont = 0;            // continuation bytes at the end
-        while (cont < end && (((uint8_t)dst[end - 1 - cont]) & 0xC0) == 0x80) {
-            ++cont;
-        }
-        if (cont < end) {
-            const uint8_t lead = (uint8_t)dst[end - 1 - cont];
-            const size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
-            if (need != cont + 1) {
-                end -= cont + 1;
-            }
-        }
-        dst[end] = '\0';
-    }
-    static void format_float(float expr, char* buffer, size_t size) {
-        if (buffer == nullptr || size == 0) {
-            return;
-        }
-        memset(buffer, 0, size);
-        if (isnan(expr)) {
-            // up to three dashes, leaving room for the terminator
-            const size_t dashes = size - 1 < 3 ? size - 1 : 3;
-            for (size_t i = 0; i < dashes; ++i) {
-                buffer[i] = '-';
-            }
-            return;
-        }
-        snprintf(buffer, size, "%0.2f", expr);
-        const size_t len = strlen(buffer);
-        // only trim when the decimal point made it into the buffer, or a
-        // truncated large number like "1000000" would lose its zeros
-        if (len == 0 || strchr(buffer, '.') == nullptr) {
-            return;
-        }
-        for (size_t i = len - 1; i > 0; --i) {
-            char ch = buffer[i];
-            if (ch == '0' || ch == '.') {
-                buffer[i] = '\0';
-                if (ch == '.') {
-                    break;
-                }
-            } else if (ch != '\0') {
-                break;
-            }
-        }
-    }
-    size_t utf8_len(const char* text) {
-        int32_t cp;
-        const uint8_t* data = (const uint8_t*)text;
-        size_t result = 0;
-        while (*data) {
-            size_t l = 3;  // max num chars per codepoint
-            if (::gfx::gfx_result::success != gfx::text_encoding::utf8.to_utf32((::gfx::text_handle)data, &cp, &l)) {
-                return result;
-            }
-            data += l;
-            ++result;
-        }
-        return result;
-    }
-    // Writes the value label's text: the number, plus the unit when the unit
-    // is shown inline (horizontal) rather than in the vertical suffix label.
-    // Only touches the label (so only repaints it) when the text it shows
-    // actually changes.
-    void format_value_label(value_entry_t& entry, float value) {
-        char buf[sizeof(entry.value_buffer)];
-        format_float(value, buf, sizeof(buf));
-        if (!entry.vsuffix.visible()) {
-            size_t len = strlen(buf);
-            strncpy(buf + len, entry.suffix_buffer, sizeof(buf) - len - 1);
-            buf[sizeof(buf) - 1] = '\0';
-        }
-        if (0 != strcmp(buf, entry.value_buffer) || entry.label.text() != entry.value_buffer) {
-            memcpy(entry.value_buffer, buf, sizeof(buf));
-            entry.label.text(entry.value_buffer);
-        }
-    }
-    // Applies one value's unit, color and unit placement.
-    // full: a brand new screen; resets the value and lays everything out.
-    // !full: an in-place update (e.g. alt() switched sources and the unit
-    //   changed); only controls whose state actually changes are touched, so
-    //   only they invalidate and repaint.
-    void set_screen_value_entry(value_entry_t& entry, size_t index, bool vert, const response_screen_value_entry_t& rentry, bool full) {
-        const bool suffix_changed = 0 != strncmp(entry.suffix_buffer, rentry.suffix, sizeof(entry.suffix_buffer) - 1);
-        const bool vert_changed = vert != entry.vsuffix.visible();
-        entry.index = index;
-        if (suffix_changed) {
-            strncpy(entry.suffix_buffer, rentry.suffix, sizeof(entry.suffix_buffer) - 1);
-            entry.suffix_buffer[sizeof(entry.suffix_buffer) - 1] = '\0';
-        }
-        if (full) {
-            entry.bar.value(0);
-            entry.label.reset_fit();  // a new screen: start over at the biggest size
-            entry.label.text("---");
-            entry.has_value = false;  // so the next data packet rewrites the label
-        }
-        if (full || vert_changed) {
-            gfx::srect16 b = entry.label.bounds();
-            gfx::srect16 bv = entry.vsuffix.bounds();
-            if (vert) {
-                entry.label.bounds(gfx::srect16(b.x1, b.y1, bv.x1 - 2, b.y2));
-                entry.vsuffix.visible(true);
-            } else {
-                entry.label.bounds(gfx::srect16(b.x1, b.y1, bv.x2 - 2, b.y2));
-                entry.vsuffix.text("");
-                entry.vsuffix.visible(false);
-            }
-        }
-        if (vert && (full || vert_changed || suffix_changed)) {
-            entry.vsuffix.text(entry.suffix_buffer);
-        }
-        if (!full && entry.has_value && (suffix_changed || vert_changed)) {
-            // the inline unit (or its absence) is part of the value text
-            format_value_label(entry, entry.old_value);
-        }
-        auto col = to_color(rentry.color);
-        entry.bar.color(col);  // bar setters only invalidate on change
-        if (m_has_graph && (full || m_graph.get_line(entry.index) != col)) {
-            m_graph.set_line(entry.index, col);
-        }
-        if (!m_is_monochrome) {
-            entry.bar.back_color(col.blend(uix_color_t::black, .25));
-        } else {
-            entry.bar.back_color(uix_color_t::black);
-        }
-    }
-    // Applies one value from a data packet.
-    void set_value_entry_data(value_entry_t& entry, size_t index, const response_value_t& data) {
-        float v = data.scaled;
-        if (isnan(v)) {
-            v = 0.f;
-        }
-        if (m_has_graph) {
-            m_graph.add_data(index, v);
-        }
-        if (!entry.has_value || roundf(data.value * 1000) != roundf(entry.old_value * 1000)) {
-            format_value_label(entry, data.value);
-        }
-        entry.old_value = data.value;
-        entry.has_value = true;
-        entry.bar.value(v);  // repaints only if the value changed
-        if (!m_has_graph) {
-            entry.bar.invalidate();  // its sparkline scrolled
-        }
-    }
-    void set_gradients(uint8_t flags) {
-        m_top.value1.bar.is_gradient((flags & (1 << 0)));
-        m_top.value2.bar.is_gradient((flags & (1 << 1)));
-        m_bottom.value1.bar.is_gradient((flags & (1 << 2)));
-        m_bottom.value2.bar.is_gradient((flags & (1 << 3)));
-    }
-    void set_screen_entry(screen_entry_t& entry, const response_screen_entry_t& rentry) {
-        if (0 != strcmp(entry.text, rentry.label)) {
-            copy_label(entry.text, sizeof(entry.text), rentry.label);
-            entry.label.text(entry.text);
-        }
-        uix::uix_pixel col = to_color(rentry.color);
-        if (col != entry.label.color()) {
-            entry.label.color(col);
-        }
-    }
-
-   public:
-    espmon(allocator_type allocator = ::malloc,deallocator_type deallocator = ::free) : m_graph(allocator,deallocator) {
-        m_has_graph = true;
-        m_is_monochrome = false;
-        m_is_screen_populated = false;
-        m_is_connected = false;
-        m_screen_needs_full = true;
-        // No size yet, so the first dimensions() call always lays the screen out.
-        // (gfx::size16's constructor leaves it uninitialized: with whatever a
-        // previous espmon left in this memory, a same-sized dimensions() call
-        // would be skipped and the screen never sized, drawing black.)
-        m_display_size = gfx::size16(0, 0);
-        m_screen_index = -1;
-        m_allocator = allocator;
-        m_deallocator = deallocator;
-    }
-    // application defined use
-    void* user_ctx;
-    bool is_screen_populated() const {
-        return m_is_screen_populated;
-    }
-    int8_t screen_index() const {
-        return m_screen_index;
-    }
-    bool has_graph() const {
-        return m_has_graph;
-    }
-    void has_graph(bool value) {
-        if (m_has_graph != value) {
-            m_has_graph = value;
-            init_screen();
-            m_is_screen_populated = false;
-            m_screen.validate_all();
-            m_screen.invalidate();
-        }
-    }
-    bool is_monochrome() const {
-        return m_is_monochrome;
-    }
-    void is_monochrome(bool value) {
-        if (m_is_monochrome != value) {
-            m_is_monochrome = value;
-            m_is_screen_populated = false;
-            m_screen.validate_all();
-            m_screen.invalidate();
-        }
-    }
-    espmon_hit hit_test(gfx::spoint16 pt) {
-        for (size_t i = 0; i < hit_boxes_size - (!has_graph()); ++i) {
-            if (m_hit_boxes[i].intersects(pt)) {
-                return (espmon_hit)i;
-            }
-        }
-        return espmon_hit::none;
-    }
-    void dimensions(gfx::size16 dimensions) {
-        if (dimensions != m_display_size) {
-            m_draw_cache.release();
-            m_screen.unregister_controls();
-            m_screen.dimensions((gfx::ssize16)dimensions);
-            m_draw_cache.ensure((size_t)dimensions.width);
-            m_display_size = dimensions;
-            init_screen();
-            m_is_screen_populated = false;
-            m_screen.update_strategy(uix::screen_update_strategy::balanced);
-            m_screen.validate_all();
-            m_screen.invalidate();
-
-            m_disconnected_screen.unregister_controls();
-            m_disconnected_screen.dimensions((gfx::ssize16)dimensions);
-            init_disconnected_screen();
-            m_disconnected_screen.validate_all();
-            m_disconnected_screen.invalidate();
-        }
-    }
-    uix::size16 dimensions() const {
-        return m_display_size;
-    }
-    void transfer_complete() { m_display.flush_complete(); }
-    void disconnect() {
-        m_is_connected = false;
-        m_display.active_screen(m_disconnected_screen);
-    }
-    bool connected() const {
-        return m_is_connected;
-    }
-    void refresh(bool full = true) {
-        refresh_display(full);
-    }
-    bool is_dirty() const {
-        return m_display.dirty();
+        this->invalidate();
     }
     void clear_data() {
-        m_graph.clear_data();
-        m_top.value1.old_value = -1;
-        m_top.value1.has_value = false;
-        m_top.value1.bar.clear();
-        m_top.value2.old_value = -1;
-        m_top.value2.has_value = false;
-        m_top.value2.bar.clear();
-        m_bottom.value1.old_value = -1;
-        m_bottom.value1.has_value = false;
-        m_bottom.value1.bar.clear();
-        m_bottom.value2.old_value = -1;
-        m_bottom.value2.has_value = false;
-        m_bottom.value2.bar.clear();
-        // The host clears before every new screen, so the next CMD_SCREEN is
-        // a new screen even if its index matches the current one.
-        m_screen_needs_full = true;
+        for (int i = 0; i < k_lines; ++i) m_lines[i].clear();
+        m_total = m_drawn = 0;
+        m_stale = true;
+        this->invalidate();
     }
-    void accept_packet(command_t cmd, const response_t& resp, bool refresh = true) {
-        if (!m_is_connected) {
-            m_display.active_screen(m_screen);
-            m_is_connected = true;
-            if (refresh) {
-                refresh_display();
-            }
-            m_is_screen_populated = false;
-        }
-        if (cmd == CMD_SCREEN) {
-            const response_screen_t& scr = resp.screen;
-            // A CMD_SCREEN for the screen already showing, with no clear in
-            // between, is an update (the host resends it when a value's unit
-            // changes, e.g. when alt() switches sources). Apply it in place so
-            // only the affected controls repaint and the bars/graph keep their data.
-            const bool full = m_screen_needs_full || !m_is_screen_populated || scr.header.index != m_screen_index;
-            m_screen_index = scr.header.index;
-            uint8_t flags = scr.header.flags;
-            if (m_is_monochrome) {
-                flags &= 0xF0;  // turn off gradients for monochrome displays
-            }
+    size_t cache_size() const { return m_memory_size; }
+};
 
-            // Units are shown vertically beside the value when any unit is
-            // longer than vlen characters; then every unit longer than one
-            // character goes vertical. One unit changing can flip them all.
-            static const size_t vlen = 2;
-            bool is_vert;
-            size_t vert[] = {
-                utf8_len(scr.top.value1.suffix),
-                utf8_len(scr.top.value2.suffix),
-                utf8_len(scr.bottom.value1.suffix),
-                utf8_len(scr.bottom.value2.suffix)};
-            is_vert = (vert[0] > vlen) || (vert[1] > vlen) || (vert[2] > vlen) || (vert[3] > vlen);
+// The screen: what's behind the sections, with the cards and their tabs
+template <typename SurfaceType>
+class screen_panel final : public uix::panel<SurfaceType> {
+    using pixel_type = typename SurfaceType::pixel_type;
+    struct card {
+        srect16 bounds, tab;
+        color_type color;
+        card() : bounds(0, 0, -1, -1), tab(0, 0, -1, -1), color(255, 255, 255, 255) {}
+    };
+    card m_cards[2];
+    gfx::draw_cache* m_cache;
+    int m_radius;
+    bool m_mono;
 
-            set_screen_entry(m_top, scr.top);
-            set_screen_value_entry(m_top.value1, 0, is_vert && (vert[0] > 1), scr.top.value1, full);
-            set_screen_value_entry(m_top.value2, 1, is_vert && (vert[1] > 1), scr.top.value2, full);
-
-            set_screen_entry(m_bottom, scr.bottom);
-            // The section labels read vertically or horizontally, whichever lets
-            // both be bigger with the text they have now (a wide layout favors
-            // horizontal); like the units, both always go the same way.
-            {
-                const float tv = m_top.label.font_size_for(true), bv = m_bottom.label.font_size_for(true);
-                const float th = m_top.label.font_size_for(false), bh = m_bottom.label.font_size_for(false);
-                const bool horizontal = (th < bh ? th : bh) > (tv < bv ? tv : bv);
-                m_top.label.vertical(!horizontal);
-                m_bottom.label.vertical(!horizontal);
-            }
-            set_screen_value_entry(m_bottom.value1, 2, is_vert && (vert[2] > 1), scr.bottom.value1, full);
-            set_screen_value_entry(m_bottom.value2, 3, is_vert && (vert[3] > 1), scr.bottom.value2, full);
-
-            set_gradients(flags);
-            if (full) {
-                if (!m_is_screen_populated) {
-                    clear_data();
-                }
-                m_is_screen_populated = true;
-                m_screen.validate_all();
-                m_screen.invalidate();
-            }
-            m_screen_needs_full = false;
-            if (refresh) {
-                refresh_display();
-            }
+   protected:
+    void on_paint(SurfaceType& to, const uix::paint_context& context) override {
+        const srect16& clip = context.clip;
+        if (m_mono) {
+            (void)gfx::draw::fast_filled_rectangle(to, clip, gfx::convert<pixel_type>(black()));
+            for (const card& c : m_cards)
+                if (c.tab.x1 <= c.tab.x2) (void)gfx::draw::fast_filled_rectangle(to, c.tab, gfx::convert<pixel_type>(white()), clip);
+            this->paint_controls(to, context);
+            return;
         }
-        if (cmd == CMD_DATA) {  // screen data
-            const response_data_t& data = resp.data;
-            set_value_entry_data(m_top.value1, 0, data.top.value1);
-            set_value_entry_data(m_top.value2, 1, data.top.value2);
-            set_value_entry_data(m_bottom.value1, 2, data.bottom.value1);
-            set_value_entry_data(m_bottom.value2, 3, data.bottom.value2);
-            if (refresh) {
-                refresh_display();
-            }
+        // Nearly always it's all in the middle of a card
+        bool plain = false;
+        for (const card& c : m_cards) plain = plain || (clip.x1 > c.tab.x2 && clip.x2 <= c.bounds.x2 && clip.y1 >= c.bounds.y1 && clip.y2 <= c.bounds.y2 && (clip.x2 <= c.bounds.x2 - m_radius || (clip.y1 >= c.bounds.y1 + m_radius && clip.y2 <= c.bounds.y2 - m_radius)));
+        (void)gfx::draw::fast_filled_rectangle(to, clip, gfx::convert<pixel_type>(plain ? card_color() : back_color()));
+        for (const card& c : m_cards) {
+            if (plain || !c.bounds.intersects(clip)) continue;
+            (void)gfx::draw::filled_rounded_rectangle(to, c.bounds, card_color(), m_radius, *m_cache, clip);
+            if (c.tab.intersects(clip)) (void)gfx::draw::filled_rounded_rectangle(to, c.bounds, c.color, m_radius, *m_cache, c.tab.crop(clip));
         }
-        if (cmd == CMD_CLEAR) {
-            clear_data();
-            if (refresh) {
-                refresh_display();
-            }
-        }
+        this->paint_controls(to, context);
     }
-    void set_flush_callback(uix::screen_base::on_flush_callback_type flush_callback, void* flush_state = nullptr) {
-        m_display.on_flush_callback(flush_callback, flush_state);
-        m_display.active_screen(m_screen);
+
+   public:
+    explicit screen_panel(gfx::draw_cache& cache) : m_cache(&cache), m_radius(0), m_mono(false) {}
+    bool opaque() const override { return true; }
+    // tab: its left end, in the section's color. A monochrome one has no card, and its tab can be empty
+    void place(int index, const srect16& bounds, const srect16& tab, int radius) {
+        m_cards[index].bounds = bounds;
+        m_cards[index].tab = tab;
+        m_radius = radius;
     }
-    void set_transfer(uix::screen_update_mode update_mode, uint8_t* buffer1, size_t buffer_size, uint8_t* buffer2 = nullptr) {
-        m_display.update_mode(update_mode);
-        m_display.buffer_size(buffer_size);
-        m_display.buffer1(buffer1);
-        m_display.buffer2(buffer2);
-        if (m_is_connected) {
-            m_display.active_screen(m_screen);
+    void color(int index, color_type value) {
+        if (value == m_cards[index].color) return;
+        m_cards[index].color = value;
+        if (!m_mono) this->invalidate(m_cards[index].tab);
+    }
+    void monochrome(bool value) { m_mono = value; }
+};
+}  // namespace espmon_ui
+
+template <typename PixelType>
+class espmon final {
+   public:
+    using display_type = uix::display<PixelType>;
+    using pixel_type = PixelType;
+
+   private:
+    using surface_type = typename display_type::surface_type;
+    using srect16 = uix::srect16;
+    using color_type = espmon_ui::color_type;
+    using label_type = uix::label<surface_type>;
+    using bar_type = espmon_ui::bar<surface_type>;
+    using graph_type = espmon_ui::plot<surface_type>;
+    using screen_type = espmon_ui::screen_panel<surface_type>;
+    using panel_type = uix::panel<surface_type>;
+    static constexpr size_t k_hits = size_t(espmon_hit::graph) + 1;
+    static constexpr size_t k_glyph_bytes = 32768;
+    // the sizes of m_pixels
+    static gfx::fixed24_8 small_size() { return gfx::fixed24_8(8); }
+    static gfx::fixed24_8 large_size() { return gfx::fixed24_8(10); }
+
+    struct value_entry {
+        label_type label, unit;
+        bar_type bar;
+        char text[16], suffix[12];
+        float shown;
+        bool has_value;
+        srect16 wide, narrow;  // the label's bounds, without the unit beside it and with it
+        gfx::fixed24_8 size;   // the text's, which only gets smaller until there's a new screen
+        value_entry(uix::spoint16* points, gfx::draw_cache& cache) : bar(points, cache), text(), suffix(), shown(-1), has_value(false), size() {}
+    };
+    struct section {
+        label_type label;
+        char text[12];
+        value_entry value1, value2;
+        section(uix::spoint16* points, gfx::draw_cache& cache) : text(), value1(points, cache), value2(points, cache) {}
+    };
+
+    gfx::const_buffer_stream m_font_stream;
+    gfx::ttf_font_decoder m_decoder;
+    gfx::vector_font m_font;
+    // for small text on a monochrome display
+    gfx::const_buffer_stream m_small_stream, m_large_stream;
+    gfx::win_font_decoder m_small, m_large;
+    gfx::raster_font_decoder* m_sizes[2];
+    gfx::raster_font m_pixels;
+    gfx::draw_cache m_cache;
+    gfx::font_glyph_cache m_glyphs;
+    gfx::text_layout_cache m_layouts;
+    uix::spoint16 m_points[espmon_ui::k_samples];
+    display_type m_display;
+    // (the controls come after what they use, so they go before it)
+    screen_type m_main;
+    panel_type m_disconnected;
+    section m_top, m_bottom;
+    int16_t m_samples[4][espmon_ui::k_samples];
+    uix::graph_line m_lines[4];
+    graph_type m_graph;
+    label_type m_message;
+    srect16 m_hits[k_hits];
+    uix::size16 m_size;
+    int8_t m_screen_index;
+    bool m_has_graph, m_is_monochrome, m_is_connected, m_is_populated;
+    // Set when the next CMD_SCREEN is a new screen (after a clear, a reconnect or a change of
+    // layout). Otherwise one for the current index only changes what's different.
+    bool m_needs_full;
+
+    static color_type to_color(const response_color_t& c) { return color_type(c.r, c.g, c.b, c.a); }
+    static color_type white() { return espmon_ui::white(); }
+    static color_type black() { return espmon_ui::black(); }
+    static color_type line_color(int i) {
+        static const uint8_t colors[4][3] = {{0, 128, 0}, {255, 165, 0}, {255, 255, 255}, {128, 0, 128}};
+        return color_type(colors[i][0], colors[i][1], colors[i][2], 255);
+    }
+    value_entry& entry(int i) { return i == 0 ? m_top.value1 : i == 1 ? m_top.value2 : i == 2 ? m_bottom.value1 : m_bottom.value2; }
+
+    // copies a label into a field that can be shorter than it. The cut's never
+    // in the middle of a UTF-8 character
+    static void copy_label(char* dst, size_t size, const char* src) {
+        size_t n = strlen(src);
+        if (n >= size) {
+            n = size - 1;
+            while (n > 0 && (uint8_t(src[n]) & 0xC0) == 0x80) --n;
+        }
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+    }
+    static void format_float(float value, char* buffer, size_t size, int decimals = 2) {
+        if (isnan(value)) {
+            snprintf(buffer, size, "---");
+            return;
+        }
+        snprintf(buffer, size, "%0.*f", decimals, double(value));
+        if (strchr(buffer, '.') == nullptr) return;  // (it was cut before the point)
+        size_t n = strlen(buffer);
+        while (n > 0 && buffer[n - 1] == '0') buffer[--n] = '\0';
+        if (n > 0 && buffer[n - 1] == '.') buffer[n - 1] = '\0';
+    }
+    static size_t characters(const char* text) {
+        size_t n = 0;
+        for (; *text != '\0'; ++text) n += (uint8_t(*text) & 0xC0) != 0x80;
+        return n;
+    }
+
+    // whether a small display has the room for a value's text. All of the characters are as wide
+    static bool fits(const value_entry& e, const char* text, gfx::fixed24_8 size) {
+        const int each = size == large_size() ? 6 : 5;
+        return int(characters(text)) * each <= e.wide.width();
+    }
+    // Shows a value's text, at the size it was, unless it's too big for that. So the digits
+    // don't change size with the number
+    void show(value_entry& e) {
+        if (is_compact()) {
+            // the larger of the two, if it fits, and then the smaller one until there's a new screen
+            e.label.text(e.text);
+            if (e.size.raw == 0) e.size = large_size();
+            if (!fits(e, e.text, e.size)) e.size = small_size();
+            e.label.font_size(e.size);
+            return;
+        }
+        e.label.font_size(e.size);
+        e.label.text(e.text);
+        if (e.size.raw != 0) {
+            const srect16 b = e.label.bounds();
+            const gfx::smargins16& m = e.label.margins();
+            if (e.label.text_dimensions().width <= b.width() - m.x1 - m.x2) return;
+            e.label.font_size(gfx::fixed24_8());
+        }
+        const gfx::fixed24_8 fits = e.label.actual_font_size();
+        if (e.size.raw == 0 || fits < e.size) e.size = fits;
+        e.label.font_size(e.size);
+    }
+    void format_value(value_entry& e, float value) {
+        char text[sizeof(e.text)];
+        // (a small display drops decimals until there's room)
+        for (int decimals = 2; decimals >= 0; --decimals) {
+            format_float(value, text, sizeof(text), decimals);
+            if (!e.unit.visible()) {
+                const size_t n = strlen(text);
+                copy_label(text + n, sizeof(text) - n, e.suffix);
+            }
+            if (!is_compact() || fits(e, text, small_size())) break;
+        }
+        if (0 == strcmp(text, e.text)) return;
+        memcpy(e.text, text, sizeof(text));
+        show(e);
+    }
+    // A small monochrome display hasn't the pixels for text that goes up. So the section's label is
+    // across the top of it, black on white, and units are always after the number
+    bool is_compact() const { return m_is_monochrome && m_size.height / (m_has_graph ? 4 : 2) < 48; }
+    // space at the edges
+    int margin() const {
+        if (m_is_monochrome) return m_size.width < 200 ? 0 : 2;
+        return m_size.width / 80 < 3 ? 3 : m_size.width / 80;
+    }
+    // smooth ones, or the one made of pixels where they'd be too small for black and white
+    void choose_fonts() {
+        const gfx::font* const text = is_compact() ? static_cast<const gfx::font*>(&m_pixels) : &m_font;
+        for (section* s : {&m_top, &m_bottom}) {
+            s->label.font(*text);
+            s->value1.label.font(*text);
+            s->value2.label.font(*text);
+        }
+        for (int i = 0; i < 4; ++i) {
+            entry(i).unit.font(m_is_monochrome ? static_cast<const gfx::font&>(m_pixels) : m_font);
+            entry(i).unit.font_size(m_is_monochrome ? small_size() : gfx::fixed24_8());
+        }
+        const bool small = m_is_monochrome && m_size.width < 200;
+        m_message.font(small ? static_cast<const gfx::font&>(m_pixels) : m_font);
+        m_message.font_size(small ? large_size() : gfx::fixed24_8());
+    }
+    void place(section& s, int index, int top, int height, size_t hit) {
+        const int w = m_size.width, edge = margin(), right = w - 1 - edge;
+        const bool compact = is_compact();
+        int x = edge, y = top, rows = height, gap = compact ? 1 : m_size.height / 56 < 2 ? 2 : m_size.height / 56;
+        if (compact) {
+            const int tab = height * 3 / 10 < 9 ? 9 : height * 3 / 10;
+            const srect16 b = espmon_ui::rect(edge, top, right, top + tab - 1);
+            m_main.place(index, b, b, 0);
+            s.label.bounds(espmon_ui::rect(b.x1, b.y1, b.x2, b.y2 - 1));  // (the characters have an empty row at the top)
+            m_hits[hit] = b;
+            y += tab + 1;
+            rows -= tab + 1;
         } else {
-            m_display.active_screen(m_disconnected_screen);
+            const int tab = w / 11, in = m_is_monochrome ? 0 : height / 14 < 2 ? 2 : height / 14, side = m_is_monochrome ? 1 : tab / 7, ends = m_is_monochrome ? 0 : height / 12;
+            const srect16 b = espmon_ui::rect(edge, top, right, top + height - 1), t = espmon_ui::rect(edge, top, edge + tab - 1, top + height - 1);
+            m_main.place(index, b, m_is_monochrome ? espmon_ui::rect(0, 0, -1, -1) : t, height < 50 ? 5 : 9);
+            s.label.bounds(espmon_ui::rect(t.x1 + side, t.y1 + ends, t.x2 - side, t.y2 - ends));
+            m_hits[hit] = t;
+            x += tab + 1;
+            y += in;
+            rows -= 2 * in;
+        }
+        const int half = (rows - gap) / 2, across = compact ? (w * 38 / 100 < 49 ? 49 : w * 38 / 100 > 80 ? 80 : w * 38 / 100) : w * 21 / 100, x2 = x + across - 1, air = half > 30 ? half / 12 : 0;
+        for (int i = 0; i < 2; ++i) {
+            value_entry& e = i ? s.value2 : s.value1;
+            const int y1 = i ? y + rows - half : y, y2 = y1 + half - 1;
+            const int third = (half + 1) / 3 - 2, unit = x2 - (third < 11 ? 11 : third) + 1;  // (smaller can't be read)
+            e.wide = espmon_ui::rect(x, y1 + air, x2, y2 - air);
+            e.narrow = espmon_ui::rect(x, y1 + air, unit - 2, y2 - air);
+            e.unit.bounds(espmon_ui::rect(unit, y1, x2, y2));
+            e.label.margins(gfx::smargins16(0, 0, int16_t(w / 160), 0));
+            e.bar.bounds(espmon_ui::rect(x2 + 2 + w / 80, y1, right - (m_is_monochrome ? 0 : w / 60), y2));
+            m_hits[hit + 1 + size_t(i) * 2] = espmon_ui::rect(x, y1, x2, y2);
+            m_hits[hit + 2 + size_t(i) * 2] = e.bar.bounds();
         }
     }
-    void initialize() {
-        init_screen();
-        init_disconnected_screen();
+    void place_all() {
+        if (m_size.width == 0 || m_size.height == 0) return;
+        const int w = m_size.width, h = m_size.height, edge = margin(), gap = h / 60 < 2 ? 2 : h / 60;
+        choose_fonts();
+        // the sections get a little more than half, if there's a graph
+        const int bottom = m_has_graph ? h * 53 / 100 : h - edge, height = (bottom - edge - gap) / 2;
+        place(m_top, 0, edge, height, size_t(espmon_hit::top_label));
+        place(m_bottom, 1, edge + height + gap, height, size_t(espmon_hit::bottom_label));
+        m_graph.bounds(m_has_graph ? espmon_ui::rect(edge, edge + 2 * (height + gap), w - 1 - edge, h - 1 - edge) : espmon_ui::rect(0, 0, -1, -1));  // (without one it gives back its memory)
+        m_hits[size_t(espmon_hit::graph)] = m_graph.bounds();
+        m_message.bounds(espmon_ui::rect(w / 8, h / 2 - w / 16, w - 1 - w / 8, h / 2 + w / 16 - 1));
+        reset();
+    }
+    // back to a screen that's been sent nothing
+    void reset() {
+        m_needs_full = true;
+        m_is_populated = false;
+        for (int i = 0; i < 4; ++i) {
+            value_entry& e = entry(i);
+            const color_type c = line_color(i);
+            e.suffix[0] = '\0';
+            e.has_value = false;
+            e.size = gfx::fixed24_8();
+            e.unit.visible(false);
+            e.label.bounds(e.wide);
+            strcpy(e.text, "---");
+            show(e);
+            e.bar.value(0);
+            e.bar.color(c);
+            e.bar.gradient((i & 1) != 0 && !m_is_monochrome);
+            e.bar.line(m_has_graph ? nullptr : &m_lines[i]);
+            m_graph.color(i, c);
+        }
+        for (section* s : {&m_top, &m_bottom}) {
+            strcpy(s->text, "---");
+            s->label.text(s->text);
+            section_color(*s, white());
+        }
+        turn_sections();
+        m_graph.visible(m_has_graph);
+        m_main.invalidate();
+    }
+    // the tab's color, and black or white on it, whichever can be read
+    void section_color(section& s, color_type c) {
+        m_main.color(&s == &m_bottom ? 1 : 0, c);
+        const bool light = espmon_ui::red(c) * 3 + espmon_ui::green(c) * 6 + espmon_ui::blue(c) > 1100;
+        s.label.color(m_is_monochrome ? (is_compact() ? black() : white()) : light ? color_type(12, 14, 18, 255) : white());
+    }
+    // The section labels go up or across, whichever lets both be bigger. They always go the same way
+    void turn_sections() {
+        if (is_compact()) {
+            for (section* s : {&m_top, &m_bottom}) {
+                s->label.text_orientation(uix::text_orientation::horizontal);
+                s->label.font_size(s->label.bounds().height() >= 10 ? large_size() : small_size());
+            }
+            return;
+        }
+        gfx::fixed24_8 sizes[2];
+        const uix::text_orientation ways[2] = {uix::text_orientation::vertical_up, uix::text_orientation::horizontal};
+        for (int i = 0; i < 2; ++i) {
+            for (section* s : {&m_top, &m_bottom}) {
+                s->label.font_size(gfx::fixed24_8());
+                s->label.text_orientation(ways[i]);
+                const gfx::fixed24_8 size = s->label.actual_font_size();
+                if (s == &m_top || size < sizes[i]) sizes[i] = size;
+            }
+        }
+        // the same size, too
+        const int way = sizes[0] < sizes[1] ? 1 : 0;
+        for (section* s : {&m_top, &m_bottom}) {
+            s->label.text_orientation(ways[way]);
+            s->label.font_size(sizes[way]);
+        }
+    }
+    // One value's unit, color, and where the unit goes. full: it's a new screen
+    void set_entry(int index, bool beside, const response_screen_value_entry_t& r, bool full) {
+        value_entry& e = entry(index);
+        char suffix[sizeof(e.suffix)];
+        char given[sizeof(r.suffix) + 1] = {};
+        memcpy(given, r.suffix, sizeof(r.suffix));
+        copy_label(suffix, sizeof(suffix), given);
+        const bool changed = 0 != strcmp(suffix, e.suffix), moved = beside != e.unit.visible();
+        memcpy(e.suffix, suffix, sizeof(suffix));
+        if (full || moved) {
+            e.label.bounds(beside ? e.narrow : e.wide);
+            e.unit.visible(beside);
+            e.size = gfx::fixed24_8();
+        }
+        if (full) {
+            e.bar.value(0);
+            e.has_value = false;
+            strcpy(e.text, "---");
+            show(e);
+        }
+        if (beside && (full || moved || changed)) e.unit.text(e.suffix);
+        if (!full && e.has_value && (changed || moved)) {
+            e.text[0] = '\0';
+            format_value(e, e.shown);
+        }
+        const color_type c = to_color(r.color);
+        e.bar.color(c);
+        m_graph.color(index, c);
+    }
+    void set_section(section& s, const response_screen_entry_t& r) {
+        char given[sizeof(r.label) + 1] = {}, text[sizeof(s.text)];
+        memcpy(given, r.label, sizeof(r.label));
+        copy_label(text, sizeof(text), given);
+        section_color(s, to_color(r.color));
+        if (0 == strcmp(text, s.text)) return;
+        memcpy(s.text, text, sizeof(text));
+        s.label.text(s.text);
+    }
+    void set_screen(const response_screen_t& r) {
+        const bool full = m_needs_full || !m_is_populated || r.header.index != m_screen_index;
+        m_screen_index = r.header.index;
+        const response_screen_value_entry_t* const values[4] = {&r.top.value1, &r.top.value2, &r.bottom.value1, &r.bottom.value2};
+        // Units go beside the values when any of them is longer than two characters, and
+        // then all that are longer than one do
+        size_t lengths[4];
+        bool beside = false;
+        for (int i = 0; i < 4; ++i) {
+            char given[sizeof(values[i]->suffix) + 1] = {};
+            memcpy(given, values[i]->suffix, sizeof(values[i]->suffix));
+            lengths[i] = characters(given);
+            beside = beside || (lengths[i] > 2 && !is_compact());
+        }
+        set_section(m_top, r.top);
+        set_section(m_bottom, r.bottom);
+        turn_sections();
+        for (int i = 0; i < 4; ++i) {
+            set_entry(i, beside && lengths[i] > 1, *values[i], full);
+            entry(i).bar.gradient(!m_is_monochrome && (r.header.flags & (1 << i)) != 0);
+        }
+        if (full && !m_is_populated) clear_data();
+        m_is_populated = true;
+        m_needs_full = false;
+    }
+    void set_data(const response_data_t& r) {
+        const response_value_t* const values[4] = {&r.top.value1, &r.top.value2, &r.bottom.value1, &r.bottom.value2};
+        int16_t samples[4];
+        for (int i = 0; i < 4; ++i) {
+            value_entry& e = entry(i);
+            float v = values[i]->scaled;
+            v = isnan(v) || v < 0.f ? 0.f : v > 1.f ? 1.f : v;
+            samples[i] = int16_t(v * 255);
+            if (!e.has_value || roundf(values[i]->value * 1000) != roundf(e.shown * 1000)) format_value(e, values[i]->value);
+            e.shown = values[i]->value;
+            e.has_value = true;
+            e.bar.value(v);
+            if (e.bar.has_line()) e.bar.invalidate();  // its line scrolled
+        }
+        m_graph.add(samples);
+    }
+
+   public:
+    // for the application
+    void* user_ctx;
+
+    // graph_alloc: the graph's memory, which is the most of it: PSRAM, if there is any.
+    // alloc: what draws use, and what's kept between them. Internal RAM is best
+    explicit espmon(gfx::allocator& graph_alloc = gfx::default_allocator(), gfx::allocator& alloc = gfx::default_allocator())
+        : m_font_stream(monoxbold.handle(), size_t(monoxbold.seek(0, gfx::seek_origin::end))),  // (a position of its own: there can be several of these)
+          m_decoder(m_font_stream),
+          m_font(m_decoder),
+          m_small_stream(fixed_5x8_data, sizeof(fixed_5x8_data)),
+          m_large_stream(fixed_6x10_data, sizeof(fixed_6x10_data)),
+          m_small(m_small_stream),
+          m_large(m_large_stream),
+          m_sizes{&m_small, &m_large},
+          m_pixels(m_sizes),
+          m_cache(alloc),
+          m_glyphs(alloc, k_glyph_bytes),
+          m_layouts(64, alloc),
+          m_display(uix::size16(1, 1)),
+          m_main(m_cache),
+          m_top(m_points, m_cache),
+          m_bottom(m_points, m_cache),
+          m_lines{{m_samples[0], espmon_ui::k_samples, line_color(0)}, {m_samples[1], espmon_ui::k_samples, line_color(1)}, {m_samples[2], espmon_ui::k_samples, line_color(2)}, {m_samples[3], espmon_ui::k_samples, line_color(3)}},
+          m_graph(m_lines, m_cache, graph_alloc),
+          m_size(0, 0),
+          m_screen_index(-1),
+          m_has_graph(true),
+          m_is_monochrome(false),
+          m_is_connected(false),
+          m_is_populated(false),
+          m_needs_full(true),
+          user_ctx(nullptr) {
+        (void)m_decoder.initialize();
+        (void)m_small.initialize();
+        (void)m_large.initialize();
+        m_disconnected.background(black());
+        for (section* s : {&m_top, &m_bottom}) {
+            s->label.font(m_font);
+            m_main.controls().push_back(s->label);
+            for (value_entry* e : {&s->value1, &s->value2}) {
+                e->label.font(m_font);
+                e->label.color(white());
+                e->label.text_justify(gfx::text_justify::center_right);
+                e->label.layout_cache(&m_layouts);
+                e->unit.font(m_font);
+                e->unit.color(white());
+                e->unit.text_orientation(uix::text_orientation::vertical_up);
+                e->unit.visible(false);
+                m_main.controls().push_back(e->label);
+                m_main.controls().push_back(e->unit);
+                m_main.controls().push_back(e->bar);
+            }
+        }
+        m_main.controls().push_back(m_graph);
+        m_message.font(m_font);
+        m_message.color(white());
+        m_message.text("[ disconnected ]");
+        m_disconnected.controls().push_back(m_message);
+        m_display.draw_cache(&m_cache);
+        m_display.glyph_cache(&m_glyphs);
+        m_display.root(m_disconnected);
+    }
+    espmon(const espmon&) = delete;
+    espmon& operator=(const espmon&) = delete;
+
+    // the display, for its buffers, alignment, slice and state
+    display_type& display() { return m_display; }
+    const display_type& display() const { return m_display; }
+
+    bool is_screen_populated() const { return m_is_populated; }
+    int8_t screen_index() const { return m_screen_index; }
+    bool has_graph() const { return m_has_graph; }
+    void has_graph(bool value) {
+        if (value == m_has_graph) return;
+        m_has_graph = value;
+        place_all();
+    }
+    bool is_monochrome() const { return m_is_monochrome; }
+    void is_monochrome(bool value) {
+        if (value == m_is_monochrome) return;
+        m_is_monochrome = value;
+        m_main.monochrome(value);
+        m_graph.monochrome(value);
+        for (int i = 0; i < 4; ++i) entry(i).bar.monochrome(value);
+        place_all();
+    }
+    // the bytes that the graph has, or 0 if it hasn't been drawn or there weren't enough
+    size_t graph_bytes() const { return m_graph.cache_size(); }
+    espmon_hit hit_test(uix::spoint16 pt) const {
+        for (size_t i = 0; i < k_hits - (m_has_graph ? 0 : 1); ++i)
+            if (m_hits[i].intersects(pt)) return espmon_hit(i);
+        return espmon_hit::none;
+    }
+    uix::size16 dimensions() const { return m_size; }
+    // invalid_state while the panel has a buffer: refresh() until display().flushing() is false
+    uix::uix_result dimensions(uix::size16 value) {
+        if (value == m_size) return uix::uix_result::success;
+        const uix::uix_result r = m_display.dimensions(value);
+        if (r != uix::uix_result::success) return r;
+        m_size = value;
+        m_disconnected.bounds(srect16(m_display.bounds()));
+        m_main.bounds(srect16(m_display.bounds()));
+        m_glyphs.clear();
+        place_all();
+        return r;
+    }
+    // hears of touches: hit_test(e.location) says on what
+    void on_event_callback(uix::control_base::on_event_callback_type callback, void* state = nullptr) {
+        m_main.on_event_callback(callback, state);
+        m_disconnected.on_event_callback(callback, state);
+    }
+    void set_flush_callback(uix::display_base::on_flush_callback_type callback, void* state = nullptr) { m_display.on_flush_callback(callback, state); }
+    uix::uix_result set_transfer(uix::update_mode mode, void* buffer1, size_t size, void* buffer2 = nullptr, void* buffer3 = nullptr) { return m_display.buffers(mode, size, buffer1, buffer2, buffer3); }
+    // (it can be called in an interrupt)
+    GFX_FORCE_INLINE void transfer_complete() { m_display.flush_complete(); }
+    void initialize() { disconnect(); }
+    void disconnect() {
         m_is_connected = false;
-        m_display.active_screen(m_disconnected_screen);
+        m_display.root(m_disconnected);
+    }
+    bool connected() const { return m_is_connected; }
+    // Draws and sends what it can without waiting, and returns. full: false to flush once at most
+    void refresh(bool full = true) { (void)m_display.update(full); }
+    bool is_dirty() const { return m_display.dirty(); }
+    // marks all of it to be drawn again
+    void invalidate() { m_display.invalidate(); }
+    void clear_data() {
+        m_graph.clear_data();
+        for (int i = 0; i < 4; ++i) {
+            value_entry& e = entry(i);
+            e.has_value = false;
+            if (e.bar.has_line()) e.bar.invalidate();
+        }
+        // the host clears before every new screen, so the next one's new, whatever its index
+        m_needs_full = true;
+    }
+    void accept_packet(command_t cmd, const response_t& resp, bool refresh_now = true) {
+        if (!m_is_connected) {
+            m_is_connected = true;
+            m_is_populated = false;
+            m_display.root(m_main);
+        }
+        switch (cmd) {
+            case CMD_SCREEN: set_screen(resp.screen); break;
+            case CMD_DATA: set_data(resp.data); break;
+            case CMD_CLEAR: clear_data(); break;
+            default: break;
+        }
+        if (refresh_now) refresh();
     }
 };

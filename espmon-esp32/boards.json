@@ -2,11 +2,11 @@
     "dependencies": [
         {
             "id": "codewitch-honey-crisis/htcw_uix",
-            "version": "1.21.10"
+            "version": "2.0.0"
         },
         {
             "id": "codewitch-honey-crisis/htcw_esp_panel",
-            "version": "^0.14.2"
+            "version": "^0.15.0"
         },
         {
             "id": "codewitch-honey-crisis/htcw_frame_arq",
@@ -15,7 +15,8 @@
     ],
     "sdkconfig": {
         "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240": true,
-        "CONFIG_FREERTOS_HZ": 1000
+        "CONFIG_FREERTOS_HZ": 1000,
+        "CONFIG_ESP_MAIN_TASK_STACK_SIZE": 8192
     },
     "sdkconfig_presets": {
         "psram_oct": {
@@ -46,7 +47,6 @@
             "diagonal_inches": 3.5,
             "target": "esp32s3",
             "defines": [
-                "HTCW_GFX_NO_SWAP",
                 "MATOUCH_ESP_DISPLAY_PARALLEL_35",
                 "LCD_DIVISOR=20"
             ],
@@ -273,7 +273,6 @@
             "target": "esp32p4",
             "defines": [
                 "WAVESHARE_P4_SMART86BOX",
-                "HTCW_GFX_NO_SWAP",
                 "LCD_FRAMEBUFFER_COUNT=1",
                 "LCD_TRANSFER_SIZE=0"
             ],

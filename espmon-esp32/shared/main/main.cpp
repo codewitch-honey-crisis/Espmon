@@ -21,6 +21,11 @@
 #include "gfx.hpp"
 #include "uix.hpp"
 #include "panel.h"
+#if LCD_BUS == PANEL_BUS_RGB
+#include "esp_lcd_panel_rgb.h"
+#endif
+// (panel.h only declares it for panels that have transfer buffers)
+extern "C" void* panel_lcd_handle(void);
 #include "serial.h"
 #include "frame_arq.h"
 #include "interface_buffers.h"
@@ -34,10 +39,18 @@
 using namespace gfx;
 using namespace uix;
 static const char* TAG = "app";
-#if LCD_COLOR_SPACE== LCD_COLOR_GSC
-#define PIXEL gsc_pixel<LCD_BIT_DEPTH>
+// The panel's pixels, in the byte order that it takes them in: big endian, unless its profile says
+// that it's little endian, or it's on an I8080 bus that swaps the bytes itself.
+// (This is what HTCW_GFX_NO_SWAP was for in gfx 2)
+#if (defined(LCD_DATA_ENDIAN_LITTLE) && LCD_DATA_ENDIAN_LITTLE > 0) || (LCD_BUS == PANEL_BUS_I8080 && defined(LCD_SWAP_COLOR_BYTES) && LCD_SWAP_COLOR_BYTES > 0)
+#define PIXEL_ENDIAN gfx::endian::little
 #else
-#define PIXEL rgb_pixel<LCD_BIT_DEPTH>
+#define PIXEL_ENDIAN gfx::endian::big
+#endif
+#if LCD_COLOR_SPACE== LCD_COLOR_GSC
+#define PIXEL gsc_pixel<LCD_BIT_DEPTH, PIXEL_ENDIAN>
+#else
+#define PIXEL rgb_pixel<LCD_BIT_DEPTH, PIXEL_ENDIAN>
 #endif
 #if LCD_BUS == PANEL_BUS_MIPI || LCD_BUS == PANEL_BUS_RGB
 #define LCD_BUFFER1 ((uint8_t*)panel_lcd_framebuffer(0))
@@ -71,15 +84,17 @@ static const char* TAG = "app";
 #define HAS_INPUT
 #endif
 
-using uix_color_t = color<uix_pixel>;
-static void* spiram_malloc(size_t size) {
-    void* result = heap_caps_malloc(size,MALLOC_CAP_SPIRAM);
-    if(result == nullptr) {
-        ESP_LOGE(TAG,"OUT OF MEMORY ALLOCATING SPIRAM LINES BUFFER");
-    }
+// The graph's picture goes in PSRAM. A board that hasn't any gets null, and then the graph is drawn
+// from its samples each time.
+static gfx::allocator make_graph_allocator() {
+    gfx::allocator result = {};
+    result.allocate = [](void*, size_t size, size_t) -> void* { return heap_caps_malloc(size,MALLOC_CAP_SPIRAM); };
+    result.deallocate = [](void*, void* ptr, size_t) { heap_caps_free(ptr); };
+    result.caps = gfx::allocator_caps::heap();
     return result;
 }
-static espmon<bitmap<PIXEL>,LCD_X_ALIGN,LCD_Y_ALIGN> app(spiram_malloc,::free);
+static gfx::allocator graph_allocator = make_graph_allocator();
+static espmon<PIXEL> app(graph_allocator);
 static TickType_t disconnect_ts = xTaskGetTickCount();
 static uint8_t mac_address[6] = {0};
 static float dpi = 0.0f;
@@ -329,19 +344,6 @@ static void process_frame(port_t* pt, uint8_t cmd, void* p, size_t len) {
         
     }
 }
-// called when the pixel transfer from a single flush is complete
-extern "C" IRAM_ATTR void panel_lcd_flush_complete() {
-#if !(LCD_BUS == PANEL_BUS_MIPI || LCD_BUS == PANEL_BUS_RGB)
-    app.transfer_complete();
-#endif
-}
-// called when a frame is done being sent via DMA
-#if LCD_BUS == PANEL_BUS_MIPI || LCD_BUS == PANEL_BUS_RGB
-extern "C" IRAM_ATTR void panel_lcd_on_vsync() {
-    app.transfer_complete();
-}
-#endif
-
 #if LCD_BUS == PANEL_BUS_MIPI || LCD_BUS == PANEL_BUS_RGB
 
 // How many framebuffers the driver allocated. 1 == the FB is live/scanned out.
@@ -358,39 +360,80 @@ static inline void espmon_fb_writeback(const void* fb, int y1, int y2) {
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
     if (esp_ptr_external_ram(fb)) {
         const size_t stride = (size_t)LCD_WIDTH * 2;   // RGB565
-        void*  start = (void*)(((uint8_t*)fb) + (size_t)y1 * stride);
-        size_t len   = (size_t)(y2 - y1 + 1) * stride;
-        ESP_ERROR_CHECK(esp_cache_msync(start, len,
-            ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED));
+        // A few rows at a time: interrupts are off while a piece is written
+        // back, and an RGB panel's can't wait long.
+        for (int y = y1; y <= y2; y += 4) {
+            const int rows = y2 - y + 1 < 4 ? y2 - y + 1 : 4;
+            void*  start = (void*)(((uint8_t*)fb) + (size_t)y * stride);
+            ESP_ERROR_CHECK(esp_cache_msync(start, (size_t)rows * stride,
+                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED));
+        }
     }
 #else
     (void)fb; (void)y1; (void)y2;
 #endif
 }
+#if ESPMON_FB_COUNT > 1
+// Set once the driver has been given a new framebuffer, until it's showing it. A frame that ends
+// with nothing pending isn't one of ours.
+static volatile bool swapping = false;
+static IRAM_ATTR void espmon_frame_shown() {
+    if(swapping) {
+        swapping = false;
+        app.transfer_complete();
+    }
+}
+#endif
 #endif  // MIPI || RGB
 
-static void espmon_flush(const rect16& bounds, const void* bmp, void* state) {
+// called when the pixel transfer from a single flush is complete
+extern "C" IRAM_ATTR void panel_lcd_flush_complete() {
+#if !(LCD_BUS == PANEL_BUS_MIPI || LCD_BUS == PANEL_BUS_RGB)
+    app.transfer_complete();
+#endif
+}
+#if LCD_BUS == PANEL_BUS_MIPI && ESPMON_FB_COUNT > 1
+// MIPI: this comes as the driver goes on to the next framebuffer
+extern "C" IRAM_ATTR void panel_lcd_on_vsync() {
+    espmon_frame_shown();
+}
+#endif
+#if LCD_BUS == PANEL_BUS_RGB && ESPMON_FB_COUNT > 1
+// RGB: not vsync. With bounce buffers the driver copies ahead of the panel, and goes on to the next
+// framebuffer when it has copied the last of this one. One that it's given between then and vsync
+// isn't shown until the frame after, so at vsync the old one can still be in use.
+static IRAM_ATTR bool espmon_on_frame(esp_lcd_panel_handle_t, const esp_lcd_rgb_panel_event_data_t*, void*) {
+    espmon_frame_shown();
+    return false;
+}
+#endif
+
+static void espmon_flush(const uix::flush_info& info, void* state) {
 #if LCD_BUS == PANEL_BUS_MIPI || LCD_BUS == PANEL_BUS_RGB
 
 #if ESPMON_FB_COUNT == 1
     // Single framebuffer: it IS the scanout buffer. Once the writeback lands,
     // the pixels are on screen. Nothing to recycle, nothing to wait for, so
     // completion is synchronous.
-    espmon_fb_writeback(bmp, bounds.y1, bounds.y2);
+    espmon_fb_writeback(info.data, info.drawn.y1, info.drawn.y2);
     app.transfer_complete();
 #else
     // Multiple framebuffers: we rendered into a hidden buffer. Writeback first
-    // (DMA must not read stale lines), then retarget scanout at it. The swap
-    // lands at the next VSYNC, so completion is NOT signalled here - the
-    // on_vsync handler calls app.transfer_complete() once the swap is live.
-    espmon_fb_writeback(bmp, bounds.y1, bounds.y2);
-    panel_lcd_flush(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, (void*)bmp);
+    // (DMA must not read stale lines), then retarget scanout at it. "drawn" and
+    // not "bounds": uix also draws what this buffer missed while it was showing.
+    // The swap lands later, so completion is NOT signalled here - see
+    // espmon_frame_shown().
+    espmon_fb_writeback(info.data, info.drawn.y1, info.drawn.y2);
+    swapping = true;
+    // One row, as the driver can write back all of the area that it's given, and
+    // it's been done already
+    panel_lcd_flush(0, 0, LCD_WIDTH - 1, 0, info.data);
 #endif
 
 #else   // transfer-buffer buses (SPI / I80 / QSPI)
 
 #if LCD_TRANSFER_SIZE > 0
-    panel_lcd_flush(bounds.x1, bounds.y1, bounds.x2, bounds.y2, (void*)bmp);
+    panel_lcd_flush(info.bounds.x1, info.bounds.y1, info.bounds.x2, info.bounds.y2, info.data);
 #if LCD_SYNC_TRANSFER == 1
     app.transfer_complete();    // async case completes via panel_lcd_flush_complete()
 #endif
@@ -481,6 +524,7 @@ extern "C" void app_main() {
     log_heap("After serial init");
     active = &port1;
     active_pinned = false;
+    app.display().alignment({LCD_X_ALIGN,LCD_Y_ALIGN});
     app.dimensions({LCD_WIDTH,LCD_HEIGHT});
     app.set_flush_callback(espmon_flush);
 #if LCD_FULLSCREEN_TRANSFER > 0
@@ -492,7 +536,23 @@ extern "C" void app_main() {
 #define DIRECT_MODE 0
 #endif
 #endif
-    app.set_transfer((DIRECT_MODE)?screen_update_mode::direct:screen_update_mode::partial,LCD_BUFFER1,LCD_TRANSFER_SIZE!=0?LCD_TRANSFER_SIZE:(LCD_HRES*LCD_VRES*LCD_BIT_DEPTH+7)/8,LCD_BUFFER2);
+#if LCD_BUS == PANEL_BUS_RGB && ESPMON_FB_COUNT > 1
+    esp_lcd_rgb_panel_event_callbacks_t rgb_cbs = {};
+    rgb_cbs.on_frame_buf_complete = espmon_on_frame;
+    ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks((esp_lcd_panel_handle_t)panel_lcd_handle(),&rgb_cbs,nullptr));
+#endif
+    const size_t transfer_size = LCD_TRANSFER_SIZE!=0?LCD_TRANSFER_SIZE:(LCD_HRES*LCD_VRES*LCD_BIT_DEPTH+7)/8;
+    void* buffer1 = LCD_BUFFER1;
+    void* buffer2 = LCD_BUFFER2;
+#if (LCD_BUS == PANEL_BUS_RGB || LCD_BUS == PANEL_BUS_MIPI) && ESPMON_FB_COUNT > 1
+    // the panel starts out showing framebuffer 0, so the other's drawn in first
+    void* const showing = buffer1;
+    buffer1 = buffer2;
+    buffer2 = showing;
+#endif
+    if(uix_result::success != app.set_transfer(DIRECT_MODE?update_mode::direct:update_mode::partial,buffer1,transfer_size,buffer2)) {
+        ESP_LOGE(TAG,"The display would not take its buffers");
+    }
     app.has_graph(LCD_HEIGHT>64);
     app.is_monochrome(LCD_BIT_DEPTH==1);
     app.initialize();
