@@ -26,6 +26,9 @@ public sealed class ProviderController
     public string Name => Provider.DisplayName;
     public string Description => Provider.Description;
 
+    /// <summary>The description last sent to clients; a provider can add why it isn't working.</summary>
+    internal string? ReportedDescription { get; set; }
+
     /// <summary>The plugin's file name in the providers folder, or null for a built-in provider.</summary>
     public string? PluginFile { get; }
 

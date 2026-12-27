@@ -383,7 +383,10 @@
 
                     <StackPanel Spacing="12" Margin="28,0,0,0" Visibility="{x:Bind ViewModel.WebDetailsVisibility, Mode=OneWay}">
                         <HyperlinkButton Content="{x:Bind ViewModel.WebUrl, Mode=OneWay}" NavigateUri="{x:Bind ViewModel.WebUri, Mode=OneWay}" Padding="0"/>
-                        <TextBlock Text="To pair a phone, scan this code with its camera. Or open the address above on it and enter the pairing code. Each browser only needs to pair once." TextWrapping="Wrap"/>
+                        <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True">
+                            <Run Text="If a phone can't open that address, use "/><Run Text="{x:Bind ViewModel.WebIpUrl, Mode=OneWay}"/>
+                        </TextBlock>
+                        <TextBlock Text="To pair a phone, scan this code with its camera. Or open either address on it and enter the pairing code. Each browser only needs to pair once." TextWrapping="Wrap"/>
                         <!-- QR codes need a light background, whatever the theme -->
                         <Border Background="White" HorizontalAlignment="Left" CornerRadius="4">
                             <Image Source="{x:Bind ViewModel.PairQrImage, Mode=OneWay}" Width="220" Height="220" Stretch="Uniform"/>

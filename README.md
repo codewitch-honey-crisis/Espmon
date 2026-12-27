@@ -27,7 +27,7 @@ Espmon appears in Settings > Apps. Uninstalling it from there (or running Uninst
 
 Your screens and devices live in the `data` folder inside the install folder. Reinstalling or upgrading keeps that folder.
 
-Note that installing [Core Temp](https://www.alcpu.com/CoreTemp/) is highly recommended so that this software can read your temperature information. It contains the necessary driver for Windows now that winring0 is no longer viable.
+Note that installing [Core Temp](https://www.alcpu.com/CoreTemp/) is highly recommended so that this software can read your temperature information. It contains the necessary driver for Windows now that winring0 is no longer viable. After installing it, open Core Temp's **Options > Settings > Advanced**, tick **Enable global shared memory (SNMP)** and restart Core Temp. Without that, the Espmon service can't see its readings.
 
 ### ⚠️ Windows SmartScreen warning
 
@@ -83,10 +83,10 @@ The Espmon service also serves a web page, so you can look at your screens and s
 Open **Settings** (the gear at the bottom of the application's menu). With **Allow web access** checked (it is by default), Settings shows the address, a QR code and a pairing code. The address is normally:
 
 ```
-http://<your PC's name>/espmon/
+http://<your PC's name>.local/espmon/
 ```
 
-For example `http://heavy/espmon/` on a PC named HEAVY. If another program already owns port 80, Espmon uses port 8765 instead (`http://heavy:8765/espmon/`). Settings always shows the address actually in use. If your phone can't find the PC by name, try `<name>.local` or the PC's IP address (from `ipconfig`).
+For example `http://heavy.local/espmon/` on a PC named HEAVY. If another program already owns port 80, Espmon uses port 8765 instead (`http://heavy.local:8765/espmon/`). Settings always shows the address actually in use. The `.local` name is looked up with mDNS, which some phones and routers don't support, so the QR code uses the PC's IP address, which Settings also shows. On some networks the plain name (`http://heavy/espmon/`) works too. If the PC's IP address changes, scan the QR code again: a browser stays paired only with the address it paired on.
 
 ### Pairing a browser
 

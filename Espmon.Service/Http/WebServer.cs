@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.Versioning;
 
 namespace Espmon.Service;
@@ -113,6 +115,20 @@ sealed class WebServer : BackgroundService
                 continue;
             }
 
+            // Before Url, so the first link shown already has it
+            void UpdateLink() => _pairing.LinkUrl = FindLanAddress() is { } ip ? MakeAddress(ip.ToString(), run.Port) : null;
+            async void OnAddressChanged(object? sender, EventArgs e)
+            {
+                try
+                {
+                    UpdateLink();
+                    await Task.Delay(3000); // the gateway can appear a moment after the address
+                    UpdateLink();
+                }
+                catch (Exception ex) { _log.LogDebug("Could not update the web UI address: {Message}", ex.Message); }
+            }
+            NetworkChange.NetworkAddressChanged += OnAddressChanged;
+            UpdateLink();
             _pairing.Url = run.Address;
             using (var running = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
             {
@@ -120,6 +136,7 @@ sealed class WebServer : BackgroundService
                 _ = changed.ContinueWith(_ => { if (!_settings.Current.WebEnabled) running.Cancel(); }, TaskScheduler.Default);
                 await AcceptLoopAsync(run.Listener, running.Token);
             }
+            NetworkChange.NetworkAddressChanged -= OnAddressChanged;
             try { run.Listener.Close(); } catch { }
             _pairing.Url = null;
         }
@@ -161,7 +178,51 @@ sealed class WebServer : BackgroundService
         }
     }
 
-    (HttpListener Listener, string Address)? TryStart(int port)
+    string MakeAddress(string host, int port) =>
+        port == 80 ? $"http://{host}/{_path}/" : $"http://{host}:{port}/{_path}/";
+
+    /// <summary>
+    /// This PC's IPv4 address on the local network, or null. Only adapters with a gateway count,
+    /// which leaves out virtual switches. With several, wired and Wi-Fi come before anything else
+    /// (a VPN, say), then the one Windows would use to reach the internet.
+    /// </summary>
+    static IPAddress? FindLanAddress()
+    {
+        IPAddress? preferred = null;
+        try
+        {
+            // Connecting a UDP socket only picks a route; nothing is sent
+            using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            probe.Connect(new IPAddress([192, 0, 2, 1]), 9);
+            preferred = (probe.LocalEndPoint as IPEndPoint)?.Address;
+        }
+        catch (SocketException) { }
+
+        var found = new List<(IPAddress Address, bool IsLan)>();
+        try
+        {
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up
+                    || adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+                IPInterfaceProperties properties;
+                try { properties = adapter.GetIPProperties(); }
+                catch (NetworkInformationException) { continue; }
+                if (!properties.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any))) continue;
+                var isLan = adapter.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.Wireless80211;
+                foreach (var unicast in properties.UnicastAddresses)
+                {
+                    var bytes = unicast.Address.GetAddressBytes();
+                    if (bytes.Length != 4 || (bytes[0] == 169 && bytes[1] == 254)) continue; // IPv6, or no DHCP answer
+                    found.Add((unicast.Address, isLan));
+                }
+            }
+        }
+        catch (NetworkInformationException) { }
+        return found.OrderByDescending(f => f.IsLan).ThenByDescending(f => f.Address.Equals(preferred)).FirstOrDefault().Address;
+    }
+
+    (HttpListener Listener, string Address, int Port)? TryStart(int port)
     {
         var prefix = $"http://+:{port}/{_path}/";
         var listener = new HttpListener();
@@ -178,11 +239,11 @@ sealed class WebServer : BackgroundService
             try { listener.Close(); } catch { }
             return null;
         }
-        // was: var host = Environment.MachineName.ToLowerInvariant();
+        // Windows answers mDNS lookups of <name>.local itself, so this doesn't depend on the router's DNS
         var host = Dns.GetHostName().Split('.')[0].ToLowerInvariant() + ".local";
-        var address = port == 80 ? $"http://{host}/{_path}/" : $"http://{host}:{port}/{_path}/";
+        var address = MakeAddress(host, port);
         _log.LogInformation("Web UI listening on {Prefix} ({Address})", prefix, address);
-        return (listener, address);
+        return (listener, address, port);
     }
 
     async Task HandleAsync(HttpListenerContext context, CancellationToken ct)

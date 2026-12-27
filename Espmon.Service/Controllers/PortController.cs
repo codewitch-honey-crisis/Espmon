@@ -746,8 +746,15 @@ public sealed class PortController : IDisposable
     {
         foreach (var provider in _providers)
         {
-            if (!provider.IsStarted || provider.Provider.Status == HardwareInfoProviderStatus.Started) continue;
-            try { provider.Provider.Start(); } catch { /* try again next time */ }
+            if (provider.IsStarted && provider.Provider.Status != HardwareInfoProviderStatus.Started)
+            {
+                try { provider.Provider.Start(); } catch { /* try again next time */ }
+            }
+            // The description says what's wrong, so tell clients when that changes
+            var description = provider.Description;
+            if (description == provider.ReportedDescription) continue;
+            provider.ReportedDescription = description;
+            ProviderChanged?.Invoke(provider);
         }
     }
 

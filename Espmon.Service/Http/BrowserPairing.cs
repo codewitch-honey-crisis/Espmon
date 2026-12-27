@@ -25,6 +25,7 @@ public sealed class BrowserPairing
     string _code;
     int _wrongGuesses;
     string? _url;
+    string? _linkUrl;
 
     public BrowserPairing(string dataPath)
     {
@@ -39,7 +40,7 @@ public sealed class BrowserPairing
     /// <summary>Every browser was unpaired; connected ones should be dropped.</summary>
     public event Action? Forgotten;
 
-    /// <summary>Where the browser UI is listening (e.g. http://heavy/espmon/), or null when it isn't. Set by the web server.</summary>
+    /// <summary>Where the browser UI is listening (e.g. http://heavy.local/espmon/), or null when it isn't. Set by the web server.</summary>
     public string? Url
     {
         get { lock (_sync) return _url; }
@@ -49,6 +50,24 @@ public sealed class BrowserPairing
             {
                 if (_url == value) return;
                 _url = value;
+            }
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// The same place by IP address (e.g. http://192.168.1.5/espmon/), or null if this PC has no
+    /// network. The QR code uses it because not every phone or network can look up a .local name. Set by the web server.
+    /// </summary>
+    public string? LinkUrl
+    {
+        get { lock (_sync) return _linkUrl; }
+        set
+        {
+            lock (_sync)
+            {
+                if (_linkUrl == value) return;
+                _linkUrl = value;
             }
             Changed?.Invoke();
         }
@@ -66,7 +85,7 @@ public sealed class BrowserPairing
                 {
                     Url = _url ?? string.Empty,
                     Code = listening ? _code : string.Empty,
-                    PairUrl = listening ? $"{_url}pair?code={_code}" : string.Empty,
+                    PairUrl = listening ? $"{_linkUrl ?? _url}pair?code={_code}" : string.Empty,
                     PairedCount = (uint)_hashes.Count
                 };
             }

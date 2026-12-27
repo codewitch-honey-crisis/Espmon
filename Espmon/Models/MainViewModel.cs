@@ -977,9 +977,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         private set { if (value == _settingsMessage) return; _settingsMessage = value; Notify(); }
     }
 
-    /// <summary>Where the browser UI is, e.g. http://heavy/espmon/. Empty when it isn't running.</summary>
+    /// <summary>Where the browser UI is, e.g. http://heavy.local/espmon/. Empty when it isn't running.</summary>
     public string WebUrl => _pairing.Url;
     public Uri? WebUri => Uri.TryCreate(_pairing.Url, UriKind.Absolute, out var uri) ? uri : null;
+    /// <summary>The QR code's address (by IP), to type where the PC's name can't be looked up.</summary>
+    public string WebIpUrl => _pairing.PairUrl is { Length: > 0 } link && link.LastIndexOf("pair?code=", StringComparison.Ordinal) is > 0 and var end ? link[..end] : string.Empty;
     public string PairingCode => _pairing.Code;
     /// <summary>A QR code of the pairing link: scanning it opens the browser UI already paired.</summary>
     public ImageSource? PairQrImage => _pairQrImage;
@@ -1041,6 +1043,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Notify(nameof(AutoUpgradeFirmware));
         Notify(nameof(WebUrl));
         Notify(nameof(WebUri));
+        Notify(nameof(WebIpUrl));
         Notify(nameof(PairingCode));
         Notify(nameof(PairQrImage));
         Notify(nameof(PairedCountText));

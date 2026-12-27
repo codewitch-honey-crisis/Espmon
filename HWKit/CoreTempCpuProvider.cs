@@ -298,6 +298,7 @@ namespace HWKit
                 return;
             }
             _sharedHandle = OpenFileMapping(FILE_MAP_READ, true, "CoreTempMappingObjectEx");
+            int error = _sharedHandle == IntPtr.Zero ? Marshal.GetLastPInvokeError() : 0;
             if (_sharedHandle != IntPtr.Zero)
             {
                 int size = Unsafe.SizeOf<CoreTempSharedDataEx>();
@@ -309,14 +310,17 @@ namespace HWKit
                         $"CoreTempSharedDataEx is {size} bytes, expected 4740 - struct layout is wrong.");
                 }
                 _sharedPtr = MapViewOfFile(_sharedHandle, FILE_MAP_READ, 0, 0, size);
+                if (_sharedPtr == IntPtr.Zero) error = Marshal.GetLastPInvokeError();
             }
             if (_sharedPtr == IntPtr.Zero)
             {
-                CloseHandle(_sharedHandle);
+                if (_sharedHandle != IntPtr.Zero) CloseHandle(_sharedHandle);
                 _sharedHandle = IntPtr.Zero;
+                _problem = DescribeProblem(error);
                 throw new SystemException("Unable to map view");
 
             }
+            _problem = null;
             var data = ReadData();
             Publish($"/cpu/clock", "MHz", new Func<float>(() => {
                 if (!TryRead(out var data)) return float.NaN;
@@ -360,6 +364,23 @@ namespace HWKit
                 }
             }
         }
+        // Why the shared memory couldn't be opened, or null. Shown in the description.
+        volatile string? _problem;
+
+        private static string DescribeProblem(int error)
+        {
+            const int ERROR_FILE_NOT_FOUND = 2;
+            if (error != ERROR_FILE_NOT_FOUND)
+            {
+                return $"Core Temp's shared memory could not be opened (Windows error {error}).";
+            }
+            // By default Core Temp creates its shared memory in the signed-in user's session,
+            // where a service (session 0) can't see it. This option makes it global.
+            return IsCoreTempRunning()
+                ? "Core Temp is running, but its readings aren't visible to Espmon. In Core Temp, open Options > Settings > Advanced, tick \"Enable global shared memory (SNMP)\", then restart Core Temp."
+                : "Core Temp isn't running.";
+        }
+
         protected override void OnStart()
         {
             // Core Temp may not be running yet. If the mapping can't be opened the provider
@@ -378,7 +399,8 @@ namespace HWKit
         }
         protected override string GetDescription()
         {
-            return "Provides CPU core temperature, load and frequency information via the the CoreTemp application. https://www.alcpu.com/CoreTemp/";
+            const string description = "Provides CPU core temperature, load and frequency information via the CoreTemp application. https://www.alcpu.com/CoreTemp/";
+            return _problem is { } problem ? $"{description}\n\n{problem}" : description;
         }
         private static readonly object _allCoreTempsKey = new object();
         private static readonly object _allCoreLoadsKey = new object();

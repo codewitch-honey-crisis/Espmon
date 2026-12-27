@@ -1,0 +1,331 @@
+diff --git a/Espmon.Service/Controllers/PortController.cs b/Espmon.Service/Controllers/PortController.cs
+index 6456314..6b2c822 100644
+--- a/Espmon.Service/Controllers/PortController.cs
++++ b/Espmon.Service/Controllers/PortController.cs
+@@ -746,8 +746,15 @@ public sealed class PortController : IDisposable
+     {
+         foreach (var provider in _providers)
+         {
+-            if (!provider.IsStarted || provider.Provider.Status == HardwareInfoProviderStatus.Started) continue;
+-            try { provider.Provider.Start(); } catch { /* try again next time */ }
++            if (provider.IsStarted && provider.Provider.Status != HardwareInfoProviderStatus.Started)
++            {
++                try { provider.Provider.Start(); } catch { /* try again next time */ }
++            }
++            // The description says what's wrong, so tell clients when that changes
++            var description = provider.Description;
++            if (description == provider.ReportedDescription) continue;
++            provider.ReportedDescription = description;
++            ProviderChanged?.Invoke(provider);
+         }
+     }
+ 
+diff --git a/Espmon.Service/Controllers/ProviderController.cs b/Espmon.Service/Controllers/ProviderController.cs
+index 39e8f85..d508248 100644
+--- a/Espmon.Service/Controllers/ProviderController.cs
++++ b/Espmon.Service/Controllers/ProviderController.cs
+@@ -26,6 +26,9 @@ public sealed class ProviderController
+     public string Name => Provider.DisplayName;
+     public string Description => Provider.Description;
+ 
++    /// <summary>The description last sent to clients; a provider can add why it isn't working.</summary>
++    internal string? ReportedDescription { get; set; }
++
+     /// <summary>The plugin's file name in the providers folder, or null for a built-in provider.</summary>
+     public string? PluginFile { get; }
+ 
+diff --git a/Espmon.Service/Http/BrowserPairing.cs b/Espmon.Service/Http/BrowserPairing.cs
+index d75db44..543de52 100644
+--- a/Espmon.Service/Http/BrowserPairing.cs
++++ b/Espmon.Service/Http/BrowserPairing.cs
+@@ -25,6 +25,7 @@ public sealed class BrowserPairing
+     string _code;
+     int _wrongGuesses;
+     string? _url;
++    string? _linkUrl;
+ 
+     public BrowserPairing(string dataPath)
+     {
+@@ -39,7 +40,7 @@ public sealed class BrowserPairing
+     /// <summary>Every browser was unpaired; connected ones should be dropped.</summary>
+     public event Action? Forgotten;
+ 
+-    /// <summary>Where the browser UI is listening (e.g. http://heavy/espmon/), or null when it isn't. Set by the web server.</summary>
++    /// <summary>Where the browser UI is listening (e.g. http://heavy.local/espmon/), or null when it isn't. Set by the web server.</summary>
+     public string? Url
+     {
+         get { lock (_sync) return _url; }
+@@ -54,6 +55,24 @@ public sealed class BrowserPairing
+         }
+     }
+ 
++    /// <summary>
++    /// The same place by IP address (e.g. http://192.168.1.5/espmon/), or null if this PC has no
++    /// network. The QR code uses it because not every phone or network can look up a .local name. Set by the web server.
++    /// </summary>
++    public string? LinkUrl
++    {
++        get { lock (_sync) return _linkUrl; }
++        set
++        {
++            lock (_sync)
++            {
++                if (_linkUrl == value) return;
++                _linkUrl = value;
++            }
++            Changed?.Invoke();
++        }
++    }
++
+     /// <summary>What the application shows; code and links are empty while the browser UI isn't listening.</summary>
+     public WebPairing Info
+     {
+@@ -66,7 +85,7 @@ public sealed class BrowserPairing
+                 {
+                     Url = _url ?? string.Empty,
+                     Code = listening ? _code : string.Empty,
+-                    PairUrl = listening ? $"{_url}pair?code={_code}" : string.Empty,
++                    PairUrl = listening ? $"{_linkUrl ?? _url}pair?code={_code}" : string.Empty,
+                     PairedCount = (uint)_hashes.Count
+                 };
+             }
+diff --git a/Espmon.Service/Http/WebServer.cs b/Espmon.Service/Http/WebServer.cs
+index 6209850..fc747ff 100644
+--- a/Espmon.Service/Http/WebServer.cs
++++ b/Espmon.Service/Http/WebServer.cs
+@@ -1,4 +1,6 @@
+ using System.Net;
++using System.Net.NetworkInformation;
++using System.Net.Sockets;
+ using System.Runtime.Versioning;
+ 
+ namespace Espmon.Service;
+@@ -113,6 +115,20 @@ sealed class WebServer : BackgroundService
+                 continue;
+             }
+ 
++            // Before Url, so the first link shown already has it
++            void UpdateLink() => _pairing.LinkUrl = FindLanAddress() is { } ip ? MakeAddress(ip.ToString(), run.Port) : null;
++            async void OnAddressChanged(object? sender, EventArgs e)
++            {
++                try
++                {
++                    UpdateLink();
++                    await Task.Delay(3000); // the gateway can appear a moment after the address
++                    UpdateLink();
++                }
++                catch (Exception ex) { _log.LogDebug("Could not update the web UI address: {Message}", ex.Message); }
++            }
++            NetworkChange.NetworkAddressChanged += OnAddressChanged;
++            UpdateLink();
+             _pairing.Url = run.Address;
+             using (var running = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
+             {
+@@ -120,6 +136,7 @@ sealed class WebServer : BackgroundService
+                 _ = changed.ContinueWith(_ => { if (!_settings.Current.WebEnabled) running.Cancel(); }, TaskScheduler.Default);
+                 await AcceptLoopAsync(run.Listener, running.Token);
+             }
++            NetworkChange.NetworkAddressChanged -= OnAddressChanged;
+             try { run.Listener.Close(); } catch { }
+             _pairing.Url = null;
+         }
+@@ -161,7 +178,51 @@ sealed class WebServer : BackgroundService
+         }
+     }
+ 
+-    (HttpListener Listener, string Address)? TryStart(int port)
++    string MakeAddress(string host, int port) =>
++        port == 80 ? $"http://{host}/{_path}/" : $"http://{host}:{port}/{_path}/";
++
++    /// <summary>
++    /// This PC's IPv4 address on the local network, or null. Only adapters with a gateway count,
++    /// which leaves out virtual switches. With several, wired and Wi-Fi come before anything else
++    /// (a VPN, say), then the one Windows would use to reach the internet.
++    /// </summary>
++    static IPAddress? FindLanAddress()
++    {
++        IPAddress? preferred = null;
++        try
++        {
++            // Connecting a UDP socket only picks a route; nothing is sent
++            using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
++            probe.Connect(new IPAddress([192, 0, 2, 1]), 9);
++            preferred = (probe.LocalEndPoint as IPEndPoint)?.Address;
++        }
++        catch (SocketException) { }
++
++        var found = new List<(IPAddress Address, bool IsLan)>();
++        try
++        {
++            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
++            {
++                if (adapter.OperationalStatus != OperationalStatus.Up
++                    || adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
++                IPInterfaceProperties properties;
++                try { properties = adapter.GetIPProperties(); }
++                catch (NetworkInformationException) { continue; }
++                if (!properties.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any))) continue;
++                var isLan = adapter.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.Wireless80211;
++                foreach (var unicast in properties.UnicastAddresses)
++                {
++                    var bytes = unicast.Address.GetAddressBytes();
++                    if (bytes.Length != 4 || (bytes[0] == 169 && bytes[1] == 254)) continue; // IPv6, or no DHCP answer
++                    found.Add((unicast.Address, isLan));
++                }
++            }
++        }
++        catch (NetworkInformationException) { }
++        return found.OrderByDescending(f => f.IsLan).ThenByDescending(f => f.Address.Equals(preferred)).FirstOrDefault().Address;
++    }
++
++    (HttpListener Listener, string Address, int Port)? TryStart(int port)
+     {
+         var prefix = $"http://+:{port}/{_path}/";
+         var listener = new HttpListener();
+@@ -178,11 +239,11 @@ sealed class WebServer : BackgroundService
+             try { listener.Close(); } catch { }
+             return null;
+         }
+-        // was: var host = Environment.MachineName.ToLowerInvariant();
++        // Windows answers mDNS lookups of <name>.local itself, so this doesn't depend on the router's DNS
+         var host = Dns.GetHostName().Split('.')[0].ToLowerInvariant() + ".local";
+-        var address = port == 80 ? $"http://{host}/{_path}/" : $"http://{host}:{port}/{_path}/";
++        var address = MakeAddress(host, port);
+         _log.LogInformation("Web UI listening on {Prefix} ({Address})", prefix, address);
+-        return (listener, address);
++        return (listener, address, port);
+     }
+ 
+     async Task HandleAsync(HttpListenerContext context, CancellationToken ct)
+diff --git a/Espmon/MainWindow.xaml b/Espmon/MainWindow.xaml
+index 6fbdfff..b4d85e6 100644
+--- a/Espmon/MainWindow.xaml
++++ b/Espmon/MainWindow.xaml
+@@ -383,7 +383,10 @@
+ 
+                     <StackPanel Spacing="12" Margin="28,0,0,0" Visibility="{x:Bind ViewModel.WebDetailsVisibility, Mode=OneWay}">
+                         <HyperlinkButton Content="{x:Bind ViewModel.WebUrl, Mode=OneWay}" NavigateUri="{x:Bind ViewModel.WebUri, Mode=OneWay}" Padding="0"/>
+-                        <TextBlock Text="To pair a phone, scan this code with its camera. Or open the address above on it and enter the pairing code. Each browser only needs to pair once." TextWrapping="Wrap"/>
++                        <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True">
++                            <Run Text="If a phone can't open that address, use "/><Run Text="{x:Bind ViewModel.WebIpUrl, Mode=OneWay}"/>
++                        </TextBlock>
++                        <TextBlock Text="To pair a phone, scan this code with its camera. Or open either address on it and enter the pairing code. Each browser only needs to pair once." TextWrapping="Wrap"/>
+                         <!-- QR codes need a light background, whatever the theme -->
+                         <Border Background="White" HorizontalAlignment="Left" CornerRadius="4">
+                             <Image Source="{x:Bind ViewModel.PairQrImage, Mode=OneWay}" Width="220" Height="220" Stretch="Uniform"/>
+diff --git a/Espmon/Models/MainViewModel.cs b/Espmon/Models/MainViewModel.cs
+index 260a423..5887f56 100644
+--- a/Espmon/Models/MainViewModel.cs
++++ b/Espmon/Models/MainViewModel.cs
+@@ -977,9 +977,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
+         private set { if (value == _settingsMessage) return; _settingsMessage = value; Notify(); }
+     }
+ 
+-    /// <summary>Where the browser UI is, e.g. http://heavy/espmon/. Empty when it isn't running.</summary>
++    /// <summary>Where the browser UI is, e.g. http://heavy.local/espmon/. Empty when it isn't running.</summary>
+     public string WebUrl => _pairing.Url;
+     public Uri? WebUri => Uri.TryCreate(_pairing.Url, UriKind.Absolute, out var uri) ? uri : null;
++    /// <summary>The QR code's address (by IP), to type where the PC's name can't be looked up.</summary>
++    public string WebIpUrl => _pairing.PairUrl is { Length: > 0 } link && link.LastIndexOf("pair?code=", StringComparison.Ordinal) is > 0 and var end ? link[..end] : string.Empty;
+     public string PairingCode => _pairing.Code;
+     /// <summary>A QR code of the pairing link: scanning it opens the browser UI already paired.</summary>
+     public ImageSource? PairQrImage => _pairQrImage;
+@@ -1041,6 +1043,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
+         Notify(nameof(AutoUpgradeFirmware));
+         Notify(nameof(WebUrl));
+         Notify(nameof(WebUri));
++        Notify(nameof(WebIpUrl));
+         Notify(nameof(PairingCode));
+         Notify(nameof(PairQrImage));
+         Notify(nameof(PairedCountText));
+diff --git a/HWKit/CoreTempCpuProvider.cs b/HWKit/CoreTempCpuProvider.cs
+index acddbe7..d5e45de 100644
+--- a/HWKit/CoreTempCpuProvider.cs
++++ b/HWKit/CoreTempCpuProvider.cs
+@@ -298,6 +298,7 @@ namespace HWKit
+                 return;
+             }
+             _sharedHandle = OpenFileMapping(FILE_MAP_READ, true, "CoreTempMappingObjectEx");
++            int error = _sharedHandle == IntPtr.Zero ? Marshal.GetLastPInvokeError() : 0;
+             if (_sharedHandle != IntPtr.Zero)
+             {
+                 int size = Unsafe.SizeOf<CoreTempSharedDataEx>();
+@@ -309,14 +310,17 @@ namespace HWKit
+                         $"CoreTempSharedDataEx is {size} bytes, expected 4740 - struct layout is wrong.");
+                 }
+                 _sharedPtr = MapViewOfFile(_sharedHandle, FILE_MAP_READ, 0, 0, size);
++                if (_sharedPtr == IntPtr.Zero) error = Marshal.GetLastPInvokeError();
+             }
+             if (_sharedPtr == IntPtr.Zero)
+             {
+-                CloseHandle(_sharedHandle);
++                if (_sharedHandle != IntPtr.Zero) CloseHandle(_sharedHandle);
+                 _sharedHandle = IntPtr.Zero;
++                _problem = DescribeProblem(error);
+                 throw new SystemException("Unable to map view");
+ 
+             }
++            _problem = null;
+             var data = ReadData();
+             Publish($"/cpu/clock", "MHz", new Func<float>(() => {
+                 if (!TryRead(out var data)) return float.NaN;
+@@ -360,6 +364,23 @@ namespace HWKit
+                 }
+             }
+         }
++        // Why the shared memory couldn't be opened, or null. Shown in the description.
++        volatile string? _problem;
++
++        private static string DescribeProblem(int error)
++        {
++            const int ERROR_FILE_NOT_FOUND = 2;
++            if (error != ERROR_FILE_NOT_FOUND)
++            {
++                return $"Core Temp's shared memory could not be opened (Windows error {error}).";
++            }
++            // By default Core Temp creates its shared memory in the signed-in user's session,
++            // where a service (session 0) can't see it. This option makes it global.
++            return IsCoreTempRunning()
++                ? "Core Temp is running, but its readings aren't visible to Espmon. In Core Temp, open Options > Settings > Advanced, tick \"Enable global shared memory (SNMP)\", then restart Core Temp."
++                : "Core Temp isn't running.";
++        }
++
+         protected override void OnStart()
+         {
+             // Core Temp may not be running yet. If the mapping can't be opened the provider
+@@ -378,7 +399,8 @@ namespace HWKit
+         }
+         protected override string GetDescription()
+         {
+-            return "Provides CPU core temperature, load and frequency information via the the CoreTemp application. https://www.alcpu.com/CoreTemp/";
++            const string description = "Provides CPU core temperature, load and frequency information via the CoreTemp application. https://www.alcpu.com/CoreTemp/";
++            return _problem is { } problem ? $"{description}\n\n{problem}" : description;
+         }
+         private static readonly object _allCoreTempsKey = new object();
+         private static readonly object _allCoreLoadsKey = new object();
+diff --git a/README.md b/README.md
+index bd62f97..404acc9 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ Espmon appears in Settings > Apps. Uninstalling it from there (or running Uninst
+ 
+ Your screens and devices live in the `data` folder inside the install folder. Reinstalling or upgrading keeps that folder.
+ 
+-Note that installing [Core Temp](https://www.alcpu.com/CoreTemp/) is highly recommended so that this software can read your temperature information. It contains the necessary driver for Windows now that winring0 is no longer viable.
++Note that installing [Core Temp](https://www.alcpu.com/CoreTemp/) is highly recommended so that this software can read your temperature information. It contains the necessary driver for Windows now that winring0 is no longer viable. After installing it, open Core Temp's **Options > Settings > Advanced**, tick **Enable global shared memory (SNMP)** and restart Core Temp. Without that, the Espmon service can't see its readings.
+ 
+ ### ⚠️ Windows SmartScreen warning
+ 
+@@ -83,10 +83,10 @@ The Espmon service also serves a web page, so you can look at your screens and s
+ Open **Settings** (the gear at the bottom of the application's menu). With **Allow web access** checked (it is by default), Settings shows the address, a QR code and a pairing code. The address is normally:
+ 
+ ```
+-http://<your PC's name>/espmon/
++http://<your PC's name>.local/espmon/
+ ```
+ 
+-For example `http://heavy/espmon/` on a PC named HEAVY. If another program already owns port 80, Espmon uses port 8765 instead (`http://heavy:8765/espmon/`). Settings always shows the address actually in use. If your phone can't find the PC by name, try `<name>.local` or the PC's IP address (from `ipconfig`).
++For example `http://heavy.local/espmon/` on a PC named HEAVY. If another program already owns port 80, Espmon uses port 8765 instead (`http://heavy.local:8765/espmon/`). Settings always shows the address actually in use. The `.local` name is looked up with mDNS, which some phones and routers don't support, so the QR code uses the PC's IP address, which Settings also shows. On some networks the plain name (`http://heavy/espmon/`) works too. If the PC's IP address changes, scan the QR code again: a browser stays paired only with the address it paired on.
+ 
+ ### Pairing a browser
+ 
