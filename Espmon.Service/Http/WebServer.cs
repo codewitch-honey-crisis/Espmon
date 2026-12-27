@@ -178,7 +178,8 @@ sealed class WebServer : BackgroundService
             try { listener.Close(); } catch { }
             return null;
         }
-        var host = Environment.MachineName.ToLowerInvariant();
+        // was: var host = Environment.MachineName.ToLowerInvariant();
+        var host = Dns.GetHostName().Split('.')[0].ToLowerInvariant() + ".local";
         var address = port == 80 ? $"http://{host}/{_path}/" : $"http://{host}:{port}/{_path}/";
         _log.LogInformation("Web UI listening on {Prefix} ({Address})", prefix, address);
         return (listener, address);
